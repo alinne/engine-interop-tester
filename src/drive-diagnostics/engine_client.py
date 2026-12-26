@@ -8,14 +8,19 @@ prevent a UI from mixing accounts or collections.
 
 from __future__ import annotations
 
+import errno
+import ipaddress
 import json
 import math
 import hashlib
 import http.client
 import os
 import re
+import select
 import socket
 import ssl
+import subprocess
+import sys
 import threading
 import secrets
 import time
@@ -223,6 +228,123 @@ class VerifiedReadControl:
             if self._deadline is not None and time.monotonic() >= self._deadline:
                 self._reason = self._reason or "engine_verified_read_timeout"
             return self._reason
+
+
+# getaddrinfo cannot be interrupted on a Python thread. An isolated, single-purpose
+# child resolves only the configured hostname. It has no access to Engine environment
+# variables or inherited sockets, and emits at most 32 numeric stream addresses.
+_RESOLVE_HOST = """
+import json, socket, sys
+host, port = json.load(sys.stdin)
+addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+json.dump([[family, address] for family, _, _, _, address in addresses
+           if family in (socket.AF_INET, socket.AF_INET6)][:32], sys.stdout)
+"""
+
+
+def _read_addresses(host, port, budget):
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and "%" not in host:
+        return [(socket.AF_INET if ip.version == 4 else socket.AF_INET6, (host, port))]
+
+    budget()
+    payload = json.dumps([host, port]).encode("ascii")
+    if len(payload) > 4096 or not sys.executable:
+        raise OSError("invalid resolver input")
+    env = {key: os.environ[key] for key in ("SystemRoot",) if key in os.environ}
+    with subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", _RESOLVE_HOST],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          env=env, close_fds=True) as child:
+        try:
+            while True:
+                try:
+                    data, _ = child.communicate(payload, timeout=min(0.05, budget()))
+                    break
+                except subprocess.TimeoutExpired:
+                    # communicate retains the input and the partial read across timeouts.
+                    payload = None
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.communicate()
+        if child.returncode or not data or len(data) > 8192:
+            raise OSError("name lookup failed")
+    try:
+        return [(family, tuple(address)) for family, address in json.loads(data)]
+    except (ValueError, TypeError) as exc:
+        raise OSError("invalid resolver response") from exc
+
+
+def _dial_read_socket(address, timeout, source_address, control):
+    # DNS, all candidate addresses and the TLS handshake share one setup timeout.
+    deadline = time.monotonic() + timeout
+
+    def budget():
+        seconds = min(control._remaining(), deadline - time.monotonic())
+        if seconds <= 0:
+            raise TimeoutError()
+        return seconds
+
+    for family, target in _read_addresses(*address, budget):
+        budget()
+        sock = None
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            if source_address:
+                sock.bind(source_address)
+            sock.setblocking(False)
+            error = sock.connect_ex(target)
+            if error in (errno.EINPROGRESS, errno.EALREADY, errno.EWOULDBLOCK, errno.EINTR):
+                while True:
+                    _, ready, failed = select.select([], [sock], [sock], min(0.05, budget()))
+                    if ready or failed:
+                        error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                        break
+            if error:
+                raise OSError(error, "connect failed")
+            sock.settimeout(budget())
+            connected, sock = sock, None
+            return connected
+        except TimeoutError:
+            raise
+        except OSError:
+            # Try the next address only before sending TLS or any HTTP bytes.
+            continue
+        finally:
+            if sock is not None:
+                sock.close()
+    budget()
+    raise OSError("connection failed")
+
+
+def _connect_read(connection, control):
+    setup_socket = timer = None
+
+    def create_connection(address, timeout, source_address=None):
+        nonlocal setup_socket, timer
+        raw = _dial_read_socket(address, timeout, source_address, control)
+        try:
+            # SSLContext.wrap_socket detaches the original socket before the handshake.
+            # Retain a shutdown-only view until the standard library finishes wrapping it.
+            setup_socket = raw.dup()
+            timer = control._attach(setup_socket)
+            return raw
+        except BaseException:
+            raw.close()
+            raise
+
+    # Scope the dialer to this request. http.client still owns SNI, CA and host validation.
+    connection._create_connection = create_connection
+    try:
+        connection.connect()
+    finally:
+        if timer is not None:
+            control._detach(timer)
+        if setup_socket is not None:
+            setup_socket.close()
 
 
 @dataclass(frozen=True)
@@ -1312,10 +1434,11 @@ class DriveClient:
                                                          context=context)
             else:
                 connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=remaining())
-                if read_control is not None and hasattr(connection, "connect"):
-                    connection.connect()
-            if parsed.scheme == "https":
+            if read_control is not None and hasattr(connection, "connect"):
+                _connect_read(connection, read_control)
+            elif parsed.scheme == "https":
                 connection.connect()
+            if parsed.scheme == "https":
                 peer_certificate = connection.sock.getpeercert(binary_form=True) if connection.sock is not None else None
                 if not peer_certificate:
                     raise DriveClientError("engine_certificate_pin_unavailable")

@@ -59,8 +59,10 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    preserves the original Engine reason instead of being rewritten as a local binding mismatch.
 7. Revoke a selected connection only after an explicit confirmation.
 
-The pinned committed Engine contract projects 23 operations, including graph prepare, submit,
-status, watch, cancel and retained-artifact access. Refresh the projection only from the reviewed
+The pinned Engine contract projects 25 operations, including graph prepare, submit, status,
+watch, cancel, retained-artifact access and the DICOM catalog and frame routes. The tester's
+ISO inspection reports metadata counts only. It does not request or display frames.
+Refresh the projection only from the reviewed
 committed Engine source and keep its source commit and hashes together. An unavailable host
 capability remains `capability_unavailable`;
 projected routes do not prove runtime qualification. Verified reads are consumed server-side with
@@ -295,6 +297,11 @@ add no Engine endpoint or compliance event.
   The bridge returns a terminal result once. It forgets an undelivered result when a later command
   can change accounts. A lost terminal reply or unknown ticket leaves closure unconfirmed. A new read
   cannot prove the old one closed.
+- Cancellation covers name lookup, TCP connection, TLS negotiation, headers and body transfer.
+  Numeric Engine addresses skip lookup. For a hostname the read worker starts an isolated Python
+  resolver with only the host and port on its input pipe, then waits for it to exit before freeing
+  the read slot. All candidate addresses share the connection timeout. Certificate and hostname
+  validation and the configured pin still precede any authenticated request.
 - After Engine confirms a tombstone or deletion for this artifact, the tester forgets its retained
   binding and any matching pending acquisition. A tombstone leaves the ID visible for explicit
   deletion. A successful deletion clears the matching field. A failed or mismatched reply does

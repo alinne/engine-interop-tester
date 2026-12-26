@@ -309,7 +309,10 @@ class DriveReadTransport(unittest.TestCase):
 
     def test_catalog_complete(self):
         self.acquire()
-        out = self.client.execute("dicomCatalog", self.target)
+        # Isolated discovery must not depend on another suite adding the server path.
+        with mock.patch.dict(sys.modules):
+            load("catalog_cli", MODULE.with_name("catalog_cli.py"))
+            out = self.client.execute("dicomCatalog", self.target)
         self.assertIs(out["isSuccess"], True)
         self.assertTrue(out["reportedMetadataComplete"])
         self.assertFalse(out["openVerified"])
@@ -640,6 +643,40 @@ class DriveReadTransport(unittest.TestCase):
         self.assertEqual(len(children), 1)
         self.assertIsNotNone(children[0].returncode)
         self.assertTrue(children[0].stdout.closed)
+        self.assertTrue(self.attempt("normal")["isSuccess"])
+
+    def test_hostname_lookup_timeout_reaps_resolver_before_retry(self):
+        self.client = self.make_client(self.pin, "localhost")
+        self.acquire()
+        children = []
+        launch = subprocess.Popen
+
+        def stalled(argv, **kwargs):
+            child = launch([sys.executable, "-I", "-S", "-B", "-c", "import time; time.sleep(3)"],
+                           **kwargs)
+            children.append(child)
+            return child
+
+        with mock.patch.object(subprocess, "Popen", stalled):
+            result = self.attempt("normal")
+        self.assert_refused(result)
+        self.assertEqual(result["reasonCodes"], ["engine_verified_read_timeout"])
+        self.assertEqual(len(children), 1)
+        self.assertIsNotNone(children[0].returncode)
+        self.assertTrue(children[0].stdout.closed)
+        self.assertIsNone(self.client._active_read)
+        self.assertEqual(self.srv.calls, [])
+        self.assertTrue(self.attempt("normal")["isSuccess"])
+
+    def test_verified_read_checks_pin_before_sending_after_setup(self):
+        self.acquire()
+        from dataclasses import replace
+        original = self.client.config
+        with mock.patch.object(self.client, "_config", replace(original, certificate_sha256="0" * 64)):
+            with self.assertRaisesRegex(engine.DriveClientError, "pin_mismatch"):
+                self.attempt("normal")
+        self.assertEqual(self.srv.calls, [])
+        self.assertIsNone(self.client._active_read)
         self.assertTrue(self.attempt("normal")["isSuccess"])
 
     def test_browser_cancel_during_tls_setup_releases_reader_before_peer_returns(self):
