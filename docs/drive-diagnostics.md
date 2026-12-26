@@ -301,7 +301,9 @@ add no Engine endpoint or compliance event.
   Numeric Engine addresses skip lookup. For a hostname the read worker starts an isolated Python
   resolver with only the host and port on its input pipe, then waits for it to exit before freeing
   the read slot. All candidate addresses share the connection timeout. Certificate and hostname
-  validation and the configured pin still precede any authenticated request.
+  validation and the configured pin still precede any authenticated request. The tester uses
+  CPython's per-connection `http.client` hook `_create_connection`. Controlled reads fail
+  before dialing if that hook is unavailable. Run the transport suite on interpreter upgrades.
 - After Engine confirms a tombstone or deletion for this artifact, the tester forgets its retained
   binding and any matching pending acquisition. A tombstone leaves the ID visible for explicit
   deletion. A successful deletion clears the matching field. A failed or mismatched reply does

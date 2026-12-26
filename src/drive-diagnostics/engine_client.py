@@ -268,7 +268,11 @@ def _read_addresses(host, port, budget):
                     payload = None
         finally:
             if child.poll() is None:
-                child.kill()
+                try:
+                    child.kill()
+                except ProcessLookupError:
+                    # Exit can win the race. Still drain and join this same child.
+                    pass
                 child.communicate()
         if child.returncode or not data or len(data) > 8192:
             raise OSError("name lookup failed")
@@ -321,6 +325,8 @@ def _dial_read_socket(address, timeout, source_address, control):
 
 
 def _connect_read(connection, control):
+    if not callable(getattr(connection, "_create_connection", None)):
+        raise OSError("cancellable connection setup unavailable")
     setup_socket = timer = None
 
     def create_connection(address, timeout, source_address=None):
