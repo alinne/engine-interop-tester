@@ -239,6 +239,1031 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         self.assertFalse(result["isSuccess"])
         self.assertEqual(["engine_response_invalid"], result["reasonCodes"])
 
+    @staticmethod
+    def _acquisition():
+        return {
+            "connectionId": "conn-1", "selectionRef": "selection-1",
+            "artifactId": "artifact-1", "maximumBytes": 4096,
+            "publication": {
+                "fileName": "fixture.dcm", "role": "source", "kind": "SourceMedia",
+                "classification": "Restricted", "subjectIds": [], "allowedPurposes": ["diagnostic"],
+                "consentRequiredPurposes": [], "retentionPolicyId": "policy:test",
+                "retentionClass": "Tier1_Operational", "idempotencyKey": "attempt-fixture",
+            },
+        }
+
+    def test_direct_and_graph_browse_refuse_foreign_pages_before_saving_refs(self):
+        for via_graph in (False, True):
+            for scenario in ("outer", "missing", "asset", "folder", "provider", "failed", "inner", "long-token", "token-alias", "null-row"):
+                with self.subTest(graph=via_graph, scenario=scenario):
+                    c = DriveClient(self.client.config, self.contracts.name)
+                    c._connection_ids = {"conn-1", "conn-2"}
+                    asset = {"assetId": "cloud-selection:other", "connectionId": "conn-1"}
+                    folder = {"collectionId": "folder-other", "connectionId": "conn-1"}
+                    page = {"isSuccess": True, "assets": [asset], "collections": [folder],
+                            "continuationToken": "cursor-other"}
+                    envelope = {"connectionId": "conn-1", "isSuccess": True, "result": page}
+                    if scenario == "outer":
+                        envelope["connectionId"] = "conn-2"
+                    elif scenario == "missing":
+                        del envelope["connectionId"]
+                    elif scenario == "asset":
+                        asset["connectionId"] = "conn-2"
+                    elif scenario == "folder":
+                        folder["connectionId"] = "conn-2"
+                    elif scenario == "provider":
+                        asset["providerId"] = "unrelated"
+                    elif scenario == "failed":
+                        page["isSuccess"] = False
+                    elif scenario == "inner":
+                        page["connectionId"] = None
+                    elif scenario == "long-token":
+                        page["continuationToken"] = "x" * 4097
+                    elif scenario == "token-alias":
+                        page["nextPageToken"] = "different"
+                    else:
+                        page["assets"].append(None)
+                    if via_graph:
+                        ticket = {"invocationRef": "a" * 64, "scopeId": "scope", "rootJobId": "job",
+                                  "graphHash": "c" * 64, "httpStatus": 200}
+                        replies = [{**ticket, "expiresUtc": "2026-11-19T20:00:00Z"},
+                                   {**ticket, "status": "Completed", "output": envelope}]
+                        with mock.patch.object(c, "_request", side_effect=replies):
+                            c.execute("graphPrepareBrowse", {"connectionId": "conn-1"})
+                            result = c.execute("graphSubmitBrowse", {"graphKind": "browse"})
+                        self.assertFalse(c._graph_bindings["browse"]["statusTerminal"])
+                    else:
+                        with mock.patch.object(c, "_request", return_value={**envelope, "httpStatus": 200}):
+                            result = c.execute("browse", {"connectionId": "conn-1"})
+                    self.assertFalse(result["isSuccess"])
+                    self.assertNotIn("other", json.dumps(result))
+                    self.assertEqual(({}, {}, {}), (c._collection_ids, c._selection_refs, c._asset_ids))
+
+    def test_acquire_requires_one_bound_publication(self):
+        cases = {
+            "wrong-id": {"artifactId": {"value": "other"}},
+            "tenant": {"tenantId": {"value": "other"}},
+            "account": {"metadata": {"sourceConnectionId": "conn-2"}},
+            "provider": {"metadata": {"sourceProvider": "other"}},
+            "selection": {"metadata": {"sourceSelectionFingerprint": "0" * 64}},
+            "state": {"state": "Publishing"}, "hash": {"contentSha256": "abc"},
+            "oversize": {"sizeBytes": 4097}, "negative": {"sizeBytes": -1}, "boolean": {"sizeBytes": True},
+            "alias": {}, "many": {}, "missing": {}, "empty": {}, "foreign-envelope": {},
+        }
+        for scenario, change in cases.items():
+            with self.subTest(scenario=scenario):
+                c = DriveClient(self.client.config, self.contracts.name)
+                c._connection_ids = {"conn-1"}
+                c._selection_refs["conn-1"] = {"selection-1"}
+                record = {"artifactId": {"value": "artifact-1"}, "tenantId": {"value": "tenant"},
+                          "state": "Published", "contentSha256": "d" * 64, "sizeBytes": 4096, "revision": 1, **change}
+                response = {"httpStatus": 200, "isSuccess": True, "publication": {"record": record}}
+                if scenario == "alias":
+                    response["artifactId"] = "other"
+                elif scenario == "many":
+                    response["artifacts"] = [{"artifactId": "other"}]
+                elif scenario == "missing":
+                    del record["sizeBytes"]
+                elif scenario == "empty":
+                    del response["publication"]
+                elif scenario == "foreign-envelope":
+                    response["connectionId"] = "conn-2"
+                with mock.patch.object(c, "_request", return_value=response):
+                    result = c.execute("acquire", self._acquisition())
+                self.assertFalse(result["isSuccess"])
+                self.assertEqual(["engine_response_invalid"], result["reasonCodes"])
+                self.assertNotIn("publication", result)
+                self.assertNotIn("other", json.dumps(result))
+                self.assertEqual({}, c._artifact_ids)
+
+    def test_verify_never_overrides_a_contradictory_failure(self):
+        for scenario, extra in {
+            "mismatch": {"expectedSha256": "a" * 64, "actualSha256": "b" * 64},
+            "failed": {"isSuccess": False}, "tenant": {"tenantId": {"value": "other"}},
+        }.items():
+            with self.subTest(scenario=scenario):
+                response = {"httpStatus": 200, "artifactId": "artifact-1", "exists": True,
+                            "verified": True, "reasonCode": "media_artifact_integrity_verified", **extra}
+                with mock.patch.object(self.client, "_request", return_value=response):
+                    result = self.client.execute("verify", {"artifactId": "artifact-1", "purpose": "diagnostic"})
+                self.assertFalse(result["isSuccess"])
+                self.assertNotIn("verified", result)
+
+    def test_graph_recovery_checks_requested_handle_and_all_jobs_before_committing(self):
+        for scenario in ("submit-id", "submit-scope", "submit-missing", "submit-root", "submit-hash",
+                         "submit-failed", "submit-foreign", "different", "many", "bad-hash",
+                         "algorithm", "oversize", "unknown-state", "late-failure", "wrong-graph", "different-ticket",
+                         "contradiction", "ticket-alias", "status-alias", "extra-job-handle"):
+            with self.subTest(scenario=scenario):
+                c = DriveClient(self.client.config, self.contracts.name)
+                c._connection_ids = {"conn-1"}
+                c._selection_refs["conn-1"] = {"selection-1"}
+                ticket = {"invocationRef": "a" * 64, "scopeId": "scope", "rootJobId": "job",
+                          "graphHash": "c" * 64, "httpStatus": 200}
+                with mock.patch.object(c, "_request", return_value={**ticket, "expiresUtc": "2026-11-19T20:00:00Z"}):
+                    c.execute("graphPrepareAcquire", self._acquisition())
+                binding = c._graph_bindings["acquire"]
+                if scenario.startswith("submit-"):
+                    reply = {**ticket, "status": "Completed", "output": {"artifactId": "artifact-1"}}
+                    if scenario == "submit-id":
+                        reply["output"]["artifactId"] = "other"
+                    elif scenario == "submit-scope":
+                        reply["scopeId"] = "other"
+                    elif scenario == "submit-root":
+                        reply["rootJobId"] = "other"
+                    elif scenario == "submit-hash":
+                        reply["graphHash"] = "f" * 64
+                    elif scenario == "submit-failed":
+                        reply["isSuccess"] = False
+                    elif scenario == "submit-foreign":
+                        reply["output"]["connectionId"] = "conn-2"
+                    else:
+                        del reply["output"]
+                    with mock.patch.object(c, "_request", return_value=reply):
+                        result = c.execute("graphSubmitAcquire", {"graphKind": "acquire"})
+                else:
+                    binding["submitted"] = True
+                    artifact = {"artifactId": "artifact-1", "payloadSchemaId": "external-media.retained-handle.v1",
+                                "contentHash": "d" * 64, "hashAlgorithm": "sha256", "byteSize": 4096}
+                    projection = observation_projection("scope", state="succeeded", artifacts=[artifact])
+                    cursor = observation_cursor("scope")
+                    reply = {"httpStatus": 200, "invocationRef": ticket["invocationRef"], "status": {
+                        "status": "Completed", "projection": projection, "nextCursor": cursor}}
+                    if scenario == "different":
+                        artifact["artifactId"] = "other"
+                    elif scenario == "many":
+                        projection["jobs"][0]["artifacts"].append({**artifact, "artifactId": "other"})
+                    elif scenario == "bad-hash":
+                        artifact["contentHash"] = "fake"
+                    elif scenario == "algorithm":
+                        artifact["hashAlgorithm"] = "md5"
+                    elif scenario == "oversize":
+                        artifact["byteSize"] += 1
+                    elif scenario == "unknown-state":
+                        del projection["jobs"][0]["currentState"]
+                    elif scenario == "late-failure":
+                        for n in range(2, 258):
+                            job = {"jobId": f"job-{n}"}
+                            cursor["jobCursors"].append({"schemaVersion": 1, "job": job, "afterSequence": 1})
+                            projection["jobs"].append({"contractVersion": 1, "job": job, "artifacts": [],
+                                                       "currentState": "failed" if n == 257 else "succeeded"})
+                    elif scenario == "contradiction":
+                        reply["isSuccess"] = False
+                    elif scenario == "ticket-alias":
+                        reply["graphInvocationRef"] = "f" * 64
+                    elif scenario == "status-alias":
+                        reply["retainedArtifactId"] = "other"
+                    elif scenario == "extra-job-handle":
+                        entries = projection["jobs"][0]["artifacts"]
+                        entries.extend({"payloadSchemaId": "unrelated"} for _ in range(255))
+                        entries.append({**artifact, "artifactId": "other"})
+                    elif scenario == "wrong-graph":
+                        c._graph_bindings["browse"] = c._graph_bindings.pop("acquire")
+                    elif scenario == "different-ticket":
+                        c._graph_bindings["browse"] = {**binding, "invocationRef": "b" * 64}
+                        reply["invocationRef"] = "b" * 64
+                    kind = "browse" if scenario == "wrong-graph" else "acquire"
+                    with mock.patch.object(c, "_request", return_value=reply):
+                        result = c.execute("graphStatus", {"graphKind": kind})
+                self.assertFalse(result["isSuccess"])
+                self.assertNotIn("retainedArtifactId", result)
+                self.assertNotIn("other", json.dumps(result))
+                self.assertFalse(c._artifact_ids)
+                if scenario != "late-failure":
+                    self.assertNotIn("cursor", binding)
+                    self.assertNotIn("graphNextCursor", result)
+                    self.assertFalse(binding["statusTerminal"])
+
+    def test_active_job_after_display_cutoff_never_settles_a_ticket(self):
+        for via_watch in (False, True):
+            with self.subTest(scenario="late-active", watch=via_watch):
+                c = DriveClient(self.client.config, self.contracts.name)
+                cursor = observation_cursor("scope")
+                projection = observation_projection("scope", state="succeeded")
+                for n in range(2, 258):
+                    job = {"jobId": f"job-{n}"}
+                    cursor["jobCursors"].append({"schemaVersion": 1, "job": job, "afterSequence": 1})
+                    projection["jobs"].append({"contractVersion": 1, "job": job, "artifacts": [],
+                                               "currentState": "running" if n == 257 else "succeeded"})
+                body = {"graphKind": "browse", "graphScopeId": "scope", "graphInvocationRef": "a" * 64}
+                snapshot = {"projection": projection, "nextCursor": cursor}
+                if via_watch:
+                    body["graphCursor"] = cursor
+                    snapshot.update(cursor=cursor, changedJobs=[])
+                response = {"invocationRef": "a" * 64, "httpStatus": 200,
+                            "watch" if via_watch else "status": snapshot}
+                with mock.patch.object(c, "_request", return_value=response):
+                    result = c.execute("graphWatch" if via_watch else "graphStatus", body)
+                self.assertTrue(result["isSuccess"])
+                self.assertFalse(c._graph_bindings["browse"]["statusTerminal"])
+                self.assertNotIn("retainedArtifact", result)
+
+    def test_completed_prepared_status_accepts_only_bound_handle_and_stable_digest(self):
+        c = self.client
+        c._connection_ids = {"conn-1"}
+        c._selection_refs["conn-1"] = {"selection-1"}
+        ticket = {"invocationRef": "a" * 64, "scopeId": "scope", "rootJobId": "job-1",
+                  "graphHash": "c" * 64, "httpStatus": 200, "expiresUtc": "2026-11-19T20:00:00Z"}
+        with mock.patch.object(c, "_request", return_value=ticket):
+            c.execute("graphPrepareAcquire", self._acquisition())
+        binding = c._graph_bindings["acquire"]
+        binding["submitted"] = True
+        artifact = {"artifactId": "artifact-1", "payloadSchemaId": "external-media.retained-handle.v1",
+                    "contentHash": "d" * 64, "hashAlgorithm": "sha256", "byteSize": 4096}
+        projection = observation_projection("scope", state="succeeded", artifacts=[artifact])
+        reply = {"httpStatus": 200, "invocationRef": ticket["invocationRef"], "status": {
+            "status": "Completed", "projection": projection, "nextCursor": observation_cursor("scope")}}
+        with mock.patch.object(c, "_request", return_value=reply):
+            result = c.execute("graphStatus", {"graphKind": "acquire"})
+            self.assertTrue(result["isSuccess"])
+            self.assertEqual("artifact-1", result["retainedArtifactId"])
+            self.assertEqual({"artifact-1"}, c._artifact_ids["conn-1"])
+            self.assertTrue(binding["statusTerminal"])
+            artifact["contentHash"] = "e" * 64
+            reply["status"]["nextCursor"] = observation_cursor("scope", after_sequence=2)
+            changed = c.execute("graphStatus", {"graphKind": "acquire"})
+            self.assertFalse(changed["isSuccess"])
+            self.assertNotIn("retainedArtifactId", changed)
+            self.assertEqual(0, binding["cursor"]["jobCursors"][0]["afterSequence"])
+
+    @staticmethod
+    def _inspection():
+        return {"httpStatus": 200, "artifactId": "artifact-1", "state": "Published",
+                "contentSha256": module.hashlib.sha256(b"fixture-bytes").hexdigest(),
+                "sizeBytes": 13, "contentType": "application/octet-stream",
+                "revision": 9007199254740993, "deleteAfterUtc": None}
+
+    def _catalog_client(self):
+        # Match server.py's sibling import even under isolated unittest discovery.
+        spec = importlib.util.spec_from_file_location("catalog_cli", MODULE.with_name("catalog_cli.py"))
+        adapter = importlib.util.module_from_spec(spec)
+        modules = mock.patch.dict(sys.modules, {"catalog_cli": adapter})
+        modules.start()
+        self.addCleanup(modules.stop)
+        spec.loader.exec_module(adapter)
+        from dataclasses import replace
+        return DriveClient(replace(self.client.config, base_url="https://engine.invalid",
+                                   certificate_sha256=module.hashlib.sha256(b"test-cert").hexdigest()))
+
+    @staticmethod
+    def _catalog_target():
+        return {"retainedArtifactId": "artifact-1", "connectionId": "conn-1"}
+
+    def _catalog_document(self):
+        source = self._inspection()
+        path = "private-member.dcm"
+        return {"contractVersion": "dicom-verified-catalog-v1",
+                "source": {"artifactId": "artifact-1", "revision": source["revision"],
+                           "sha256": source["contentSha256"]},
+                "inventory": {"status": "Supported", "profile": "iso9660-primary-single-session-v1",
+                              "entries": [{"path": path, "length": 42, "isDirectory": False, "sha256": "a" * 64}]},
+                "members": [{"path": path, "copyDisposition": "Copied",
+                             "decodingDisposition": "NotAttempted", "displayDisposition": "NotAttempted"}],
+                "inspection": {"contractVersion": "dicom-inspection-report-v1",
+                               "profileId": "dicom-part10-explicit-vr-little-endian-v1",
+                               "discoveredInstances": [{"path": path, "studyInstanceUid": "1.2.3",
+                                   "seriesInstanceUid": "1.2.3.4", "sopInstanceUid": "1.2.3.4.5",
+                                   "sha256": "a" * 64, "disposition": "Verified"}],
+                               "directoryReports": [], "fileReports": [], "isComplete": True,
+                               "studies": [{"studyInstanceUid": "1.2.3", "series": [
+                                   {"seriesInstanceUid": "1.2.3.4", "instancePaths": [path]}]}]},
+                "acceptance": {"metadataComplete": True, "pixelsDecoded": False, "displayVerified": False}}
+
+    def _catalog_call(self, c, raw=None, *, before=None, after=None, headers=None, status=200,
+                      interrupt=None, clock=None):
+        import io
+        raw = json.dumps(self._catalog_document()).encode() if raw is None else raw
+        reply = mock.Mock(status=status)
+        reply.getheader = {"Content-Type": "application/vnd.verified-dicom-catalog.v1+json",
+                           "Content-Length": str(len(raw)), "Cache-Control": "no-store",
+                           **(headers or {})}.get
+        stream = io.BytesIO(raw)
+        reply.read.side_effect = stream.read
+        reply.read1.side_effect = stream.read1
+        seen = []
+        def response():
+            if interrupt:
+                interrupt()
+            return reply
+        def dispatch(method, path, **kw):
+            seen.append((method, path, kw))
+            if method == "POST":
+                return request(method, path, **kw)
+            observation = before if len(seen) == 1 else after
+            return dict(self._inspection() if observation is None else observation)
+        request = c._request
+        with mock.patch.object(c, "_request", side_effect=dispatch), \
+                mock.patch.object(module.http.client, "HTTPSConnection") as tls, \
+                mock.patch.object(module.time, "monotonic", side_effect=clock or (lambda: 0.0)):
+            transport = tls.return_value
+            transport.sock.getpeercert.return_value = b"test-cert"
+            transport.getresponse.side_effect = response
+            result = c.execute("dicomCatalog", self._catalog_target())
+        if tls.called:
+            transport.close.assert_called_once_with()
+        return result, seen, transport, reply
+
+    def test_catalog_private_revision_and_summary_only(self):
+        c = self._catalog_client()
+        self.assertTrue(self._publish_source(c)["isSuccess"])
+        result, seen, transport, _ = self._catalog_call(c)
+        self.assertEqual(["GET", "POST", "GET"], [x[0] for x in seen])
+        self.assertEqual(seen[0], seen[2])
+        operation = json.loads(MODULE.with_name("contracts.json").read_text())["operations"]["dicomCatalog"]
+        sent = transport.request.call_args
+        self.assertEqual(("POST", operation["path"].replace("{artifactId}", "artifact-1")), sent.args)
+        self.assertEqual({"revision": 9007199254740993, "sourceSha256": self._inspection()["contentSha256"]},
+                         json.loads(sent.kwargs["body"]))
+        self.assertEqual("Bearer token", sent.kwargs["headers"]["Authorization"])
+        self.assertEqual("application/vnd.verified-dicom-catalog.v1+json", sent.kwargs["headers"]["Accept"])
+        self.assertEqual({"isSuccess": True, "action": "dicomCatalog", "reasonCodes": [],
+                          "sourceBinding": "publicationRevision", "diagnosticOnly": True,
+                          "openVerified": False, "pixelsDecoded": False, "displayVerified": False,
+                          "reportedMetadataComplete": True, "inventoryEntryCount": 1, "memberCount": 1,
+                          "instanceCount": 1, "studyCount": 1}, result)
+
+    def test_catalog_requires_fresh_direct_pin_and_pinned_tls(self):
+        for scenario in ("reload", "graph", "observed-graph", "refresh", "pending", "foreign",
+                         "typed-id", "both", "override", "token", "plain", "unprojected"):
+            with self.subTest(scenario=scenario):
+                c = self._catalog_client()
+                payload = self._catalog_target()
+                if scenario == "plain":
+                    c = DriveClient(self.client.config)
+                if scenario == "unprojected":
+                    c = DriveClient(c.config, self.contracts.name)
+                if scenario in ("graph", "observed-graph"):
+                    c._connection_ids = {"conn-1"}
+                    c._bind_source("artifact-1", module._SourceReceipt(
+                        "conn-1", self._inspection()["contentSha256"], 13,
+                        9007199254740993 if scenario == "observed-graph" else None))
+                elif scenario != "reload":
+                    self.assertTrue(self._publish_source(c)["isSuccess"])
+                if scenario == "refresh":
+                    c._remember_connections({"connections": [{"connectionId": "conn-1", "providerId": "google-drive"}]})
+                if scenario == "pending":
+                    c._pending_receipts["artifact-1"] = ("conn-1", "invocation")
+                if scenario == "foreign":
+                    payload["connectionId"] = "conn-2"
+                if scenario in ("typed-id", "both"):
+                    payload["artifactId"] = "artifact-1"
+                    if scenario == "typed-id":
+                        del payload["retainedArtifactId"]
+                if scenario == "override":
+                    payload["revision"] = 3
+                if scenario == "token":
+                    payload["tokenFile"] = "untrusted"
+                with mock.patch.object(c, "_request") as req:
+                    self.assertIs(c.execute("dicomCatalog", payload)["isSuccess"], False)
+                    req.assert_not_called()
+
+    def test_catalog_revocation_source_drift_and_rebind_withhold_counts(self):
+        for scenario in ("sizeBytes", "revision", "contentSha256", "artifactId", "denied",
+                         "after-revision", "after-denied", "refresh-in-post", "rebind-in-post"):
+            with self.subTest(scenario=scenario):
+                c = self._catalog_client()
+                self.assertTrue(self._publish_source(c)["isSuccess"])
+                item = self._inspection()
+                changes = {"revision": 9007199254740992, "sizeBytes": 14,
+                           "contentSha256": "b" * 64, "artifactId": "other", "denied": 403}
+                kwargs, expected = {}, 1
+                if scenario.endswith("in-post"):
+                    def reset():
+                        c._clear_connection_bindings()
+                        if scenario == "rebind-in-post":
+                            self.assertTrue(self._publish_source(c)["isSuccess"])
+                    kwargs["interrupt"] = reset
+                    expected = 2
+                else:
+                    key = scenario.removeprefix("after-")
+                    item["httpStatus" if key == "denied" else key] = changes[key]
+                    expected = 3 if scenario.startswith("after-") else 1
+                    kwargs["after" if expected == 3 else "before"] = item
+                result, seen, _, _ = self._catalog_call(c, **kwargs)
+                self.assertEqual(expected, len(seen))
+                self.assertIs(result["isSuccess"], False)
+                self.assertNotIn("instanceCount", result)
+
+    def test_catalog_rejects_inexact_private_or_incomplete_responses(self):
+        for scenario in ("float", "bool", "revision", "digest", "alias", "duplicate", "invalid-utf8",
+                         "unsupported", "incomplete", "limit", "pixels", "display", "zero", "missing", "counts",
+                         "wrong-contract", "nan", "garbage", "bad-body", "not-verified",
+                         "uncopied", "non-object", "member-mismatch", "file-refused",
+                         "inconsistent-study", "not-qualified", "coverage", "unknown-profile"):
+            with self.subTest(scenario=scenario):
+                c = self._catalog_client()
+                self.assertTrue(self._publish_source(c)["isSuccess"])
+                doc = self._catalog_document()
+                if scenario in ("float", "bool", "revision"):
+                    doc["source"]["revision"] = {"float": 9007199254740992.0, "bool": True, "revision": 1}[scenario]
+                if scenario == "digest":
+                    doc["source"]["sha256"] = "0" * 64
+                if scenario == "alias":
+                    doc["source"]["artifactId"] = "other"
+                if scenario in ("unsupported", "limit"):
+                    doc["inventory"]["status"] = "Unsupported" if scenario == "unsupported" else "LimitExceeded"
+                if scenario == "incomplete":
+                    doc["acceptance"]["metadataComplete"] = False
+                if scenario in ("pixels", "display"):
+                    doc["acceptance"]["pixelsDecoded" if scenario == "pixels" else "displayVerified"] = True
+                if scenario == "zero":
+                    doc["inspection"]["discoveredInstances"] = []
+                if scenario == "missing":
+                    del doc["inspection"]["studies"]
+                if scenario == "counts":
+                    doc["members"] = []
+                if scenario == "not-verified":
+                    doc["inspection"]["discoveredInstances"][0]["disposition"] = "UidHashConflict"
+                if scenario == "uncopied":
+                    doc["members"][0]["copyDisposition"] = "NotAttemptedMemberSizeLimit"
+                if scenario == "non-object":
+                    doc["inventory"]["entries"] = [None]
+                if scenario == "member-mismatch":
+                    doc["members"][0]["path"] = "unrelated"
+                if scenario == "file-refused":
+                    doc["inspection"]["fileReports"] = [{"disposition": "Malformed"}]
+                if scenario == "inconsistent-study":
+                    doc["inspection"]["studies"][0]["series"][0]["instancePaths"] = ["unrelated"]
+                if scenario == "not-qualified":
+                    doc["inspection"]["directoryReports"] = [{"isQualified": False}]
+                if scenario == "coverage":
+                    doc["inspection"]["studies"][0]["series"][0]["instancePaths"] = []
+                if scenario == "unknown-profile":
+                    doc["inventory"]["profile"] = "private-profile"
+                if scenario == "wrong-contract":
+                    doc["contractVersion"] = "other"
+                if scenario == "nan":
+                    doc["members"][0]["extra"] = float("nan")
+                raw = json.dumps(doc).encode()
+                if scenario == "duplicate":
+                    raw = b'{"source":{},' + raw[1:]
+                if scenario == "invalid-utf8":
+                    raw = raw.decode().encode("utf-16")
+                if scenario == "garbage":
+                    raw += b"private-member"
+                if scenario == "bad-body":
+                    raw = b"null"
+                result, seen, _, _ = self._catalog_call(c, raw)
+                self.assertIs(result["isSuccess"], False)
+                self.assertEqual(2, len(seen))
+                self.assertNotIn("private", json.dumps(result))
+                self.assertNotIn("studyCount", result)
+
+    def test_catalog_deadline_covers_connect_send_and_headers(self):
+        import io
+        for scenario in ("connect", "send", "headers", "budget"):
+            with self.subTest(scenario=scenario):
+                c = self._catalog_client()
+                c.timeout = 60.0
+                self.assertTrue(self._publish_source(c)["isSuccess"])
+                now = [0.0]
+                observed = []
+                data = json.dumps(self._catalog_document()).encode()
+                stream = io.BytesIO(data)
+                response = mock.Mock(status=200)
+                response.getheader = {"Content-Type": "application/vnd.verified-dicom-catalog.v1+json",
+                                      "Cache-Control": "no-store", "Content-Length": str(len(data))}.get
+                response.read1.side_effect = stream.read1
+                response.read.side_effect = stream.read
+                def stage(name, budget):
+                    observed.append((name, budget))
+                    now[0] += 31.0 if scenario == name else 4.0
+                request = c._request
+                def dispatch(method, path, **kwargs):
+                    return request(method, path, **kwargs) if method == "POST" else self._inspection()
+                with mock.patch.object(c, "_request", side_effect=dispatch), \
+                        mock.patch.object(module.time, "monotonic", side_effect=lambda: now[0]), \
+                        mock.patch.object(module.http.client, "HTTPSConnection") as tls:
+                    transport = tls.return_value
+                    transport.sock.getpeercert.return_value = b"test-cert"
+                    def budget():
+                        return (transport.sock.settimeout.call_args.args[0]
+                                if transport.sock.settimeout.called else tls.call_args.kwargs["timeout"])
+                    transport.connect.side_effect = lambda: stage("connect", tls.call_args.kwargs["timeout"])
+                    transport.request.side_effect = lambda *a, **kw: stage("send", budget())
+                    def delayed_headers():
+                        stage("headers", budget())
+                        return response
+                    transport.getresponse.side_effect = delayed_headers
+                    result = c.execute("dicomCatalog", self._catalog_target())
+                transport.close.assert_called_once_with()
+                steps = {"connect": 1, "send": 2, "headers": 3, "budget": 3}[scenario]
+                self.assertEqual([("connect", 30.0), ("send", 26.0), ("headers", 22.0)][:steps], observed)
+                self.assertIs(result["isSuccess"], scenario == "budget")
+                if scenario != "budget":
+                    response.read1.assert_not_called()
+
+    def test_ambiguous_engine_json_cannot_establish_artifact_identity(self):
+        for scenario, body in (("nested", b'{"record":{"revision":1,"revision":2}}'),
+                               ("conflicting", b'{"isSuccess":false,"isSuccess":true}'),
+                               ("nan", b'{"isSuccess":true,"sizeBytes":NaN}'),
+                               ("infinite", b'{"isSuccess":true,"sizeBytes":1e9999}')):
+            with self.subTest(scenario=scenario):
+                result = DriveClient._parse_response(body, 200)
+                self.assertEqual({"httpStatus": 200, "reasonCodes": ["engine_invalid_response"],
+                                  "isSuccess": False}, result)
+
+    def test_catalog_contradictory_inventory_cannot_report_complete(self):
+        for scenario in ("uid-hash-conflict", "negative-length", "bad-digest-case",
+                         "missing-sop", "empty-reference", "invalid-directory"):
+            with self.subTest(scenario=scenario):
+                c = self._catalog_client()
+                self.assertTrue(self._publish_source(c)["isSuccess"])
+                doc = self._catalog_document()
+                inspection = doc["inspection"]
+                item = inspection["discoveredInstances"][0]
+                entries = doc["inventory"]["entries"]
+                if scenario == "negative-length":
+                    entries[0]["length"] = -1
+                if scenario == "bad-digest-case":
+                    item["sha256"] = "A" * 64
+                if scenario == "missing-sop":
+                    del item["sopInstanceUid"]
+                if scenario == "uid-hash-conflict":
+                    entries.append({**entries[0], "path": "second", "sha256": "b" * 64})
+                    doc["members"].append({**doc["members"][0], "path": "second"})
+                    inspection["discoveredInstances"].append({**item, "path": "second", "sha256": "b" * 64})
+                    inspection["studies"][0]["series"][0]["instancePaths"].append("second")
+                if scenario in ("empty-reference", "invalid-directory"):
+                    entries.append({**entries[0], "path": "DICOMDIR", "sha256": "b" * 64})
+                    doc["members"].append({**doc["members"][0], "path": "DICOMDIR"})
+                    inspection["directoryReports"] = [{"path": "DICOMDIR", "isQualified": True,
+                        "references": [] if scenario == "empty-reference" else [
+                            {"disposition": "Consistent", "referencedPath": item["path"], "sopInstanceUid": "9.9"}]}]
+                result, _, _, _ = self._catalog_call(c, json.dumps(doc).encode())
+                self.assertIs(result["isSuccess"], False)
+                self.assertNotIn("instanceCount", result)
+
+    def test_catalog_exact_framing_and_deadline(self):
+        for scenario, headers in (("absent", {"Content-Length": None}), ("too-long", {"Content-Length": "16777217"}),
+                 ("duplicate", {"Content-Length": "1, 1"}), ("overrun", {"Content-Length": "8"}),
+                 ("short", {"Content-Length": "16384"}), ("wrong-type", {"Content-Type": "application/json"}),
+                 ("cache", {"Cache-Control": "public"}), ("encoding", {"Content-Encoding": "gzip"}),
+                 ("chunked", {"Transfer-Encoding": "chunked"}), ("denied", {}), ("redirect", {}),
+                 ("timeout", {}), ("partial", {})):
+            with self.subTest(scenario=scenario):
+                c = self._catalog_client()
+                self.assertTrue(self._publish_source(c)["isSuccess"])
+                times = iter((0.0, 0.1, 100.0))
+                result, seen, _, reply = self._catalog_call(
+                    c, headers=headers, status={"denied": 403, "redirect": 302, "partial": 206}.get(scenario, 200),
+                    clock=(lambda: next(times, 100.0)) if scenario == "timeout" else None)
+                self.assertIs(result["isSuccess"], False)
+                self.assertNotIn("memberCount", result)
+                self.assertEqual(2, len(seen))
+                if scenario not in ("short", "overrun", "timeout"):
+                    reply.read.assert_not_called()
+                    reply.read1.assert_not_called()
+
+    def _publish_source(self, client, **changes):
+        client._connection_ids = {"conn-1", "conn-2"}
+        client._selection_refs["conn-1"] = {"selection-1"}
+        record = {**self._inspection(), "tenantId": {"value": "tenant"},
+                  "artifactId": {"value": "artifact-1"}, **changes}
+        del record["httpStatus"]
+        response = {"httpStatus": 200, "isSuccess": True, "publication": {"record": record}}
+        with mock.patch.object(client, "_request", return_value=response):
+            return client.execute("acquire", self._acquisition())
+
+    def _read_source(self, client, observed, *, alias=False):
+        # A replacement can appear consistent across both inspections and the stream.
+        target = ({"artifactId": "artifact-1"} if alias else
+                  {"retainedArtifactId": "artifact-1", "connectionId": "conn-1"})
+        stream = {"isSuccess": True, "verifiedBytesRead": observed["sizeBytes"],
+                  "contentSha256": observed["contentSha256"]}
+        with mock.patch.object(client, "_request", side_effect=[observed, stream, observed]) as transport:
+            result = client.execute("verifiedRead", target)
+        return result, transport.call_count
+
+    def test_discard_read_never_supplies_open_or_acquisition_proof_on_reload(self):
+        for origin in ("unbound", "refreshed", "direct", "graph", "direct-then-graph"):
+            with self.subTest(origin=origin):
+                c = DriveClient(self.client.config)
+                if origin in ("refreshed", "direct", "direct-then-graph"):
+                    self.assertTrue(self._publish_source(c)["isSuccess"])
+                if origin == "refreshed":
+                    with mock.patch.object(c, "_request", return_value={"httpStatus": 403, "isSuccess": False}):
+                        c.execute("connections", {})
+                if origin in ("graph", "direct-then-graph"):
+                    self.assertTrue(self._recover_source(c)["isSuccess"])
+                observed = self._inspection()
+                unbound = origin in ("unbound", "refreshed")
+                if unbound or origin == "graph":
+                    # Same bytes may have been republished before the first inspection.
+                    observed["revision"] += 1
+                for _ in range(2):
+                    read, calls = self._read_source(c, observed, alias=True)
+                    self.assertIs(read["isSuccess"], True)
+                    self.assertEqual(3, calls)
+                    self.assertIs(read.get("diagnosticOnly"), True)
+                    self.assertIs(read.get("openVerified"), False)
+                    self.assertNotIn("retainedArtifactId", read)
+                    expected = ("inspectionOnly" if unbound else
+                                "graphContent" if origin == "graph" else "publicationRevision")
+                    self.assertEqual(expected, read.get("sourceBinding"))
+                    self.assertIs(read.get("acquisitionRevisionVerified"), expected == "publicationRevision")
+                    if unbound:
+                        self.assertNotIn("artifactId", read)
+                        self.assertNotIn("artifact-1", c._source_receipts)
+                        self.assertFalse(any("artifact-1" in ids for ids in c._artifact_ids.values()))
+
+    def test_publication_and_stream_preserve_the_acquired_identity(self):
+        for alias in (False, True):
+            for scenario, change in (("stable", {}), ("hash", {"contentSha256": "b" * 64}),
+                                     ("length", {"sizeBytes": 10}), ("revision", {"revision": 9007199254740992})):
+                with self.subTest(alias=alias, scenario=scenario):
+                    c = DriveClient(self.client.config)
+                    original = self._inspection()
+                    receipt = self._publish_source(c, contentSha256=original["contentSha256"].upper())
+                    self.assertTrue(receipt["isSuccess"])
+                    result, calls = self._read_source(c, {**original, **change}, alias=alias)
+                    self.assertIs(result["isSuccess"], scenario == "stable")
+                    self.assertEqual(3 if scenario == "stable" else 1, calls)
+                    if scenario == "stable":
+                        self.assertEqual("9007199254740993", result["revision"])
+                        self.assertEqual(original["contentSha256"], result["contentSha256"])
+                    else:
+                        self.assertEqual(["engine_verified_read_source_changed"], result["reasonCodes"])
+                        self.assertNotIn("contentSha256", result)
+
+    def _pending_submit(self, client, symbol="6"):
+        client._connection_ids = {"conn-1"}
+        client._selection_refs["conn-1"] = {"selection-1"}
+        ticket = {"httpStatus": 200, "invocationRef": symbol * 64, "scopeId": "scope-status",
+                  "rootJobId": "job-acquire", "graphHash": "b" * 64}
+        prepare = {**ticket, "expiresUtc": "2026-11-19T20:00:00Z"}
+        submit = {**ticket, "status": "Completed", "output": {"artifactId": "artifact-1"}}
+        with mock.patch.object(client, "_request", side_effect=[prepare, submit]):
+            self.assertTrue(client.execute("graphPrepareAcquire", self._acquisition())["isSuccess"])
+            self.assertTrue(client.execute("graphSubmitAcquire", {"graphKind": "acquire"})["isSuccess"])
+
+    def test_pending_graph_only_releases_on_bound_failure_or_cancellation(self):
+        for scenario in ("running", "contradictory", "wrong-ticket", "failed", "cancelled", "retry-graph"):
+            with self.subTest(scenario=scenario):
+                c = DriveClient(self.client.config)
+                self._pending_submit(c)
+                terminal = scenario in ("failed", "cancelled", "retry-graph")
+                state = "running" if scenario in ("running", "contradictory") else "failed"
+                label = "Running" if scenario == "running" else "Failed"
+                if scenario == "cancelled":
+                    state, label = "cancelled", "Cancelled"
+                status = {"status": label, "nextCursor": observation_cursor("scope-status"),
+                          "projection": observation_projection("scope-status", state=state, artifacts=[])}
+                invocation = "7" * 64 if scenario == "wrong-ticket" else "6" * 64
+                with mock.patch.object(c, "_request", return_value={"httpStatus": 200, "status": status,
+                                                                   "invocationRef": invocation}):
+                    result = c.execute("graphStatus", {"graphKind": "acquire"})
+                self.assertEqual(scenario == "running", result["isSuccess"])
+                self.assertIs(c._graph_bindings["acquire"]["statusTerminal"], terminal)
+                if not terminal:
+                    with self.assertRaisesRegex(DriveClientError, "graph_reconciliation_required"):
+                        self._pending_submit(c, "8")
+                    self.assertEqual(0, self._read_source(c, self._inspection())[1])
+                    with mock.patch.object(c, "_request") as wire:
+                        with self.assertRaisesRegex(DriveClientError, "graph_reconciliation_required"):
+                            c.execute("acquire", self._acquisition())
+                        wire.assert_not_called()
+                    continue
+                with self.assertRaisesRegex(DriveClientError, "unknown_artifact_reference"):
+                    self._read_source(c, self._inspection())
+                if scenario == "retry-graph":
+                    self._pending_submit(c, "8")
+                else:
+                    self.assertTrue(self._publish_source(c)["isSuccess"])
+
+    def test_graph_pins_first_matching_inspection_before_another_read(self):
+        for scenario in ("read", "lost-body"):
+            with self.subTest(scenario=scenario):
+                c = DriveClient(self.client.config)
+                self.assertTrue(self._recover_source(c)["isSuccess"])
+                if scenario == "read":
+                    self.assertTrue(self._read_source(c, self._inspection())[0]["isSuccess"])
+                else:
+                    with mock.patch.object(c, "_request", side_effect=[self._inspection(), {"isSuccess": False}]):
+                        read = c.execute("verifiedRead", {"retainedArtifactId": "artifact-1", "connectionId": "conn-1"})
+                    self.assertFalse(read["isSuccess"])
+                changed = {**self._inspection(), "revision": 9007199254740994}
+                result, calls = self._read_source(c, changed)
+                self.assertFalse(result["isSuccess"])
+                self.assertEqual(1, calls)
+                self.assertEqual(["engine_verified_read_source_changed"], result["reasonCodes"])
+
+    def test_lost_graph_reply_blocks_alias_and_direct_retry_until_bound_status(self):
+        c = DriveClient(self.client.config)
+        c._connection_ids = {"conn-1"}
+        c._selection_refs["conn-1"] = {"selection-1"}
+        ticket = {"httpStatus": 200, "invocationRef": "6" * 64, "scopeId": "scope-status",
+                  "rootJobId": "job-acquire", "graphHash": "b" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
+        with mock.patch.object(c, "_request", side_effect=[ticket, DriveClientError("engine_unreachable")]):
+            self.assertTrue(c.execute("graphPrepareAcquire", self._acquisition())["isSuccess"])
+            with self.assertRaisesRegex(DriveClientError, "engine_unreachable"):
+                c.execute("graphSubmitAcquire", {"graphKind": "acquire"})
+        result, calls = self._read_source(c, self._inspection(), alias=True)
+        self.assertFalse(result["isSuccess"])
+        self.assertEqual(0, calls)
+        with mock.patch.object(c, "_request") as wire:
+            with self.assertRaisesRegex(DriveClientError, "graph_reconciliation_required"):
+                c.execute("acquire", self._acquisition())
+            wire.assert_not_called()
+        self._finish_source(c)
+
+    def _finish_source(self, c):
+        source = self._inspection()
+        handle = {"payloadSchemaId": "external-media.retained-handle.v1", "artifactId": "artifact-1",
+                  "hashAlgorithm": "sha256", "contentHash": source["contentSha256"], "byteSize": 13}
+        status = {"status": "Completed", "nextCursor": observation_cursor("scope-status"),
+                  "projection": observation_projection("scope-status", state="succeeded", artifacts=[handle])}
+        with mock.patch.object(c, "_request", return_value={"httpStatus": 200, "status": status,
+                                                           "invocationRef": "6" * 64}):
+            self.assertTrue(c.execute("graphStatus", {"graphKind": "acquire"})["isSuccess"])
+        self.assertTrue(c._graph_bindings["acquire"]["statusTerminal"])
+        read, calls = self._read_source(c, source)
+        self.assertTrue(read["isSuccess"])
+        self.assertEqual(3, calls)
+
+    def test_submit_then_status_then_verified_read_uses_one_ticket(self):
+        c = DriveClient(self.client.config)
+        self._pending_submit(c)
+        self._finish_source(c)
+
+    def test_id_only_submit_cannot_lose_the_ticket_to_a_new_prepare(self):
+        c = DriveClient(self.client.config)
+        self._pending_submit(c)
+        with self.assertRaisesRegex(DriveClientError, "graph_reconciliation_required"):
+            self._pending_submit(c, "9")
+
+    def test_acquire_needs_a_publication_and_transport_status(self):
+        for scenario in ("missing-status", "missing-revision"):
+            with self.subTest(scenario=scenario):
+                c = DriveClient(self.client.config)
+                c._connection_ids = {"conn-1"}
+                c._selection_refs["conn-1"] = {"selection-1"}
+                record = {**self._inspection(), "tenantId": "tenant"}
+                del record["httpStatus"]
+                response = {"isSuccess": True, "httpStatus": 200, "publication": {"record": record}}
+                if scenario == "missing-status":
+                    del response["httpStatus"]
+                else:
+                    del record["revision"]
+                with mock.patch.object(c, "_request", return_value=response):
+                    result = c.execute("acquire", self._acquisition())
+                self.assertFalse(result["isSuccess"])
+                self.assertFalse(c._artifact_ids)
+
+    def test_publication_rejects_invalid_revision_or_rebinding(self):
+        for scenario, value in (("null", None), ("bool", True), ("negative", -1),
+                                ("zero", 0), ("overflow", 1 << 63), ("float", 1.0), ("string", "1")):
+            with self.subTest(scenario=scenario):
+                c = DriveClient(self.client.config)
+                self.assertFalse(self._publish_source(c, revision=value)["isSuccess"])
+                self.assertFalse(c._artifact_ids)
+        c = DriveClient(self.client.config)
+        self.assertTrue(self._publish_source(c)["isSuccess"])
+        self.assertTrue(self._publish_source(c)["isSuccess"])
+        self.assertFalse(self._publish_source(c, revision=5)["isSuccess"])
+        self.assertTrue(self._read_source(c, self._inspection())[0]["isSuccess"])
+        with self.assertRaisesRegex(DriveClientError, "unknown_artifact_reference"):
+            c.execute("verifiedRead", {"connectionId": "conn-2", "retainedArtifactId": "artifact-1"})
+        with mock.patch.object(c, "_request", return_value={"httpStatus": 403, "isSuccess": False}):
+            c.execute("connections")
+        with self.assertRaises(DriveClientError):
+            self._read_source(c, self._inspection())
+        self.assertTrue(self._publish_source(c, revision=5)["isSuccess"])
+
+    def _recover_source(self, c, *, digest=None, connection="conn-1"):
+        invocation = "3" * 64
+        c._connection_ids = {"conn-1", "conn-2"}
+        c._graph_bindings["acquire"] = {"connectionId": connection, "tenantId": "tenant",
+                                       "scopeId": "scope-status", "invocationRef": invocation,
+                                       "requestBody": {"artifactId": {"value": "artifact-1"}, "maximumBytes": 4096},
+                                       "submitted": True, "statusTerminal": False}
+        handle = {"payloadSchemaId": "external-media.retained-handle.v1", "artifactId": "artifact-1",
+                  "hashAlgorithm": "sha256", "contentHash": digest or self._inspection()["contentSha256"],
+                  "byteSize": 13}
+        status = {"status": "Completed", "nextCursor": observation_cursor("scope-status"),
+                  "projection": observation_projection("scope-status", state="succeeded", artifacts=[handle])}
+        with mock.patch.object(c, "_request", return_value={"httpStatus": 200, "invocationRef": invocation,
+                                                           "status": status}):
+            return c.execute("graphStatus", {"graphKind": "acquire"})
+
+    def test_graph_recovery_pins_content_and_cannot_weaken_direct_revision(self):
+        for scenario in ("stable", "digest", "size", "revision", "collision", "foreign"):
+            with self.subTest(scenario=scenario):
+                c = DriveClient(self.client.config)
+                if scenario in ("revision", "collision", "foreign"):
+                    self.assertTrue(self._publish_source(c)["isSuccess"])
+                result = self._recover_source(c, digest="c" * 64 if scenario == "collision" else None,
+                                              connection="conn-2" if scenario == "foreign" else "conn-1")
+                if scenario in ("collision", "foreign"):
+                    self.assertFalse(result["isSuccess"])
+                    self.assertNotIn("cursor", c._graph_bindings["acquire"])
+                    self.assertNotIn("retainedArtifactId", result)
+                    self.assertTrue(self._read_source(c, self._inspection())[0]["isSuccess"])
+                    continue
+                self.assertTrue(result["isSuccess"])
+                observed = self._inspection()
+                if scenario == "digest":
+                    observed["contentSha256"] = "b" * 64
+                if scenario == "size":
+                    observed["sizeBytes"] += 1
+                if scenario == "revision":
+                    observed["revision"] += 1
+                read, calls = self._read_source(c, observed)
+                self.assertIs(read["isSuccess"], scenario == "stable")
+                self.assertEqual(3 if scenario == "stable" else 1, calls)
+
+    def test_id_only_graph_submit_waits_for_content_receipt_before_binary_read(self):
+        c = DriveClient(self.client.config)
+        c._connection_ids = {"conn-1"}
+        c._selection_refs["conn-1"] = {"selection-1"}
+        invocation = "4" * 64
+        prepare = {"invocationRef": invocation, "scopeId": "scope-acquire",
+                   "rootJobId": "job-acquire", "graphHash": "b" * 64, "expiresUtc": "2026-11-19T20:00:00Z",
+                   "isSuccess": True}
+        submit = {"isSuccess": True, "invocationRef": invocation, "scopeId": "scope-acquire",
+                  "rootJobId": "job-acquire", "graphHash": "b" * 64, "status": "Completed",
+                  "output": {"artifactId": "artifact-1"}}
+        with mock.patch.object(c, "_request", side_effect=[prepare, submit]):
+            self.assertTrue(c.execute("graphPrepareAcquire", self._acquisition())["isSuccess"])
+            self.assertTrue(c.execute("graphSubmitAcquire", {"graphKind": "acquire"})["isSuccess"])
+        for alias in (False, True):
+            with self.subTest(scenario="id-only", alias=alias):
+                read, calls = self._read_source(c, self._inspection(), alias=alias)
+                self.assertFalse(read["isSuccess"])
+                self.assertEqual(0, calls)
+                self.assertEqual(["engine_verified_read_receipt_required"], read["reasonCodes"])
+
+    def test_inspect_projects_published_record_without_rounding_or_private_metadata(self):
+        record = {**self._inspection(), "metadata": {"ignored": "must-not-project"}}
+        with mock.patch.object(self.client, "_request", return_value=record):
+            result = self.client.execute("inspect", {"artifactId": "artifact-1"})
+        self.assertTrue(result["isSuccess"])
+        self.assertEqual("9007199254740993", result.get("revision"))
+        self.assertEqual(13, result["sizeBytes"])
+        self.assertEqual(record["contentSha256"], result["contentSha256"])
+        self.assertNotIn("must-not-project", json.dumps(result))
+
+    def test_verified_read_binds_bytes_to_two_matching_inspections(self):
+        for scenario in ("match", "corrupt", "short", "missing", "permission", "wrong-id", "tombstoned",
+                         "changed", "digest-change", "after-denied", "bool-revision", "revision-overflow",
+                         "bool-size", "oversized", "timeout", "lost-after-body", "optimistic"):
+            with self.subTest(scenario=scenario):
+                client = DriveClient(self.client.config)
+                before, after = self._inspection(), self._inspection()
+                body = b"fixture-bytes"
+                if scenario == "corrupt":
+                    body = b"fixture-other"
+                elif scenario == "short":
+                    body = body[:-1]
+                elif scenario == "missing":
+                    del before["revision"]
+                elif scenario == "permission":
+                    before = {"isSuccess": False, "httpStatus": 403, "reasonCodes": ["engine_http_error"]}
+                elif scenario == "wrong-id":
+                    before["artifactId"] = "other"
+                elif scenario == "tombstoned":
+                    before["state"] = "Tombstoned"
+                elif scenario == "changed":
+                    after["revision"] -= 1
+                elif scenario == "digest-change":
+                    after["contentSha256"] = "e" * 64
+                elif scenario == "after-denied":
+                    after = {"isSuccess": False, "httpStatus": 403, "reasonCodes": ["engine_http_error"]}
+                elif scenario == "bool-revision":
+                    before["revision"] = True
+                elif scenario == "revision-overflow":
+                    before["revision"] = 1 << 63
+                elif scenario == "bool-size":
+                    before["sizeBytes"] = True
+                elif scenario == "oversized":
+                    before["sizeBytes"] = module._MAX_VERIFIED_READ_BYTES + 1
+                elif scenario == "optimistic":
+                    before.update(isSuccess=True, contentSha256="invalid")
+
+                inspections = iter((before, after))
+                paths = []
+
+                def transport(method, path, *, query, body=None, expect_binary=False, read_control=None):
+                    paths.append(path)
+                    self.assertEqual("GET", method)
+                    self.assertEqual({"purpose": "test-read", "correlationId": "example"}, query)
+                    self.assertIsNone(body)
+                    if not expect_binary:
+                        if scenario == "lost-after-body" and len(paths) == 3:
+                            raise DriveClientError("engine_unreachable")
+                        return next(inspections)
+                    response = mock.Mock(status=200)
+                    response.getheader.side_effect = lambda key, default=None: {
+                        "Content-Length": str(len(data)), "Content-Type": "application/octet-stream",
+                    }.get(key, default)
+                    response.read.side_effect = TimeoutError if scenario == "timeout" else [data, b""]
+                    return client._read_verified_response(mock.Mock(sock=None), response)
+
+                data = body
+                with mock.patch.object(client, "_request", side_effect=transport):
+                    result = client.execute("verifiedRead", {"artifactId": "artifact-1", "purpose": "test-read",
+                                                             "correlationId": "example"})
+                metadata_path = "/engine/v1/media/artifacts/artifact-1"
+                if scenario == "match":
+                    self.assertTrue(result["isSuccess"])
+                    self.assertEqual("9007199254740993", result.get("revision"))
+                    self.assertEqual(before["contentSha256"], result["contentSha256"])
+                    self.assertEqual(13, result["verifiedBytesRead"])
+                    self.assertEqual([metadata_path, metadata_path + "/content", metadata_path], paths)
+                else:
+                    self.assertFalse(result["isSuccess"])
+                    self.assertNotIn("verifiedBytesRead", result)
+                    self.assertNotIn("contentSha256", result)
+                    if scenario in ("missing", "permission", "wrong-id", "tombstoned", "bool-revision",
+                                    "revision-overflow", "bool-size", "oversized", "optimistic"):
+                        self.assertEqual([metadata_path], paths)
+                self.assertNotIn("fixture-", json.dumps(result))
+
+    def test_acquire_rejects_incomplete_or_contradictory_graph_settlement(self):
+        for scenario in ("empty", "unrelated", "empty-watch", "failed-unknown", "failed-missing",
+                         "failed-running", "failed-succeeded", "completed-failed", "mixed-failed-active",
+                         "wrong-status-type"):
+            with self.subTest(scenario=scenario):
+                client = DriveClient(self.client.config, self.contracts.name)
+                original = observation_cursor("scope", after_sequence=1)
+                following = observation_cursor("scope", after_sequence=2)
+                binding = {"scopeId": "scope", "invocationRef": "a" * 64, "connectionId": "conn-1",
+                           "submitted": True, "statusTerminal": False, "cursor": original,
+                           "requestBody": {"artifactId": "artifact-1", "maximumBytes": 4096}}
+                client._graph_bindings["acquire"] = binding
+                outer = "Failed" if scenario.startswith("failed-") else "Completed"
+                projection = observation_projection("scope", state="succeeded")
+                job = projection["jobs"][0]
+                if scenario == "unrelated":
+                    job["artifacts"] = [{"payloadSchemaId": "job.report.v1"}]
+                elif scenario == "failed-missing":
+                    del job["currentState"]
+                elif scenario == "failed-unknown":
+                    job["currentState"] = "unknown"
+                elif scenario == "failed-running":
+                    job["currentState"] = "running"
+                elif scenario == "completed-failed":
+                    job["currentState"] = "failed"
+                elif scenario == "wrong-status-type":
+                    outer = True
+                    job["artifacts"] = [{"payloadSchemaId": "external-media.retained-handle.v1",
+                                         "artifactId": "artifact-1", "hashAlgorithm": "sha256",
+                                         "contentHash": "d" * 64, "byteSize": 12}]
+                elif scenario == "mixed-failed-active":
+                    outer = "Failed"
+                    job["currentState"] = "failed"
+                    other = {"jobId": "job-2"}
+                    projection["jobs"].append({"contractVersion": 1, "job": other,
+                                               "currentState": "running", "artifacts": []})
+                    following["jobCursors"].append({"schemaVersion": 1, "job": other, "afterSequence": 1})
+                response = {"httpStatus": 200, "invocationRef": "a" * 64}
+                snapshot = {"projection": projection, "nextCursor": following}
+                if scenario == "empty-watch":
+                    response["watch"] = {**snapshot, "cursor": original, "changedJobs": [{"jobId": "job-1"}]}
+                    action = "graphWatch"
+                else:
+                    response["status"] = {**snapshot, "status": outer}
+                    action = "graphStatus"
+                with mock.patch.object(client, "_request", return_value=response):
+                    result = client.execute(action, {"graphKind": "acquire"})
+                self.assertFalse(result["isSuccess"])
+                self.assertFalse(binding["statusTerminal"])
+                self.assertEqual(original, binding["cursor"])
+                self.assertNotIn("retainedArtifact", result)
+                self.assertNotIn("retainedArtifactId", binding)
+                self.assertNotIn("graphNextCursor", result)
+                self.assertFalse(client._artifact_ids.get("conn-1"))
+
+    def test_binary_read_rejects_delayed_eof_and_unbounded_length_text(self):
+        for scenario in ("late-eof", "long-length"):
+            with self.subTest(scenario=scenario):
+                response = mock.Mock(status=200)
+                response.getheader.side_effect = lambda key, default=None: {
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": "1" if scenario == "late-eof" else "9" * 5000,
+                }.get(key, default)
+                now = [1.0]
+
+                def read(length):
+                    if response.read.call_count == 1:
+                        return b"x"
+                    now[0] += module._VERIFIED_READ_DEADLINE_SECONDS + 1
+                    return b""
+
+                response.read.side_effect = read
+                with mock.patch.object(module.time, "monotonic", side_effect=lambda: now[0]):
+                    try:
+                        result = self.client._read_verified_response(mock.Mock(sock=None), response)
+                    except ValueError:
+                        self.fail("Invalid response length must be a bounded diagnostic failure")
+                self.assertFalse(result["isSuccess"])
+                self.assertNotIn("verifiedBytesRead", result)
+                self.assertNotIn("contentSha256", result)
+                if scenario == "long-length":
+                    response.read.assert_not_called()
+                else:
+                    self.assertEqual(["engine_verified_read_timeout"], result["reasonCodes"])
+
     def test_acquire_projects_nested_publication_record_artifact(self):
         self.client._selection_refs["conn-1"] = {"selection-1"}
         response = {
@@ -248,8 +1273,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             "publication": {
                 "record": {
                     "artifactId": {"value": "artifact-nested"},
-                    "contentSha256": "a" * 64,
-                    "sizeBytes": 4096,
+                    "contentSha256": "a" * 64, "state": "Published", "tenantId": {"value": "tenant"},
+                    "metadata": {"sourceConnectionId": "conn-1", "sourceProvider": "google-drive"},
+                    "sizeBytes": 4096, "revision": 1,
                     "contentType": "application/dicom",
                 },
                 "contentDeduplicated": False,
@@ -258,8 +1284,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         }
         with mock.patch.object(self.client, "_request", return_value=response):
             result = self.client.execute("acquire", {
-                "connectionId": "conn-1", "selectionRef": "selection-1", "artifactId": "requested",
-                "maximumBytes": 1000, "publication": {
+                "connectionId": "conn-1", "selectionRef": "selection-1", "artifactId": "artifact-nested",
+                "maximumBytes": 4096, "publication": {
                     "fileName": "study.dcm", "role": "source", "kind": "SourceMedia",
                     "classification": "Restricted", "subjectIds": [], "allowedPurposes": ["diagnostic"],
                     "consentRequiredPurposes": [], "retentionPolicyId": "policy:test",
@@ -277,6 +1303,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             with self.assertRaisesRegex(DriveClientError, "unknown_asset_reference"):
                 self.client.execute("acquire", {"connectionId": "conn-1", "assetId": "other"})
             self.assertEqual(1, request.call_count)
+            request.return_value = {"isSuccess": True, "httpStatus": 200, "publication": {"record": {
+                "tenantId": {"value": "tenant"}, "artifactId": {"value": "artifact-1"}, "state": "Published",
+                "sizeBytes": 13, "revision": 1, "contentSha256": "a" * 64}}}
             acquired = self.client.execute("acquire", {
                 "connectionId": "conn-1", "selectionRef": "selection-1", "artifactId": "artifact-1",
                 "maximumBytes": "1000", "publication": {
@@ -1032,7 +2061,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         submit = {"isSuccess": True, "invocationRef": invocation, "scopeId": "scope-acquire",
                   "rootJobId": "job-acquire", "graphHash": "b" * 64, "status": "Completed",
                   "output": {"artifactId": "retained-graph"}}
-        payload = {"connectionId": "conn-1", "selectionRef": "selection-graph", "artifactId": "requested-artifact",
+        payload = {"connectionId": "conn-1", "selectionRef": "selection-graph", "artifactId": "retained-graph",
                    "maximumBytes": 1000, "publication": {"fileName": "study.dcm", "role": "source", "kind": "SourceMedia",
                    "classification": "Restricted", "subjectIds": [], "allowedPurposes": ["diagnostic"],
                    "consentRequiredPurposes": [], "retentionPolicyId": "policy:test", "retentionClass": "Tier1_Operational",
@@ -1069,7 +2098,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                                                    "submitted": True, "statusTerminal": False}
         response = {"httpStatus": 200, "invocationRef": invocation, "status": {"status": "Completed",
             "projection": observation_projection("scope-status", state="succeeded", artifacts=[{"payloadSchemaId": "external-media.retained-handle.v1",
-                "artifactId": "recovered-artifact", "contentHash": "sha256:abc", "byteSize": 4096,
+                "artifactId": "recovered-artifact", "hashAlgorithm": "sha256", "contentHash": "a" * 64, "byteSize": 4096,
                 "providerPath": "/must-not-escape"}]),
             "nextCursor": observation_cursor("scope-status")}}
         with mock.patch.object(self.client, "_request", return_value=response):
