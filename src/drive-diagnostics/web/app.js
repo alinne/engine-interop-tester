@@ -459,6 +459,19 @@ async function run(action, payload = {}, recovery = null) {
     if (typeof data?.isSuccess !== "boolean" || (response?.ok === false && data.isSuccess)) {
       data = {isSuccess: false, reasonCodes: ["diagnostic_response_invalid"]};
     }
+    if (data.isSuccess && (action === "release" || action === "delete")) {
+      const retired = payload.retainedArtifactId || payload.artifactId;
+      if (retired && retainedArtifact === retired) {
+        retainedArtifact = null;
+        retainedArtifactDetails = null;
+        renderRetainedArtifact(null);
+      }
+      // A tombstone may still need an explicit delete. Do not erase an ID
+      // typed while this response was in flight.
+      if (action === "delete" && byId("artifact-id").value.trim() === retired) {
+        byId("artifact-id").value = "";
+      }
+    }
     render(action, data);
   } catch (_) {
     if (isCurrent()) render(action, {isSuccess: false, reasonCodes: ["diagnostic_response_invalid"]});

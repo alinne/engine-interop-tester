@@ -320,6 +320,53 @@ async function checkCannotContinue() {
         self.assertIn('clearFiles({resetBrowse: false, clearArtifact: true})', source)
         self.assertIn('clearFiles({clearArtifact: true});', source)
 
+    def test_cleanup_forgets_retained_proof_but_preserves_an_explicit_delete_target(self):
+        script = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const elements = new Map();
+function element(id) {
+  if (!elements.has(id)) elements.set(id, {
+    value:'', textContent:'', hidden:false, dataset:{}, addEventListener() {},
+    replaceChildren() {}, removeAttribute(name) { delete this[name]; }
+  });
+  return elements.get(id);
+}
+let reply;
+let edit;
+const ctx = vm.createContext({
+  document:{getElementById:element, querySelectorAll:()=>[]}, Option:function(){}, URL,
+  async fetch(url) {
+    if (url === '/session') return {ok:true, json:async()=>({csrf:'test'})};
+    if (edit) element('artifact-id').value = edit;
+    return {ok:true, json:async()=>reply};
+  }
+});
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), ctx);
+(async () => {
+  element('connection').value = 'conn-1';
+  ctx.renderRetainedArtifact({artifactId:'artifact-1'});
+  reply = {isSuccess:false};
+  await ctx.runRetained('release');
+  assert.equal(ctx.retainedArtifactPayload().retainedArtifactId, 'artifact-1');
+  reply = {isSuccess:true};
+  await ctx.runRetained('release');
+  assert.equal(ctx.retainedArtifactPayload().retainedArtifactId, undefined);
+  assert.equal(ctx.retainedArtifactPayload().artifactId, 'artifact-1');
+  await ctx.runRetained('delete');
+  assert.equal(ctx.retainedArtifactPayload(), null);
+  ctx.renderRetainedArtifact({artifactId:'artifact-2'});
+  edit = 'artifact-3';
+  await ctx.runRetained('delete');
+  assert.equal(element('artifact-id').value, 'artifact-3');
+  assert.equal(ctx.retainedArtifactPayload().artifactId, 'artifact-3');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        app = Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js"
+        result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
+
     def test_retained_actions_support_reload_reference_and_explicit_delete(self):
         source = (Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js").read_text(encoding="utf-8")
         self.assertIn('if (retainedArtifact) return {retainedArtifactId: retainedArtifact};', source)

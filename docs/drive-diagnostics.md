@@ -295,6 +295,10 @@ add no Engine endpoint or compliance event.
   The bridge returns a terminal result once. It forgets an undelivered result when a later command
   can change accounts. A lost terminal reply or unknown ticket leaves closure unconfirmed. A new read
   cannot prove the old one closed.
+- After Engine confirms a tombstone or deletion for this artifact, the tester forgets its retained
+  binding and any matching pending acquisition. A tombstone leaves the ID visible for explicit
+  deletion. A successful deletion clears the matching field. A failed or mismatched reply does
+  not authorize a change to the binding.
 - A verified read checks the binding, byte count and hash. Revisions cross the browser boundary as
   positive decimal text from 1 through 9223372036854775807. ISO or DICOM opening needs its own
   reader result. A DICOM catalog describes metadata.
