@@ -589,6 +589,9 @@ class DriveClient:
                                      publication_revision=True)
             if not self._bind_source(publication["artifactId"], receipt):
                 return {"action": action, "isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
+        elif action in {"release", "delete"} and result.get("isSuccess"):
+            if not self._retire_artifact(route_body["__routeArtifactId"], epoch):
+                return {"action": action, "isSuccess": False, "reasonCodes": ["engine_verified_read_source_changed"]}
         elif action == "materialize" and result.get("isSuccess"):
             self._remember_artifacts(result, selected_connection)
         elif action in {"graphPrepareBrowse", "graphPrepareAcquire"} and result.get("isSuccess"):
@@ -641,22 +644,29 @@ class DriveClient:
         normalized = dict(result)
         status = result.get("httpStatus")
         if type(status) is not int or not 200 <= status < 300:
-            if action == "acquire" and result.get("isSuccess") is not False:
+            if action in {"acquire", "release", "delete"} and result.get("isSuccess") is not False:
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
             return normalized
         invalid = {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
-        if action == "inspect":
+        if action in {"inspect", "release", "delete"}:
+            # The broker returns the projected lifecycle record, including on
+            # tombstone/delete. An HTTP success alone cannot retire a source.
+            expected_name, expected_value = {
+                "inspect": ("Published", 1), "release": ("Tombstoned", 2), "delete": ("Deleted", 3),
+            }[action]
             artifact_id = result.get("artifactId")
             size, revision, digest = result.get("sizeBytes"), result.get("revision"), result.get("contentSha256")
             state = result.get("state")
             if (not request or status != 200 or result.get("isSuccess", True) is not True
                     or artifact_id != request.get("__routeArtifactId")
                     or not isinstance(artifact_id, str) or not _valid_opaque_artifact_id(artifact_id)
-                    or not (state == "Published" or type(state) is int and state == 1)
+                    or not (state == expected_name or type(state) is int and state == expected_value)
                     or type(revision) is not int or not 0 < revision < 1 << 63
                     or type(size) is not int or not 0 <= size < 1 << 63
                     or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)):
                 return invalid
+            if action != "inspect":
+                return {"httpStatus": status, "isSuccess": True, "state": expected_name}
             # JavaScript numbers cannot represent every signed 64-bit revision.
             return {"httpStatus": status, "isSuccess": True, "artifactId": artifact_id,
                     "state": "Published", "revision": str(revision), "sizeBytes": size,
@@ -1626,6 +1636,23 @@ class DriveClient:
             if self._active_read is not None:
                 self._active_read._stop("engine_verified_read_source_changed")
             self._reset_collections()
+
+    def _retire_artifact(self, artifact: str, epoch: int) -> bool:
+        with self._read_lock:
+            # A late response must not erase a newer account's binding. A
+            # matching pending graph must not recreate a retired receipt.
+            if epoch != self._binding_epoch:
+                return False
+            self._source_receipts.pop(artifact, None)
+            self._pending_receipts.pop(artifact, None)
+            for references in self._artifact_ids.values():
+                references.discard(artifact)
+            binding = self._graph_bindings.get("acquire")
+            if binding is not None:
+                target = _canonical_artifact_value(binding.get("requestBody", {}).get("artifactId"))
+                if artifact in (target, binding.get("retainedArtifactId")):
+                    del self._graph_bindings["acquire"]
+            return True
 
     def _reset_collections(self) -> None:
         # A refresh is an account/binding boundary even when a provider reuses
