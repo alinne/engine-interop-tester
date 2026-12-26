@@ -1,12 +1,14 @@
 """Socket-level conformance checks using synthetic Drive bytes and isolated local TLS."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.server
 import importlib.util
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import socket
 import ssl
@@ -48,7 +50,7 @@ def contexts():
         raise unittest.SkipTest("TLS fixture requires POSIX /dev/fd and OpenSSL")
     issued = subprocess.run([tool, "req", "-x509", "-nodes", "-newkey", "ec", "-pkeyopt",
                              "ec_paramgen_curve:P-256", "-subj", "/CN=127.0.0.1", "-addext",
-                             "subjectAltName=IP:127.0.0.1", "-days", "1", "-keyout", "-", "-out", "-"],
+                             "subjectAltName=IP:127.0.0.1,DNS:localhost", "-days", "1", "-keyout", "-", "-out", "-"],
                             capture_output=True, timeout=5, check=True)
     key, sep, tail = issued.stdout.partition(b"-----BEGIN CERTIFICATE-----")
     if not sep or b"PRIVATE KEY" not in key:
@@ -79,6 +81,12 @@ class LocalEndpoint(http.server.HTTPServer):
         raw, addr = super().get_request()
         raw.settimeout(2)
         try:
+            if self.mode == "held-handshake":
+                # Wait for the client to enter TLS before permitting cancellation.
+                if raw.recv(1, socket.MSG_PEEK):
+                    self.entered.set()
+                    self.done.wait(2)
+                raise OSError("test endpoint did not complete TLS")
             if self.mode == "handshake":
                 self.entered.set()
                 self.done.wait(1.4)
@@ -213,8 +221,8 @@ class DriveReadTransport(unittest.TestCase):
         self.fixture = fixtures.OptionalDriveCapabilityTests()
         self.target = self.fixture._catalog_target()
 
-    def make_client(self, pin):
-        cfg = engine.Config(f"https://127.0.0.1:{self.srv.server_port}", "fixture-token",
+    def make_client(self, pin, host="127.0.0.1"):
+        cfg = engine.Config(f"https://{host}:{self.srv.server_port}", "fixture-token",
                             "product", "env", "tenant", "workspace", "consumer",
                             user_id="fixture-user", certificate_sha256=pin)
         client = engine.DriveClient(cfg, timeout=0.35)
@@ -564,6 +572,95 @@ class DriveReadTransport(unittest.TestCase):
                 return
             time.sleep(0.005)
         self.fail("verified read did not reach the expected state")
+
+    def cancel_setup(self, entered, release):
+        control = engine.VerifiedReadControl()
+        self.client.timeout = 2.0
+        results = []
+        worker = threading.Thread(target=lambda: results.append(
+            self.attempt("normal", read_control=control)))
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            control.cancel()
+            worker.join(0.5)
+            self.assertFalse(worker.is_alive(), "cancel did not interrupt connection setup")
+            self.assert_refused(results[0])
+            self.assertEqual(results[0]["reasonCodes"], ["engine_verified_read_cancelled"])
+            self.assertIsNone(self.client._active_read)
+            self.assertEqual(self.srv.calls, [])
+        finally:
+            release.set()
+            worker.join(3)
+
+    def test_cancel_during_tcp_setup(self):
+        self.acquire()
+        entered, release = threading.Event(), threading.Event()
+
+        def blocking(*args):
+            entered.set()
+            release.wait(2)
+            raise TimeoutError()
+
+        def pending(read, write, error, timeout):
+            entered.set()
+            release.wait(min(2, timeout))
+            return [], [], []
+
+        with mock.patch.object(socket.socket, "connect", blocking), \
+                mock.patch.object(socket.socket, "connect_ex", return_value=errno.EINPROGRESS), \
+                mock.patch.object(select, "select", pending):
+            self.cancel_setup(entered, release)
+        self.assertTrue(self.attempt("normal")["isSuccess"])
+
+    def test_cancel_during_hostname_resolution_joins_resolver(self):
+        self.client = self.make_client(self.pin, "localhost")
+        self.acquire()
+        entered, release = threading.Event(), threading.Event()
+        children = []
+        launch = subprocess.Popen
+
+        def blocking(*args):
+            entered.set()
+            release.wait(2)
+            raise TimeoutError()
+
+        def stalled(argv, **kwargs):
+            self.assertNotIn("localhost", " ".join(argv))
+            self.assertFalse(any(k.startswith("ENGINE_") for k in kwargs["env"]))
+            child = launch([sys.executable, "-I", "-S", "-B", "-c", "import time; time.sleep(3)"],
+                           **kwargs)
+            children.append(child)
+            entered.set()
+            return child
+
+        with mock.patch.object(socket, "getaddrinfo", blocking), \
+                mock.patch.object(subprocess, "Popen", stalled):
+            self.cancel_setup(entered, release)
+        self.assertEqual(len(children), 1)
+        self.assertIsNotNone(children[0].returncode)
+        self.assertTrue(children[0].stdout.closed)
+        self.assertTrue(self.attempt("normal")["isSuccess"])
+
+    def test_browser_cancel_during_tls_setup_releases_reader_before_peer_returns(self):
+        post, handle, server, _ = self.begin_ui_read("held-handshake")
+        try:
+            self.assertTrue(self.srv.entered.wait(1))
+            worker = server.current_read.worker
+            self.assertEqual(post("verifiedReadCancel", handle), {"state": "stopping"})
+            worker.join(0.5)
+            self.assertFalse(worker.is_alive(), "cancel left the reader blocked in TLS")
+            stopped = self.wait_ui_read(post, handle)
+            self.assert_refused(stopped)
+            self.assertEqual(stopped["reasonCodes"], ["engine_verified_read_cancelled"])
+            self.assertIsNone(self.client._active_read)
+            self.assertIsNone(server.current_read)
+            self.assertEqual(self.srv.calls, [])
+        finally:
+            self.srv.mode = "normal"
+            self.srv.done.set()
+        new = post("verifiedReadBegin", self.target)["readId"]
+        self.assertTrue(self.wait_ui_read(post, {"readId": new})["isSuccess"])
 
     def test_browser_cancel_interrupts_verified_socket_and_rejects_old_handle(self):
         post, handle, _, _ = self.begin_ui_read("cancel")
