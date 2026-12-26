@@ -645,6 +645,31 @@ class DriveReadTransport(unittest.TestCase):
         self.assertTrue(children[0].stdout.closed)
         self.assertTrue(self.attempt("normal")["isSuccess"])
 
+    def test_setup_guard_natural_resolver_exit_preserves_deadline(self):
+        # Simulate an OS reporting child exit between the pending poll and kill.
+        budget = mock.Mock(side_effect=[1.0, TimeoutError()])
+        with mock.patch.object(subprocess, "Popen") as launch:
+            child = launch.return_value.__enter__.return_value
+            child.poll.return_value = None
+            child.kill.side_effect = ProcessLookupError()
+            with self.assertRaises(TimeoutError):
+                engine._read_addresses("localhost", self.srv.server_port, budget)
+            child.communicate.assert_called_once_with()
+
+    def test_setup_guard_missing_connection_hook_refuses_before_dial(self):
+        self.acquire()
+        transport = mock.Mock(spec_set=["connect", "close", "request", "sock", "_create_connection"])
+        transport._create_connection = None
+        transport.connect.side_effect = OSError("unexpected dial")
+        with mock.patch.object(engine.http.client, "HTTPSConnection", return_value=transport):
+            result = self.attempt("normal")
+        self.assert_refused(result)
+        self.assertEqual(result["reasonCodes"], ["engine_unreachable"])
+        transport.connect.assert_not_called()
+        transport.request.assert_not_called()
+        transport.close.assert_called_once_with()
+        self.assertIsNone(self.client._active_read)
+
     def test_hostname_lookup_timeout_reaps_resolver_before_retry(self):
         self.client = self.make_client(self.pin, "localhost")
         self.acquire()
