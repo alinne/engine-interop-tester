@@ -260,6 +260,24 @@ class ServerTests(unittest.TestCase):
             self.assertTrue(json.load(response)["isSuccess"])
         self.assertEqual([("delete", payload)], self.client.calls)
 
+    def test_catalog_needs_only_the_current_account_and_acquired_reference(self):
+        csrf = self.bootstrap()
+        target = {"connectionId": "fixture-a", "retainedArtifactId": "fixture-1"}
+        for payload in ({"artifactId": "fixture-1"}, {"retainedArtifactId": "fixture-1"},
+                        {**target, "artifactId": "fixture-2"}, {**target, "revision": 4},
+                        {**target, "purpose": "untrusted"}, {**target, "connectionId": ""},
+                        {**target, "retainedArtifactId": "bad/id"}):
+            with self.subTest(payload=payload):
+                with self.assertRaises(HTTPError) as rejected:
+                    self.post({"action": "dicomCatalog", "payload": payload}, csrf=csrf)
+                self.assertEqual(400, rejected.exception.code)
+                rejected.exception.close()
+        self.assertEqual([], self.client.calls)
+        with self.post({"action": "dicomCatalog", "payload": target}, csrf=csrf) as response:
+            self.assertEqual("no-store", response.headers["Cache-Control"])
+            self.assertIs(json.load(response)["isSuccess"], True)
+        self.assertEqual([("dicomCatalog", target)], self.client.calls)
+
     def test_unknown_action_is_rejected(self):
         csrf = self.bootstrap()
         with self.assertRaises(HTTPError) as error:

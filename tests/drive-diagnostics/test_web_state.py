@@ -46,6 +46,267 @@ assert.equal(element('selection').textContent, 'Select one downloadable file.');
         result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True)
         self.assertEqual(0, result.returncode, result.stderr)
 
+    def test_browse_page_lifetime(self):
+        script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const elements = new Map(), requests = [], replies = [], requestedActions = [];
+function element(id) {
+  if (!elements.has(id)) elements.set(id, {
+    value: '', hidden: false, textContent: '', dataset: {}, children: [],
+    addEventListener(type, fn) { this[type] = fn; },
+    add(child) { this.children.push(child); },
+    replaceChildren(...children) { this.children = children; this.value = ''; },
+    removeAttribute(name) { delete this[name]; }
+  });
+  return elements.get(id);
+}
+const ui = vm.createContext({
+  document: {getElementById: element, querySelectorAll: () => []},
+  Option: function(text, value) { this.text = text; this.value = value; },
+  fetch: async (url, options) => {
+    if (url === '/session') return {ok: true, json: async () => ({csrf: 'test'})};
+    requestedActions.push(JSON.parse(options.body).action);
+    requests.push(JSON.parse(options.body).payload);
+    const reply = replies.shift();
+    if (reply instanceof Error) throw reply;
+    if (reply === 'invalid-json') return {ok: true, json: async () => { throw new SyntaxError('bad'); }};
+    if (reply === 'http-error') return {ok: false, json: async () => page('bad')};
+    return {ok: true, json: async () => reply};
+  }, URL
+});
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), ui);
+const page = token => ({isSuccess: true, continuationToken: token,
+  collections: [{collectionRef: 'folder1', kind: 'folder'}], assets: []});
+const result = () => JSON.parse(element('result').textContent);
+async function click(id, reply) {
+  if (reply !== undefined) replies.push(reply);
+  element(id).click();
+  await new Promise(resolve => setImmediate(resolve));
+}
+function checkStopped(reason) {
+  assert.equal(element('status').dataset.failed, 'true');
+  assert.deepEqual(result(), {isSuccess: false, reasonCodes: [reason]});
+  assert.equal(element('next-page').hidden, true);
+  assert.equal(element('pagination').hidden, true);
+  assert.equal(element('folder').children.length, 1);
+}
+async function checkCannotContinue() {
+  const count = requests.length;
+  await click('next-page');
+  assert.equal(requests.length, count);
+}
+(async () => {
+  element('connection').value = 'first';
+  element('view').value = 'shared-with-me';
+  await click('folders', page('A'));
+  assert.equal(element('next-page').hidden, false);
+  switch (process.argv[2]) {
+    case 'repeat':
+    case 'cycle':
+      if (process.argv[2] === 'cycle') await click('next-page', page('B'));
+      await click('next-page', {isSuccess: true, nextPageToken: 'A',
+        collections: [{collectionRef: 'discard'}]});
+      checkStopped('continuation_token_repeated');
+      await checkCannotContinue();
+      break;
+    case 'retry':
+      await click('next-page', new Error('offline'));
+      assert.deepEqual(result().reasonCodes, ['diagnostic_transport_failed']);
+      assert.equal(element('next-page').hidden, false);
+      assert.equal(element('status').dataset.failed, 'true');
+      await click('next-page', page('B'));
+      assert.deepEqual(requests[2], requests[1]);
+      assert.equal(requests[2].continuationToken, 'A');
+      await click('next-page', page('A'));
+      checkStopped('continuation_token_repeated');
+      break;
+    case 'expired':
+      await click('next-page', {isSuccess: false, reasonCodes: ['cloud_pagination_cursor_invalid']});
+      checkStopped('cloud_pagination_cursor_invalid');
+      await checkCannotContinue();
+      break;
+    case 'reset':
+      for (const action of ['folders', 'open-folder', 'view', 'connection']) {
+        if (action === 'open-folder') element('folder').value = 'folder1';
+        if (action !== 'folders') {
+          const control = element(action === 'open-folder' ? 'folder' : action);
+          if (action !== 'open-folder') control.value = action === 'view' ? 'my-drive' : 'second';
+          control.change();
+          await checkCannotContinue();
+        }
+        await click(action === 'open-folder' ? action : 'folders', page('A'));
+        assert.equal(result().isSuccess, true);
+        assert.equal(element('next-page').hidden, false);
+        assert.equal(requests.at(-1).continuationToken, undefined);
+        if (action === 'open-folder') assert.equal(requests.at(-1).locationRef, 'folder1');
+      }
+      await click('next-page', page(null));
+      assert.equal(requests.at(-1).connectionId, 'second');
+      assert.equal(requests.at(-1).locationKind, 'my_drive_root');
+      assert.equal(element('next-page').hidden, true);
+      await checkCannotContinue();
+      break;
+    case 'folder-retry':
+      element('folder').value = 'folder1';
+      element('folder').change();
+      await click('open-folder', page('A'));
+      await click('next-page', new Error('offline'));
+      await click('next-page', page('B'));
+      assert.deepEqual(requests.at(-1), {connectionId: 'first', locationKind: 'folder',
+        locationRef: 'folder1', continuationToken: 'A'});
+      assert.equal(result().isSuccess, true);
+      break;
+    case 'graph':
+      ui.render('graphSubmitBrowse', page('graph-only'));
+      assert.equal(element('next-page').hidden, true);
+      await checkCannotContinue();
+      break;
+    case 'revoke':
+      ui.render('revoke', {isSuccess: true});
+      await checkCannotContinue();
+      assert.equal(element('connection').value, '');
+      break;
+    case 'late-failure':
+    case 'late':
+      replies.push(process.argv[2] === 'late' ? page('late-account-cursor') : new Error('offline'));
+      element('next-page').click();
+      element('connection').value = 'second';
+      element('connection').change();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(element('result').textContent, 'No current result.');
+      assert.equal(element('next-page').hidden, true);
+      await checkCannotContinue();
+      break;
+    case 'late-acquire':
+    case 'late-connections':
+    case 'late-materialize':
+    case 'late-graphStatus':
+    case 'late-graphSubmitAcquire': {
+      const action = process.argv[2].slice(5);
+      replies.push({isSuccess: true, retainedArtifact: {artifactId: 'old-artifact'},
+        connections: [{connectionId: 'old'}], scopeId: 'old-scope', invocationRef: 'old-invocation'});
+      const pending = ui.run(action, {connectionId: 'first'});
+      element('connection').value = 'second';
+      element('connection').change();
+      await pending;
+      assert.equal(element('connection').value, 'second');
+      assert.equal(element('artifact-id').value, '');
+      assert.equal(element('graph-scope-id').value, '');
+      assert.equal(element('result').textContent, 'No current result.');
+      break;
+    }
+    case 'stale-same-account': {
+      replies.push({isSuccess: true, artifactId: 'old-artifact'});
+      const pending = ui.run('acquire', {connectionId: 'first'});
+      element('connection').change();
+      await pending;
+      assert.equal(element('artifact-id').value, '');
+      assert.equal(element('result').textContent, 'No current result.');
+      break;
+    }
+    case 'graph-submit':
+      await click('graph-prepare-browse', {isSuccess: true});
+      await click('graph-submit', {...page('graph-page'), graphNextCursor: {sequence: 7}});
+      assert.equal(requests.at(-1).graphKind, 'browse');
+      assert.deepEqual(JSON.parse(element('graph-cursor').value), {sequence: 7});
+      await checkCannotContinue();
+      await click('folders', page('A'));
+      await click('next-page', page('A'));
+      checkStopped('continuation_token_repeated');
+      break;
+    case 'invalid-json':
+    case 'http-error':
+    case 'invalid-token':
+    case 'overlong-token':
+    case 'conflicting-token':
+    case 'missing-token': {
+      const faults = {'invalid-token': page({}), 'overlong-token': page('x'.repeat(4097)),
+        'conflicting-token': {...page('B'), nextPageToken: 'C'}, 'missing-token': {...page(null), hasMore: true}};
+      await click('next-page', faults[process.argv[2]] || process.argv[2]);
+      checkStopped('diagnostic_response_invalid');
+      await checkCannotContinue();
+      break;
+    }
+    case 'terminal-error':
+      await click('next-page', {isSuccess: false, reasonCodes: ['cloud_external_media_access_denied'],
+        retryable: true, retainedArtifact: {artifactId: 'invalid'}});
+      assert.equal(element('artifact-id').value, '');
+      assert.equal(element('next-page').hidden, true);
+      await checkCannotContinue();
+      break;
+    case 'catalog':
+    case 'catalog-late':
+    case 'catalog-manual': {
+      const count = requests.length;
+      assert.equal(element('iso-catalog').disabled, true);
+      element('artifact-id').value = 'manual-id';
+      await click('iso-catalog');
+      assert.equal(requests.length, count);
+      if (process.argv[2] === 'catalog-manual') break;
+      ui.render('acquire', {isSuccess: true, retainedArtifactId: 'acquired-id'});
+      assert.equal(element('iso-catalog').disabled, false);
+      const response = {isSuccess: true, reportedMetadataComplete: true, instanceCount: 2,
+        openVerified: false, diagnosticOnly: true};
+      replies.push(response);
+      const pending = element('iso-catalog').click();
+      if (process.argv[2] === 'catalog-late') {
+        element('connection').value = 'second';
+        element('connection').change();
+      }
+      await pending;
+      assert.equal(requests.length, count + 1);
+      assert.equal(requestedActions.at(-1), 'dicomCatalog');
+      assert.deepEqual(requests.at(-1), {connectionId: 'first', retainedArtifactId: 'acquired-id'});
+      if (process.argv[2] === 'catalog-late') {
+        assert.equal(element('iso-catalog').disabled, true);
+        assert.ok(!element('result').textContent.includes('instanceCount'));
+      } else {
+        assert.equal(result().instanceCount, 2);
+        assert.match(element('status').textContent, /metadata/i);
+        element('artifact-id').value = 'typed-id';
+        element('artifact-id').input();
+        assert.equal(element('iso-catalog').disabled, true);
+      }
+      break;
+    }
+    case 'failed-acquire':
+      replies.push({isSuccess: false, retainedArtifact: {artifactId: 'failed-artifact'}});
+      await ui.run('acquire', {connectionId: 'first'});
+      assert.equal(element('artifact-id').value, '');
+      assert.equal(element('status').dataset.failed, 'true');
+      break;
+    case 'bound':
+    case 'last':
+      for (let index = 2; index <= 128; index++) {
+        await click('next-page', page(String(index)));
+        assert.equal(result().isSuccess, true);
+      }
+      await click('next-page', page(process.argv[2] === 'last' ? null : '129'));
+      if (process.argv[2] === 'bound') checkStopped('continuation_history_limit');
+      else assert.equal(result().isSuccess, true);
+      assert.equal(element('next-page').hidden, true);
+      await checkCannotContinue();
+      break;
+    default: assert.fail('unknown scenario');
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        app = Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js"
+        for scenario in ("repeat", "cycle", "retry", "expired", "reset", "late", "late-failure",
+                         "folder-retry", "graph", "revoke", "bound", "last", "late-acquire",
+                         "late-connections", "late-materialize", "late-graphStatus", "late-graphSubmitAcquire",
+                         "stale-same-account", "graph-submit", "invalid-json", "http-error", "invalid-token",
+                         "overlong-token", "conflicting-token", "missing-token", "terminal-error", "failed-acquire",
+                         "catalog", "catalog-late", "catalog-manual"):
+            with self.subTest(scenario=scenario):
+                result = subprocess.run(
+                    ["node", "-e", script, str(app), scenario],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(0, result.returncode, result.stderr)
+
     def test_browse_cursor_is_invalidated_when_view_changes(self):
         source = (Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js").read_text(encoding="utf-8")
         page = (Path(__file__).parents[2] / "src/drive-diagnostics/web/index.html").read_text(encoding="utf-8")
@@ -376,4 +637,134 @@ assert.match(element('retained-artifact-status').textContent, /No retained artif
 """
         app = Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js"
         result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_browser_verified_read_progress_cancel_and_late_result(self):
+        script = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const elements = new Map();
+function element(id) {
+  if (!elements.has(id)) elements.set(id, {
+    value: '', textContent: '', hidden: false, disabled: false, dataset: {},
+    addEventListener(name, callback) { this[name] = callback; },
+    replaceChildren() { this.value = ''; }, removeAttribute(name) { delete this[name]; }
+  });
+  return elements.get(id);
+}
+const ticket = '1'.repeat(32);
+const calls = [];
+const scripts = [];
+const ctx = vm.createContext({
+  document: {getElementById: element, querySelectorAll: sel => sel.includes("button") ? [...elements.values()] : []},
+  Option: function() {}, URL, AbortSignal, setTimeout, clearTimeout,
+  async fetch(url, options) {
+    if (url === '/session') return {ok:true, json:async () => ({csrf:'test'})};
+    const {action, payload} = JSON.parse(options.body);
+    assert.equal(url, '/action');
+    assert.equal(options.headers['X-Drive-CSRF'], 'test');
+    if (action !== 'verifiedReadBegin') assert.deepEqual(payload, {readId:ticket});
+    calls.push(action);
+    const next = scripts.shift();
+    assert.ok(next);
+    return {ok:true, json: async () => next()};
+  }
+});
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), ctx);
+const start = () => ({state:'pending', readId:ticket});
+const wait = () => new Promise(r => setTimeout(r, 5));
+const terminal = result => ({state:'closed', result:{action:'verifiedRead', ...result}});
+const success = () => terminal({isSuccess:true, openVerified:false, diagnosticOnly:true, reasonCodes:[], sourceBinding:"inspectionOnly", acquisitionRevisionVerified:false, revision:"9007199254740993", contentSha256:"a".repeat(64), verifiedBytesRead:42});
+async function check() {
+  await wait();
+  element('artifact-id').value = 'sample';
+  element('connection').value = 'owner-A';
+  const cancel = element('cancel-read');
+  assert.equal(cancel.hidden, true);
+  scripts.push(start, () => ({state:'pending',bytesRead:4,totalBytes:42}),
+               () => ({state:'stopping'}),
+               () => terminal({isSuccess:false,reasonCodes:['engine_verified_read_cancelled']}));
+  const task = element('verified-read').click();
+  for (let i=0; i<150 && !element('read-progress').textContent.includes('4 of 42'); i++) await wait();
+  assert.match(element('read-progress').textContent, /4 of 42/);
+  assert.equal(cancel.hidden, false);
+  assert.equal(cancel.disabled, false);
+  assert.equal(element('verified-read').disabled, true);
+  cancel.click();
+  cancel.click();
+  await task;
+  assert.deepEqual(calls.splice(0), ['verifiedReadBegin','verifiedReadProgress','verifiedReadCancel','verifiedReadProgress']);
+  assert.equal(cancel.hidden, true);
+  assert.equal(element('verified-read').disabled, false);
+  assert.equal(element('status').dataset.failed, 'true');
+  assert.match(element('result').textContent, /engine_verified_read_cancelled/);
+  scripts.push(start, success);
+  await element('verified-read').click();
+  assert.equal(element('status').dataset.failed, 'false');
+  assert.match(element('status').textContent, /42 bytes/);
+  assert.ok(!element('result').textContent.includes(ticket));
+  assert.match(element('result').textContent, /9007199254740993/);
+  for (const changed of [{revision:9007199254740992}, {openVerified:true}, {diagnosticOnly:false},
+                          {sourceBinding:"publicationRevision"}, {acquisitionRevisionVerified:true},
+                          {revision:"9223372036854775808"}, {reasonCodes:["unsuccessful"]},
+                          {contentSha256:"invalid"}, {verifiedBytesRead:0}]) {
+    scripts.push(start, () => terminal({...success().result, ...changed}));
+    await element('verified-read').click();
+    assert.equal(element('status').dataset.failed, 'true', JSON.stringify(changed));
+  }
+  for (const field of ["artifact-id","access-purpose"]) {
+    scripts.push(start, () => {
+      element(field).value = 'updated';
+      element(field).input();
+      return success();
+    });
+    await element('verified-read').click();
+    assert.equal(element('result').textContent, 'No current result.');
+    assert.equal(element('read-progress').textContent, '');
+    assert.equal(cancel.hidden, true);
+  }
+  scripts.push(start, () => ({state:'pending',bytesRead:44,totalBytes:42}), () => ({state:'stopping'}));
+  await element('verified-read').click();
+  assert.equal(element('status').dataset.failed, 'true');
+  assert.equal(calls.at(-1), 'verifiedReadCancel');
+  // A lost poll can be recovered only through the original ticket.
+  calls.length = 0;
+  const lost = () => { throw new Error("lost"); };
+  scripts.push(start, lost, () => ({state:"stopping"}), lost, lost);
+  await element('verified-read').click();
+  assert.equal(element('status').dataset.failed, 'true');
+  assert.match(element('result').textContent, /verified_read_closure_unconfirmed/);
+  assert.equal(cancel.hidden, false);
+  assert.equal(cancel.textContent, "Check read status");
+  assert.ok(!element('result').textContent.includes(ticket));
+  scripts.push(() => ({state:"stopping"}), () => terminal({isSuccess:false,reasonCodes:["verified_read_expired"]}));
+  await cancel.click();
+  assert.equal(calls.filter(c => c === "verifiedReadBegin").length, 1);
+  assert.equal(calls.filter(c => c === "verifiedReadCancel").length, 1);
+  assert.equal(cancel.hidden, true);
+  assert.match(element('result').textContent, /verified_read_expired/);
+  scripts.push(start, lost, () => ({state:"stopping"}), lost, lost);
+  await element('verified-read').click();
+  assert.equal(cancel.hidden, false);
+  element("artifact-id").input();
+  assert.equal(cancel.hidden, true);
+  const n = calls.length;
+  await cancel.click();
+  assert.equal(calls.length, n);
+  scripts.push(start, () => {
+    element('connection').value='owner-B';
+    element('connection').change();
+    return success();
+  });
+  await element('verified-read').click();
+  assert.equal(element('result').textContent, 'No current result.');
+  assert.equal(element('read-progress').textContent, '');
+  assert.equal(cancel.hidden, true);
+  assert.equal(scripts.length,0);
+}
+check().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        app = Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js"
+        result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True, timeout=6)
         self.assertEqual(0, result.returncode, result.stderr)
