@@ -5,10 +5,23 @@ let retainedArtifact = null;
 let retainedArtifactDetails = null;
 let continuationToken = null;
 let browseContext = null;
+// Bound local history to CloudAssetPaginationCursorStore.MaxPages. These are
+// opaque Engine cursors. Only Engine can decide whether one is still valid.
+const MAX_BROWSE_CURSORS = 128;
+const browseHistory = new Set();
+let activeRequest = null;
+let pendingActions = 0;
 let folderRecords = new Map();
 let graphPreparedKind = null;
 const byId = id => document.getElementById(id);
 const connectionId = () => byId("connection").value;
+let catalogBinding = null;
+function syncCatalogButton() {
+  byId("iso-catalog").disabled = !!pendingActions || !catalogBinding
+    || catalogBinding.id !== retainedArtifact || catalogBinding.connection !== connectionId()
+    || byId("artifact-id").value.trim() !== retainedArtifact;
+}
+syncCatalogButton();
 function clearResult(message = "Selection changed. Run an action to refresh the diagnostic result.") {
   byId("status").dataset.failed = "false";
   byId("status").textContent = message;
@@ -21,7 +34,12 @@ function clearFiles({resetBrowse = true, clearArtifact = false} = {}) {
   byId("pagination").hidden = true;
   byId("next-page").hidden = true;
   continuationToken = null;
-  if (resetBrowse) browseContext = null;
+  if (resetBrowse) {
+    forgetRecovery();
+    browseContext = null;
+    browseHistory.clear();
+    activeRequest = null;
+  }
   if (clearArtifact) {
     retainedArtifact = null;
     retainedArtifactDetails = null;
@@ -46,6 +64,8 @@ function clearConnectionState() {
   byId("connection").value = "";
 }
 function renderRetainedArtifact(record) {
+  catalogBinding = null;
+  syncCatalogButton();
   const element = byId("retained-artifact-status");
   if (!element) return;
   if (!record || typeof record !== "object" || typeof record.artifactId !== "string") {
@@ -96,14 +116,39 @@ function publicationPayload() {
     idempotencyKey: byId("publication-idempotency").value.trim()
   };
 }
-function render(action, data) {
+function render(action, data, retryToken = null) {
+  let next = null;
+  if (action === "browse" && data.isSuccess === true) {
+    next = data.continuationToken ?? data.nextPageToken ?? null;
+    if ((next !== null && (typeof next !== "string" || !next.trim() || next.length > 4096))
+        || (data.nextPageToken != null && data.nextPageToken !== next)
+        || (!next && data.hasMore === true)) {
+      data = {isSuccess: false, reasonCodes: ["diagnostic_response_invalid"]};
+      next = null;
+    } else if (next && browseHistory.has(next)) {
+      data = {isSuccess: false, reasonCodes: ["continuation_token_repeated"]};
+    } else if (next && browseHistory.size >= MAX_BROWSE_CURSORS) {
+      data = {isSuccess: false, reasonCodes: ["continuation_history_limit"]};
+    } else if (next) {
+      browseHistory.add(next);
+    }
+  }
   // HTTP success is transport evidence only; Engine's result controls the status.
   const success = data.isSuccess === true;
   byId("status").dataset.failed = String(!success);
   byId("status").textContent = success ? "Engine request succeeded." : "Request did not complete successfully. See reason codes below.";
   byId("result").textContent = JSON.stringify(data, null, 2);
+  if (action === "verifiedRead" && data.reasonCodes?.includes("verified_read_closure_unconfirmed")) {
+    byId("status").textContent = "Read may still be stopping. Check its status before starting another read.";
+  }
+  if (action === "verifiedRead" && success) {
+    byId("status").textContent = "Verified " + data.verifiedBytesRead + " bytes. The file was not opened.";
+  }
+  if (action === "dicomCatalog" && success) {
+    byId("status").textContent = "Engine reported ISO metadata. No images were decoded or displayed.";
+  }
   if (action === "revoke" && success) clearConnectionState();
-  if (data.retainedArtifact && typeof data.retainedArtifact === "object") renderRetainedArtifact(data.retainedArtifact);
+  if (success && data.retainedArtifact && typeof data.retainedArtifact === "object") renderRetainedArtifact(data.retainedArtifact);
   if (action === "start") {
     const link = byId("consent");
     link.hidden = true;
@@ -132,8 +177,10 @@ function render(action, data) {
     }
     if (success && browseContext?.locationRef) byId("folder").value = browseContext.locationRef;
     renderAssets(success ? (data.assets || data.items || []) : []);
-    continuationToken = success ? (data.continuationToken || data.nextPageToken || null) : null;
-    if (!success) browseContext = null;
+    // Never send a graph result's cursor through the direct browse action.
+    continuationToken = success ? next : retryToken;
+    if (!continuationToken) browseHistory.clear();
+    if (!success && !retryToken) browseContext = null;
   }
   if (action === "collections") {
     clearFiles();
@@ -147,6 +194,10 @@ function render(action, data) {
     const publicationArtifact = data.publication?.artifactId;
     const id = data.retainedArtifactId || data.artifactId || publicationArtifact || data.artifacts?.[0]?.retainedArtifactId || data.artifacts?.[0]?.artifactId || null;
     if (id) renderRetainedArtifact({artifactId: id});
+    if (id && action === "acquire" && connectionId()) {
+      catalogBinding = {id, connection: connectionId()};
+      syncCatalogButton();
+    }
   }
   if (["graphSubmitAcquire", "graphStatus"].includes(action) && success && data.retainedArtifact) {
     renderRetainedArtifact(data.retainedArtifact);
@@ -222,26 +273,200 @@ function assetDownloadability(asset) {
 function isDownloadableAsset(asset) {
   return assetDownloadability(asset) !== "unavailable";
 }
-async function run(action, payload = {}) {
+// Local read tickets are single-use and never become Engine inputs or UI results.
+const readCancel = byId("cancel-read");
+const readProgress = byId("read-progress");
+readCancel.hidden = true;
+let stopRead = null;
+let checkStoppedRead = null;
+function forgetRecovery() {
+  if (!checkStoppedRead) return;
+  checkStoppedRead = null;
+  readCancel.hidden = true;
+}
+readCancel.addEventListener("click", () => stopRead ? stopRead() : checkStoppedRead?.());
+
+async function readAction(action, payload) {
+  const response = await fetch("/action", {
+    method: "POST", credentials: "same-origin", signal: AbortSignal.timeout(5000),
+    headers: {"Content-Type": "application/json", "X-Drive-CSRF": csrf},
+    body: JSON.stringify({action, payload})
+  });
+  const value = await response.json();
+  if (!response.ok) throw new Error("read_control_unavailable");
+  return value;
+}
+
+// The reader sends positive Int64 revisions as decimal strings. Converting to
+// a JavaScript Number can silently change the identity of the selected source.
+function validateReadResult(result, payload, expected) {
+  if (result?.action !== "verifiedRead" || typeof result.isSuccess !== "boolean" ||
+      !Array.isArray(result.reasonCodes)) throw new SyntaxError();
+  if (!result.isSuccess) {
+    if (!result.reasonCodes.length || result.reasonCodes.some(code =>
+      typeof code !== "string" || !/^[a-z0-9_:-]{1,128}$/.test(code))) throw new SyntaxError();
+    return {action:result.action, isSuccess:false, reasonCodes:result.reasonCodes};
+  }
+  const id = payload.retainedArtifactId || payload.artifactId;
+  const inspected = result.sourceBinding === "inspectionOnly";
+  const publication = result.sourceBinding === "publicationRevision";
+  if (result.diagnosticOnly !== true || result.openVerified !== false || result.reasonCodes.length ||
+      (!publication && !inspected && result.sourceBinding !== "graphContent") ||
+      result.acquisitionRevisionVerified !== publication ||
+      (inspected ? (payload.retainedArtifactId || result.artifactId !== undefined) : result.artifactId !== id) ||
+      typeof result.revision !== "string" || !/^[1-9][0-9]{0,18}$/.test(result.revision) ||
+      (result.revision.length === 19 && result.revision > "9223372036854775807") ||
+      typeof result.contentSha256 !== "string" || !/^[0-9a-f]{64}$/.test(result.contentSha256) ||
+      !Number.isSafeInteger(result.verifiedBytesRead) || result.verifiedBytesRead <= 0 ||
+      (expected && result.verifiedBytesRead !== expected)) throw new SyntaxError();
+  const allowed = ["action", "isSuccess", "reasonCodes", "diagnosticOnly", "openVerified", "sourceBinding",
+    "acquisitionRevisionVerified", "revision", "contentSha256", "verifiedBytesRead", "artifactId"];
+  if (Object.keys(result).some(key => !allowed.includes(key))) throw new SyntaxError();
+  return result;
+}
+
+async function readWithProgress(payload, isCurrent, recovery) {
+  clearResult(recovery ? "Checking read status…" : "Checking source…");
+  const started = recovery ? {state:"pending", readId:recovery.ticket.readId}
+    : await readAction("verifiedReadBegin", payload);
+  if (started?.state !== "pending" || typeof started.readId !== "string" ||
+      !/^[0-9a-f]{32}$/.test(started.readId)) throw new SyntaxError();
+  const ticket = {readId: started.readId};
+  // The reader has a 600 s absolute deadline. Allow time for local closure.
+  let end = Date.now() + (recovery ? 15000 : 615000);
+  let stop = !!recovery;
+  let requested = recovery?.requested ?? false;
+  let closed = false;
+  let previous = recovery?.previous ?? 0;
+  let expected = recovery?.expected ?? 0;
+  let lost = 0;
+  const uncertain = () => {
+    if (isCurrent()) {
+      // Only this closure holds the original local ticket. Never recreate a
+      // read just because the response was lost.
+      checkStoppedRead = () => run("verifiedRead", payload, {ticket, previous, expected, requested});
+    }
+    return {action:"verifiedRead", isSuccess:false, reasonCodes:["verified_read_closure_unconfirmed"]};
+  };
+  const cancel = () => {
+    stop = true;
+    end = Math.min(end, Date.now() + 15000);
+    readCancel.disabled = true;
+    readProgress.textContent = "Stopping read…";
+  };
+  stopRead = cancel;
+  readCancel.textContent = "Cancel read";
+  readCancel.hidden = !isCurrent();
+  readCancel.disabled = stop || !isCurrent();
+  try {
+    while (Date.now() < end) {
+      if (!isCurrent() && !stop) cancel();
+      let value;
+      try {
+        if (stop && !requested) {
+          const ack = await readAction("verifiedReadCancel", ticket);
+          if (ack?.state !== "stopping") throw new SyntaxError();
+          requested = true;
+        }
+        value = await readAction("verifiedReadProgress", ticket);
+      } catch (error) {
+        if (error?.name === "SyntaxError") throw error;
+        cancel();
+        if (++lost >= 3) return uncertain();
+        await new Promise(resolve => setTimeout(resolve, 150 * lost));
+        continue;
+      }
+      if (value?.state === "stopping") {
+        requested = true;
+        cancel();
+        await new Promise(resolve => setTimeout(resolve, 150));
+        continue;
+      }
+      if (value?.state === "closed") {
+        closed = true;
+        return validateReadResult(value.result, payload, expected);
+      }
+      const count = value?.bytesRead, total = value?.totalBytes;
+      if (value?.state !== "pending" || !Number.isSafeInteger(count) || !Number.isSafeInteger(total) ||
+          count < previous || total < count || (expected && expected !== total)) throw new SyntaxError();
+      previous = count;
+      expected = total;
+      if (!stop && isCurrent()) readProgress.textContent = total
+        ? count + " of " + total + " bytes" + (count === total ? " · Checking source…" : "")
+        : "Checking source…";
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    return uncertain();
+  } finally {
+    if (!closed && !requested) {
+      try { await readAction("verifiedReadCancel", ticket); } catch (_) { /* Server idle expiry also stops orphaned reads. */ }
+    }
+    if (stopRead === cancel) {
+      stopRead = null;
+      readCancel.hidden = !checkStoppedRead;
+      if (checkStoppedRead) readCancel.textContent = "Check read status";
+      readProgress.textContent = "";
+    }
+  }
+}
+
+async function run(action, payload = {}, recovery = null) {
+  forgetRecovery();
+  if (["acquire", "release", "delete", "revoke", "graphSubmitAcquire"].includes(action)) {
+    catalogBinding = null;
+    syncCatalogButton();
+  }
   if (action === "start") {
     resetFolders({clearResult: true});
     fillSelect("connection", [], "connectionId", "connectionId");
     byId("consent").hidden = true;
     byId("consent").removeAttribute("href");
   }
+  if (action === "browse" && !payload.continuationToken) browseHistory.clear();
+  // A reset invalidates even a later selection of the same account. Never
+  // rebind artifacts, graph recovery fields or pages from an older request.
+  const request = {action, connection: connectionId()};
+  activeRequest = request;
+  const isCurrent = () => activeRequest === request && request.connection === connectionId();
+  pendingActions++;
   const buttons = document.querySelectorAll("button, select");
   buttons.forEach(button => button.disabled = true);
   byId("status").textContent = "Waiting for Engine…";
   try {
-    const response = await fetch("/action", {method: "POST", credentials: "same-origin",
-      headers: {"Content-Type": "application/json", "X-Drive-CSRF": csrf},
-      body: JSON.stringify({action, payload})});
-    const data = await response.json();
+    let response;
+    let data;
+    try {
+      if (action === "verifiedRead") {
+        data = await readWithProgress(payload, isCurrent, recovery);
+      } else {
+        response = await fetch("/action", {method: "POST", credentials: "same-origin",
+          headers: {"Content-Type": "application/json", "X-Drive-CSRF": csrf},
+          body: JSON.stringify({action, payload})});
+        data = await response.json();
+      }
+    } catch (error) {
+      if (!isCurrent()) return;
+      const invalid = response?.ok === false || error?.name === "SyntaxError";
+      // A manual retry is safe only for an interrupted read of this page.
+      // Received Engine errors, including expired cursors, end the chain.
+      const retry = !invalid && action === "browse" && payload.continuationToken === continuationToken
+        ? continuationToken : null;
+      const reason = invalid ? "diagnostic_response_invalid" : "diagnostic_transport_failed";
+      render(action, {isSuccess: false, reasonCodes: [reason]}, retry);
+      return;
+    }
+    if (!isCurrent()) return;
+    if (typeof data?.isSuccess !== "boolean" || (response?.ok === false && data.isSuccess)) {
+      data = {isSuccess: false, reasonCodes: ["diagnostic_response_invalid"]};
+    }
     render(action, data);
   } catch (_) {
-    render(action, {isSuccess: false, reasonCodes: ["diagnostic_transport_failed"]});
+    if (isCurrent()) render(action, {isSuccess: false, reasonCodes: ["diagnostic_response_invalid"]});
   } finally {
-    buttons.forEach(button => button.disabled = false);
+    if (activeRequest === request) activeRequest = null;
+    pendingActions--;
+    if (!pendingActions) buttons.forEach(button => button.disabled = false);
+    syncCatalogButton();
   }
 }
 function retainedArtifactPayload() {
@@ -267,12 +492,23 @@ function runRetained(action, extra = {}) {
 }
 document.querySelectorAll("[data-action]").forEach(button => button.addEventListener("click", () => run(button.dataset.action)));
 byId("connection").addEventListener("change", () => resetFolders({clearResult: true}));
+function invalidatePendingRead() {
+  forgetRecovery();
+  if (activeRequest?.action !== "verifiedRead") return;
+  activeRequest = null;
+  clearResult();
+  stopRead?.();
+}
+byId("access-purpose").addEventListener("input", invalidatePendingRead);
 byId("artifact-id").addEventListener("input", () => {
+  invalidatePendingRead();
   const typed = byId("artifact-id").value.trim();
   // An edited field is an explicit post-reload reference. Drop the in-memory
   // binding and details so a delete/access action cannot silently target the
   // artifact remembered before the user changed the field.
   if (retainedArtifact && typed !== retainedArtifact) {
+    activeRequest = null;
+    clearResult();
     retainedArtifact = null;
     retainedArtifactDetails = null;
     renderRetainedArtifact(null);
@@ -322,6 +558,10 @@ byId("acquire").addEventListener("click", () => run("acquire", {
 }));
 byId("inspect").addEventListener("click", () => runRetained("inspect"));
 byId("verify").addEventListener("click", () => runRetained("verify", {purpose: byId("access-purpose").value.trim()}));
+byId("iso-catalog").addEventListener("click", () => {
+  syncCatalogButton();
+  if (!byId("iso-catalog").disabled) return runRetained("dicomCatalog");
+});
 byId("verified-read").addEventListener("click", () => runRetained("verifiedRead", {purpose: byId("access-purpose").value.trim()}));
 byId("materialize").addEventListener("click", () => runRetained("materialize", {purpose: byId("access-purpose").value.trim(), relativeOutputPath: byId("relative-output-path").value.trim()}));
 byId("release").addEventListener("click", () => {

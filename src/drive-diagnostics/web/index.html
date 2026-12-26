@@ -124,6 +124,10 @@
 <button id="inspect">Inspect retained artifact</button>
 <button id="verify">Verify retained artifact</button>
 <button id="verified-read">Verified read (discard bytes)</button>
+<button id="cancel-read" hidden>Cancel read</button>
+<output id="read-progress" aria-live="polite"></output>
+<button id="iso-catalog" disabled>Inspect ISO metadata</button>
+<small>Requires a direct acquisition in this session and pinned HTTPS. Shows metadata counts only. Images stay closed.</small>
 <label for="access-purpose">Access purpose</label>
 <input id="access-purpose" value="vault-diagnostics.inspect" maxlength="128">
 <button id="materialize">Materialize verified artifact</button>

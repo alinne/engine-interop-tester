@@ -278,3 +278,27 @@ It proves live retained download and complete consumer read; it does not establi
 qualification, ISO/DICOM parsing, or Vault integration. The run also exposed missing local retention
 policy configuration, a missing publication `storage` purpose, and consumer graph/verification
 projection issues, which must remain distinct from provider-download failures.
+
+## Local verified-read controls
+
+The [diagnostic action schema](../schemas/json/drive-diagnostics-action.v1.schema.json) covers the
+loopback UI. The existing Engine verified-read route still owns the byte stream. The local controls
+add no Engine endpoint or compliance event.
+
+- `verifiedReadBegin` takes a connection and one retained reference. After a reload, an explicitly
+  entered artifact ID can use an empty connection field. Its inspection alone cannot establish
+  which acquisition produced it.
+- The browser polls `verifiedReadProgress` with the short-lived read ID. Only that ID is accepted
+  for progress and cancellation. Keep it in memory. The reply shapes are in `$defs/readReply`.
+- `verifiedReadCancel` returns `stopping`. Wait for a `closed` result before treating a read as
+  finished. If a progress reply is lost, check the same read again before starting another action.
+  The bridge returns a terminal result once. It forgets an undelivered result when a later command
+  can change accounts. A lost terminal reply or unknown ticket leaves closure unconfirmed. A new read
+  cannot prove the old one closed.
+- A verified read checks the binding, byte count and hash. Revisions cross the browser boundary as
+  positive decimal text from 1 through 9223372036854775807. ISO or DICOM opening needs its own
+  reader result. A DICOM catalog describes metadata.
+
+The schema covers message shapes. The bridge checks byte budgets, ticket ownership and lifetime.
+The browser checks source correspondence, revision range and progress across replies. The diagnostic
+verification script runs the request and reply fixtures alongside the server and browser tests.

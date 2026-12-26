@@ -1,9 +1,8 @@
-"""Thin consumer adapter for the canonical Engine DICOM catalog CLI.
+"""Consumer adapter for the Engine catalog CLI and shared metadata-count projection.
 
-The Engine ``media-device dicom-catalog`` command owns authentication,
-source-binding, and DICOM validation. This module only invokes an explicitly
-configured prebuilt executable and projects bounded metadata counts. It does
-not parse DICOM semantics, read pixels, display frames, or open an ISO.
+Engine owns authentication, source access and DICOM validation. The CLI path
+requires an explicitly configured prebuilt executable. The HTTPS tester reuses
+only the count projection. Neither path decodes pixels or displays images.
 """
 
 from __future__ import annotations
@@ -220,6 +219,104 @@ def _run(argv: Sequence[str], timeout: float) -> tuple[int, bytes]:
 
 
 def _summary(raw: bytes, request: CatalogRequest) -> dict[str, object]:
+    return summarize_catalog(raw, request.artifact_id, request.revision, request.source_sha256)
+
+
+def _complete_inventory(value: dict) -> None:
+    """Check the correlations needed to report counts, without exposing paths or UIDs."""
+    inventory, inspection = value["inventory"], value["inspection"]
+    limits = {"iso9660-primary-single-session-v1": 256, "iso9660-primary-bounded-source-v1": 256,
+              "iso9660-primary-expanded-inventory-v1": 8192, "iso9660-primary-with-joliet-present-v1": 8192}
+    limit = limits[inventory["profile"]]
+    if (inventory["status"] != "Supported" or inspection["isComplete"] is not True
+            or value["acceptance"]["metadataComplete"] is not True
+            or inspection["contractVersion"] != "dicom-inspection-report-v1"
+            or inspection["profileId"] != "dicom-part10-explicit-vr-little-endian-v1"
+            or inspection["fileReports"] != []):
+        raise ValueError()
+
+    def uid(value):
+        return (isinstance(value, str) and 0 < len(value) <= 64
+                and all(re.fullmatch(r"0|[1-9][0-9]*", part) for part in value.split(".")))
+
+    def items(rows, maximum=256):
+        if not isinstance(rows, list) or len(rows) > maximum:
+            raise ValueError()
+        return rows
+
+    def indexed(rows, key="path", maximum=256):
+        result = {}
+        for row in items(rows, maximum):
+            identifier = row[key]
+            if not isinstance(identifier, str) or not identifier or identifier in result:
+                raise ValueError()
+            result[identifier] = row
+        return result
+
+    entries = indexed(inventory["entries"], maximum=limit)
+    members = indexed(value["members"], maximum=limit)
+    instances = indexed(inspection["discoveredInstances"])
+    directories = indexed(inspection["directoryReports"])
+    if (not instances or entries.keys() != members.keys()
+            or len({p.casefold() for p in entries}) != len(entries)):
+        raise ValueError()
+    copied = set()
+    for path, member in members.items():
+        entry = entries[path]
+        if (type(entry["isDirectory"]) is not bool or type(entry["length"]) is not int
+                or not 0 <= entry["length"] < 2**63
+                or (entry["isDirectory"] and entry.get("sha256") is not None)
+                or (not entry["isDirectory"] and (not isinstance(entry["sha256"], str)
+                                                   or not _SHA256.fullmatch(entry["sha256"])))
+                or member["copyDisposition"] != ("Directory" if entry["isDirectory"] else "Copied")
+                or member["decodingDisposition"] != "NotAttempted"
+                or member["displayDisposition"] != "NotAttempted"):
+            raise ValueError()
+        if not entry["isDirectory"]:
+            copied.add(path)
+    if instances.keys() & directories.keys() or copied != instances.keys() | directories.keys():
+        raise ValueError()
+    by_sop = {}
+    for path, instance in instances.items():
+        digest = instance["sha256"]
+        if (instance["disposition"] != "Verified" or not isinstance(digest, str)
+                or not re.fullmatch(r"[a-f0-9]{64}", digest) or digest != entries[path]["sha256"].lower()
+                or not all(uid(instance[key]) for key in ("studyInstanceUid", "seriesInstanceUid", "sopInstanceUid"))
+                or by_sop.setdefault(instance["sopInstanceUid"], digest) != digest):
+            raise ValueError()
+    if directories:
+        if set(directories) != {"DICOMDIR"} or directories["DICOMDIR"]["isQualified"] is not True:
+            raise ValueError()
+        referenced = set()
+        for ref in items(directories["DICOMDIR"]["references"], 4096):
+            path = ref["referencedPath"]
+            if (ref["disposition"] != "Consistent" or path not in instances
+                    or ref.get("sopInstanceUid") not in (None, instances[path]["sopInstanceUid"])):
+                raise ValueError()
+            referenced.add(path)
+        if referenced != instances.keys():
+            raise ValueError()
+    covered = set()
+    for study_id, study in indexed(inspection["studies"], "studyInstanceUid").items():
+        series = indexed(study["series"], "seriesInstanceUid")
+        if not series:
+            raise ValueError()
+        for series_id, group in series.items():
+            paths = items(group["instancePaths"])
+            if not paths:
+                raise ValueError()
+            for path in paths:
+                if (path in covered or instances[path]["studyInstanceUid"] != study_id
+                        or instances[path]["seriesInstanceUid"] != series_id):
+                    raise ValueError()
+                covered.add(path)
+    if covered != instances.keys():
+        raise ValueError()
+
+
+def summarize_catalog(raw: bytes, artifact_id: str, revision: int, source_sha256: str,
+                      *, complete_only: bool = False) -> dict[str, object]:
+
     if len(raw) > MAX_CATALOG_BYTES:
         raise CatalogCliError("catalog_output_too_large")
     try:
@@ -230,16 +327,21 @@ def _summary(raw: bytes, request: CatalogRequest) -> dict[str, object]:
                     raise ValueError()
                 value[key] = item
             return value
-        value = json.loads(raw, object_pairs_hook=unique)
+        def invalid_number(value):
+            raise ValueError()
+
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_number)
         # Python equates True and 1.0 with 1; identity revisions require the
         # exact JSON integer representation, including beyond float precision.
         if type(value["source"]["revision"]) is not int:
             raise ValueError()
         if (value["contractVersion"] != "dicom-verified-catalog-v1"
-                or value["source"] != {"artifactId": request.artifact_id,
-                                      "revision": request.revision, "sha256": request.source_sha256}):
+                or value["source"] != {"artifactId": artifact_id,
+                                      "revision": revision, "sha256": source_sha256}):
             raise ValueError()
         inventory, inspection, acceptance = value["inventory"], value["inspection"], value["acceptance"]
+        if complete_only:
+            _complete_inventory(value)
         status = inventory["status"]
         if status not in ("Supported", "Invalid", "Unsupported", "LimitExceeded"):
             raise ValueError()
@@ -254,7 +356,7 @@ def _summary(raw: bytes, request: CatalogRequest) -> dict[str, object]:
                 raise ValueError()
             result[name] = len(items)
         return result
-    except (ValueError, KeyError, TypeError, RecursionError):
+    except (ValueError, KeyError, TypeError, RecursionError, IndexError, AttributeError):
         raise CatalogCliError("catalog_output_invalid") from None
 
 

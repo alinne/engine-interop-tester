@@ -120,6 +120,19 @@ class DiagnosticSchemaTests(unittest.TestCase):
                    "openVerified": False, "sourceBinding": "publicationRevision", "artifactId": "artifact",
                    "acquisitionRevisionVerified": True, "revision": "9007199254740993",
                    "contentSha256": "b" * 64, "verifiedBytesRead": 13}
+        # Probe both sides of each prefix of the signed maximum. Revisions
+        # are text on the wire so a floating-point round trip cannot mask drift.
+        maximum = (1 << 63) - 1
+        probes = {"1", "0", "01", "-1", "1\n", "9" * 18, "1" + "0" * 19, str(maximum)}
+        for power in range(19):
+            width = 10 ** power
+            floor = maximum // width * width
+            probes.update(map(str, (floor - 1, floor, floor + width - 1, floor + width)))
+        self.check_cases([
+            (value.isascii() and value.isdecimal() and not value.startswith("0") and int(value) <= maximum,
+             {"state": "closed", "result": {**success, "revision": value}})
+            for value in sorted(probes)
+        ], response=True)
         self.check_cases([
             (True, {"state": "pending", "readId": TICKET}),
             (True, {"state": "pending", "bytesRead": 0, "totalBytes": 0}),
