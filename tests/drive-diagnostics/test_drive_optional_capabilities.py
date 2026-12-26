@@ -1583,9 +1583,80 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         self.assertTrue(first["isSuccess"])
         self.assertEqual(1, request.call_count)
 
+    def test_cleanup_retires_only_the_named_source_after_a_bound_terminal_reply(self):
+        for action, state in (("release", "Tombstoned"), ("delete", "Deleted"),
+                              ("release", 2), ("delete", 3)):
+            for explicit in (False, True):
+                with self.subTest(action=action, state=state, explicit=explicit):
+                    c = DriveClient(self.client.config)
+                    self.assertTrue(self._publish_source(c)["isSuccess"])
+                    other = module._SourceReceipt("conn-2", "b" * 64, 10)
+                    self.assertTrue(c._bind_source("artifact-2", other))
+                    c._graph_bindings["acquire"] = {"requestBody": {"artifactId": {"value": "artifact-2"}}}
+                    payload = {"artifactId": "artifact-1"} if explicit else self._catalog_target()
+                    response = {**self._inspection(), "state": state, "revision": 9007199254740994}
+                    with mock.patch.object(c, "_request", return_value=response) as transport:
+                        result = c.execute(action, {**payload, "purpose": "cleanup", "idempotencyKey": "cleanup-1"})
+                        self.assertTrue(result["isSuccess"])
+                        with self.assertRaisesRegex(DriveClientError, "unknown_artifact_reference"):
+                            c.execute("verifiedRead", self._catalog_target())
+                        transport.assert_called_once()
+                    self.assertNotIn("artifact-1", c._source_receipts)
+                    self.assertIs(other, c._source_receipts["artifact-2"])
+                    self.assertIn("artifact-2", c._artifact_ids["conn-2"])
+                    self.assertIn("acquire", c._graph_bindings)
+
+    def test_cleanup_rejects_unconfirmed_or_wrong_artifact_replies_without_losing_the_binding(self):
+        c = DriveClient(self.client.config)
+        self.assertTrue(self._publish_source(c)["isSuccess"])
+        initial = c._source_receipts["artifact-1"]
+        for change in ({"state": "Published"}, {"state": "Tombstoned"}, {"state": True},
+                       {"artifactId": "artifact-2"}, {"httpStatus": 409}, {"httpStatus": 202},
+                       {"isSuccess": False}, {"revision": 0}, {"contentSha256": "invalid"}):
+            with self.subTest(change=change):
+                reply = {**self._inspection(), "state": "Deleted", "isSuccess": True, **change}
+                with mock.patch.object(c, "_request", return_value=reply):
+                    result = c.execute("delete", {**self._catalog_target(), "purpose": "cleanup",
+                                                  "idempotencyKey": "cleanup-2"})
+                self.assertFalse(result["isSuccess"])
+                self.assertIs(initial, c._source_receipts["artifact-1"])
+                self.assertIn("artifact-1", c._artifact_ids["conn-1"])
+
+    def test_cleanup_retires_pending_acquisition_without_retiring_unrelated_graph(self):
+        c = DriveClient(self.client.config)
+        c._connection_ids = {"conn-1"}
+        c._artifact_ids["conn-1"] = {"artifact-1"}
+        c._pending_receipts["artifact-1"] = ("conn-1", "attempt")
+        c._graph_bindings.update({"acquire": {"retainedArtifactId": "artifact-1"}, "browse": {}})
+        with mock.patch.object(c, "_request", return_value={**self._inspection(), "state": "Deleted"}):
+            result = c.execute("delete", {**self._catalog_target(), "purpose": "cleanup",
+                                          "idempotencyKey": "cleanup-3"})
+        self.assertTrue(result["isSuccess"])
+        self.assertNotIn("artifact-1", c._pending_receipts)
+        self.assertNotIn("artifact-1", c._artifact_ids["conn-1"])
+        self.assertEqual({"browse": {}}, c._graph_bindings)
+
+    def test_cleanup_cannot_retire_a_rebound_account_on_a_late_response(self):
+        c = DriveClient(self.client.config)
+        self.assertTrue(self._publish_source(c)["isSuccess"])
+        rebound = module._SourceReceipt("conn-2", "c" * 64, 4)
+
+        def change_account(*args, **kwargs):
+            c._clear_collection_bindings()
+            self.assertTrue(c._bind_source("artifact-1", rebound))
+            return {**self._inspection(), "state": "Deleted", "isSuccess": True}
+
+        with mock.patch.object(c, "_request", side_effect=change_account):
+            result = c.execute("delete", {**self._catalog_target(), "purpose": "cleanup",
+                                          "idempotencyKey": "cleanup-4"})
+        self.assertFalse(result["isSuccess"])
+        self.assertIs(rebound, c._source_receipts["artifact-1"])
+        self.assertIn("artifact-1", c._artifact_ids["conn-2"])
+
     def test_explicit_artifact_id_supports_post_reload_access_without_in_process_binding(self):
         self.client._connection_ids.clear()
-        with mock.patch.object(self.client, "_request", return_value={"isSuccess": True}) as request:
+        reply = {**self._inspection(), "artifactId": "artifact-reloaded", "state": "Deleted"}
+        with mock.patch.object(self.client, "_request", return_value=reply) as request:
             result = self.client.execute("delete", {
                 "artifactId": "artifact-reloaded",
                 "purpose": "vault-diagnostics.cleanup", "idempotencyKey": "delete-1",
