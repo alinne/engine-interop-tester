@@ -9,11 +9,14 @@ prevent a UI from mixing accounts or collections.
 from __future__ import annotations
 
 import json
+import math
 import hashlib
 import http.client
 import os
 import re
+import socket
 import ssl
+import threading
 import secrets
 import time
 import urllib.parse
@@ -37,13 +40,14 @@ _GRAPH_ACTIVE_STATUSES = frozenset((
     "planned", "admitted", "queued", "starting", "running", "recovering",
     "waiting", "cancelling", "canceledpending",
 ))
+_CATALOG_MEDIA_TYPE = "application/vnd.verified-dicom-catalog.v1+json"
 _ACTIONS = (
     "readiness", "start", "status", "connections", "collections", "assets",
     # These are optional until the corresponding committed Engine route is
     # projected.  Keeping the action names here lets the diagnostic UI remain
     # useful across Engine contract revisions without inventing a fallback
     # endpoint or silently using the legacy import path.
-    "browse", "acquire", "inspect", "verifiedRead", "verify", "materialize",
+    "browse", "acquire", "inspect", "verifiedRead", "verify", "materialize", "dicomCatalog",
     "release", "delete", "revoke", "graph",
     "graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse", "graphSubmitAcquire",
     "graphStatus", "graphWatch", "graphCancel",
@@ -141,6 +145,86 @@ class DriveClientError(ValueError):
     """A redacted client failure safe to show in a diagnostic UI."""
 
 
+class VerifiedReadControl:
+    """One read, one absolute deadline. Only byte counts are visible to observers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._deadline: float | None = None
+        self._reason: str | None = None
+        self._closed = False
+        self._socket: socket.socket | None = None
+        self._progress = (0, 0)
+
+    @property
+    def progress(self) -> tuple[int, int]:
+        with self._lock:
+            return self._progress
+
+    def cancel(self) -> None:
+        self._stop("engine_verified_read_cancelled")
+
+    def _stop(self, reason: str) -> None:
+        with self._lock:
+            if self._closed or self._reason:
+                return
+            self._reason = reason
+            if self._socket is not None:
+                try:
+                    # Interrupt a blocked read, including a partial header. Keep TLS
+                    # state and final close on the request thread. Never retain a fd.
+                    socket.socket.shutdown(self._socket, socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def _begin(self, seconds: float) -> None:
+        with self._lock:
+            if self._deadline is not None:
+                raise DriveClientError("engine_verified_read_control_used")
+            self._deadline = time.monotonic() + seconds
+
+    def _remaining(self) -> float:
+        with self._lock:
+            assert self._deadline is not None
+            budget = self._deadline - time.monotonic()
+            if self._reason or budget <= 0:
+                self._reason = self._reason or "engine_verified_read_timeout"
+                raise DriveClientError(self._reason)
+            return budget
+
+    def _attach(self, sock: socket.socket) -> threading.Timer:
+        timer = threading.Timer(self._remaining(), self._stop, ("engine_verified_read_timeout",))
+        with self._lock:
+            if self._reason:
+                raise DriveClientError(self._reason)
+            self._socket = sock
+        try:
+            timer.start()
+        except BaseException:
+            with self._lock:
+                self._socket = None
+            raise
+        return timer
+
+    def _detach(self, timer: threading.Timer) -> None:
+        with self._lock:
+            self._socket = None
+        timer.cancel()
+        timer.join()
+
+    def _record(self, count: int, total: int) -> None:
+        with self._lock:
+            if not self._reason:
+                self._progress = (count, total)
+
+    def _finish(self) -> str | None:
+        with self._lock:
+            self._closed = True
+            if self._deadline is not None and time.monotonic() >= self._deadline:
+                self._reason = self._reason or "engine_verified_read_timeout"
+            return self._reason
+
+
 @dataclass(frozen=True)
 class Config:
     base_url: str
@@ -212,6 +296,23 @@ class Config:
         return result
 
 
+@dataclass(frozen=True)
+class _SourceReceipt:
+    connection: str
+    digest: str
+    size: int
+    # Terminal graph artifacts have a hash and length but no lifecycle revision.
+    revision: int | None = None
+    # Only the original publication can attest a revision at acquisition.
+    # Pinning a later observation must never increase that level of proof.
+    publication_revision: bool = False
+
+    def matches(self, observation: Mapping[str, Any]) -> bool:
+        return (self.digest == observation["contentSha256"]
+                and self.size == observation["sizeBytes"]
+                and (self.revision is None or str(self.revision) == observation["revision"]))
+
+
 class DriveClient:
     """Small consumer for projected Engine Drive routes.
 
@@ -221,9 +322,12 @@ class DriveClient:
     """
 
     def __init__(self, config: Config, contracts_path: str | os.PathLike[str] | None = None, timeout: float = 10.0) -> None:
-        if timeout <= 0 or timeout > 60:
+        if type(timeout) not in (int, float) or not 0 < timeout <= 60:
             raise DriveClientError("invalid_engine_timeout")
-        self.config = config
+        self._config = config
+        self._read_lock = threading.RLock()
+        self._active_read: VerifiedReadControl | None = None
+        self._binding_epoch = 0
         self.timeout = timeout
         self._contracts_path = Path(contracts_path) if contracts_path else Path(__file__).with_name("contracts.json")
         self._callback_state: str | None = None
@@ -233,13 +337,51 @@ class DriveClient:
         self._asset_ids: dict[str, set[str]] = {}
         self._selection_refs: dict[str, set[str]] = {}
         self._artifact_ids: dict[str, set[str]] = {}
+        # Tenant-scoped IDs have one meaning for the lifetime of this owner view.
+        self._source_receipts: dict[str, _SourceReceipt] = {}
+        self._pending_receipts: dict[str, tuple[str, str]] = {}
         self._last_collection_connection: str | None = None
         # A graph ticket is short-lived Engine state.  Keep the canonical
         # request and route binding together so a UI cannot mix an invocation
         # with another account, location, or acquisition request.
         self._graph_bindings: dict[str, dict[str, Any]] = {}
 
-    def execute(self, action: str, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    @property
+    def config(self) -> Config:
+        # An owner view and its acquisition receipts share one immutable configuration.
+        return self._config
+
+    @staticmethod
+    def new_read_control() -> VerifiedReadControl:
+        return VerifiedReadControl()
+
+    def _claim_read(self, control: VerifiedReadControl, epoch: int, seconds: float) -> str | None:
+        with self._read_lock:
+            if self._active_read is control:
+                raise DriveClientError("engine_verified_read_control_used")
+            if self._active_read is not None:
+                return "engine_read_in_progress"
+            if epoch != self._binding_epoch:
+                return "engine_verified_read_source_changed"
+            control._begin(seconds)
+            self._active_read = control
+            return None
+
+    def _close_read(self, control: VerifiedReadControl) -> str | None:
+        with self._read_lock:
+            # The request owner reaches this point after response, socket and
+            # timer settlement. A concurrent account reset only requests stop.
+            assert self._active_read is control
+            stopped = control._finish()
+            self._active_read = None
+            return stopped
+
+    def execute(self, action: str, payload: Mapping[str, Any] | None = None, *,
+                read_control: VerifiedReadControl | None = None) -> dict[str, Any]:
+        if read_control is not None and (action != "verifiedRead" or type(read_control) is not VerifiedReadControl):
+            raise DriveClientError("engine_verified_read_control_invalid")
+        with self._read_lock:
+            epoch = self._binding_epoch
         if action == "access":
             # The reusable diagnostic UI is metadata-only. Do not turn an
             # ambiguous access request into a binary content read.
@@ -257,6 +399,18 @@ class DriveClient:
             self._callback_state = None
             self._clear_connection_bindings()
         operation = self._operation_for_action(action)
+        if action == "dicomCatalog":
+            control = VerifiedReadControl()
+            refused = self._claim_read(control, epoch, min(self.timeout, 30.0))
+            if refused:
+                return {"action": action, "isSuccess": False, "reasonCodes": [refused]}
+            try:
+                catalog = self._inspect_iso(payload, operation, control)
+            finally:
+                stopped = self._close_read(control)
+            if stopped:
+                return {"action": action, "isSuccess": False, "reasonCodes": [stopped]}
+            return catalog
         body: dict[str, Any] | None = None
         query: dict[str, str] = {}
         if action == "readiness":
@@ -327,6 +481,15 @@ class DriveClient:
             kind = "browse" if action == "graphSubmitBrowse" else "acquire"
             binding = self._graph_bindings.get(kind)
             if binding is not None:
+                if kind == "acquire":
+                    # The request already names its intended artifact. Protect
+                    # that ID even if a submit response is lost before headers.
+                    artifact = _canonical_artifact_value(binding["requestBody"].get("artifactId"))
+                    owner = binding.get("connectionId")
+                    if artifact and isinstance(owner, str) and owner:
+                        if artifact in self._source_receipts or artifact in self._pending_receipts:
+                            raise DriveClientError("graph_binding_mismatch")
+                        self._pending_receipts[artifact] = (owner, binding["invocationRef"])
                 # Submission is one-shot even when transport fails. Status
                 # reconciliation must settle this attempt before another submit.
                 binding["submitted"] = True
@@ -337,12 +500,39 @@ class DriveClient:
             # malformed refresh must not leave the UI able to use old refs.
             self._clear_connection_bindings()
         selected_connection = route_body.get("connectionId") if isinstance(route_body, Mapping) else None
+        if action == "verifiedRead":
+            artifact_id = route_body["__routeArtifactId"]
+            receipt = self._source_receipts.get(artifact_id)
+            if artifact_id in self._pending_receipts or (
+                    supplied.get("retainedArtifactId") is not None and receipt is None):
+                return {"action": action, "isSuccess": False,
+                        "reasonCodes": ["engine_verified_read_receipt_required"]}
+            if (receipt is not None and supplied.get("connectionId") is not None
+                    and supplied["connectionId"] != receipt.connection):
+                raise DriveClientError("unknown_artifact_reference")
+            control = read_control or VerifiedReadControl()
+            refused = self._claim_read(control, epoch, _VERIFIED_READ_DEADLINE_SECONDS)
+            if refused:
+                return {"action": action, "isSuccess": False, "reasonCodes": [refused]}
+            try:
+                control._remaining()
+                result = self._read_bound_artifact(route_body, operation, query, receipt, control, epoch)
+            except DriveClientError as error:
+                if str(error) not in {"engine_unreachable", "engine_verified_read_cancelled",
+                                      "engine_verified_read_timeout", "engine_verified_read_source_changed"}:
+                    raise
+                result = {"action": action, "isSuccess": False, "reasonCodes": [str(error)]}
+            finally:
+                stopped = self._close_read(control)
+            if stopped:
+                return {"action": action, "isSuccess": False, "reasonCodes": [stopped]}
+            return result
         result = self._request(
             operation["method"],
             self._path(operation["path"], action, route_body),
             query=query,
             body=request_body,
-            expect_binary=action == "verifiedRead",
+            expect_binary=False,
         )
         expected_artifact_id = (
             body.get("__routeArtifactId")
@@ -353,6 +543,8 @@ class DriveClient:
             action,
             result,
             expected_artifact_id=expected_artifact_id,
+            request=route_body,
+            tenant_id=self.config.tenant_id,
         )
         raw_result = result
         result = self._sanitize(action, result, selected_connection=selected_connection)
@@ -390,7 +582,14 @@ class DriveClient:
                 # switching isolated.
                 allow_cloud_selection_asset_id=action == "browse",
             )
-        elif action in {"acquire", "materialize"} and result.get("isSuccess"):
+        elif action == "acquire" and result.get("isSuccess"):
+            publication = raw_result["publication"]
+            receipt = _SourceReceipt(selected_connection, publication["contentSha256"],
+                                     publication["byteSize"], raw_result["__revision"],
+                                     publication_revision=True)
+            if not self._bind_source(publication["artifactId"], receipt):
+                return {"action": action, "isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
+        elif action == "materialize" and result.get("isSuccess"):
             self._remember_artifacts(result, selected_connection)
         elif action in {"graphPrepareBrowse", "graphPrepareAcquire"} and result.get("isSuccess"):
             self._remember_graph_prepare(action, result, body)
@@ -435,13 +634,34 @@ class DriveClient:
         result: Mapping[str, Any],
         *,
         expected_artifact_id: str | None = None,
+        request: Mapping[str, Any] | None = None,
+        tenant_id: str | None = None,
     ) -> dict[str, Any]:
         """Normalize published DTOs before their safe consumer projection."""
         normalized = dict(result)
         status = result.get("httpStatus")
-        if not isinstance(status, int) or not 200 <= status < 300:
+        if type(status) is not int or not 200 <= status < 300:
+            if action == "acquire" and result.get("isSuccess") is not False:
+                return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
             return normalized
-        if action == "browse" and "result" in result:
+        invalid = {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
+        if action == "inspect":
+            artifact_id = result.get("artifactId")
+            size, revision, digest = result.get("sizeBytes"), result.get("revision"), result.get("contentSha256")
+            state = result.get("state")
+            if (not request or status != 200 or result.get("isSuccess", True) is not True
+                    or artifact_id != request.get("__routeArtifactId")
+                    or not isinstance(artifact_id, str) or not _valid_opaque_artifact_id(artifact_id)
+                    or not (state == "Published" or type(state) is int and state == 1)
+                    or type(revision) is not int or not 0 < revision < 1 << 63
+                    or type(size) is not int or not 0 <= size < 1 << 63
+                    or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)):
+                return invalid
+            # JavaScript numbers cannot represent every signed 64-bit revision.
+            return {"httpStatus": status, "isSuccess": True, "artifactId": artifact_id,
+                    "state": "Published", "revision": str(revision), "sizeBytes": size,
+                    "contentSha256": digest.lower()}
+        if action == "browse":
             nested = result.get("result")
             if type(result.get("isSuccess")) is not bool or not isinstance(nested, Mapping):
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
@@ -455,20 +675,14 @@ class DriveClient:
                     "reasonCodes": reasons or ["engine_response_invalid"],
                     "httpStatus": status,
                 }
-            if (not isinstance(nested.get("collections"), list)
-                    or not isinstance(nested.get("assets"), list)):
-                return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
-            outer_connection = result.get("connectionId")
-            nested_connection = nested.get("connectionId")
-            if (isinstance(outer_connection, str) and isinstance(nested_connection, str)
-                    and outer_connection != nested_connection):
-                return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
-            normalized = {key: value for key, value in result.items() if key != "result"}
-            normalized.update(nested)
-            normalized["isSuccess"] = True
-            normalized["reasonCodes"] = _reason_codes(nested.get("reasonCodes"))
-            return normalized
-        if action == "acquire" and "publication" in result:
+            if not request or not _bound_browse_page(result, request.get("connectionId")):
+                return invalid
+            return {
+                "httpStatus": status, "isSuccess": True, "reasonCodes": _reason_codes(nested.get("reasonCodes")),
+                "connectionId": request["connectionId"], "collections": nested["collections"], "assets": nested["assets"],
+                **{key: nested[key] for key in ("continuationToken", "hasMore", "incompleteSearch") if key in nested},
+            }
+        if action == "acquire":
             publication = result.get("publication")
             if type(result.get("isSuccess")) is not bool or not isinstance(publication, Mapping):
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
@@ -483,8 +697,12 @@ class DriveClient:
             if not isinstance(record, Mapping):
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
             artifact_id = _canonical_artifact_value(record.get("artifactId"))
-            if not isinstance(artifact_id, str) or not artifact_id or not _valid_opaque_artifact_id(artifact_id):
-                return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
+            if (not request or not _bound_publication(record, request, tenant_id)
+                    or publication.get("isSuccess", True) is not True
+                    or result.get("connectionId", request["connectionId"]) != request["connectionId"]
+                    or result.get("providerId", _PROVIDER_ID) != _PROVIDER_ID
+                    or any(_has_artifact_alias(item) for item in (result, publication))):
+                return invalid
             # Keep only the bounded publication fields the diagnostic app can
             # use; the full lifecycle record remains Engine-owned.
             safe_publication: dict[str, Any] = {"artifactId": artifact_id}
@@ -497,7 +715,8 @@ class DriveClient:
                     safe_publication[target] = value
                 elif source == "sizeBytes" and type(value) is int and value >= 0:
                     safe_publication[target] = value
-            normalized = {key: value for key, value in result.items() if key != "publication"}
+            safe_publication["contentSha256"] = record["contentSha256"].lower()
+            normalized = {"httpStatus": status, "__revision": record["revision"]}
             normalized["publication"] = safe_publication
             normalized["retainedArtifactId"] = artifact_id
             normalized["isSuccess"] = True
@@ -545,6 +764,13 @@ class DriveClient:
                     not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", value)
                 ):
                     return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
+            if ("tenantId" in result and _canonical_artifact_value(result["tenantId"]) != tenant_id
+                    or "isSuccess" in result and result["isSuccess"] is not (exists and verified)):
+                return invalid
+            expected, actual = result.get("expectedSha256"), result.get("actualSha256")
+            if expected and actual and verified != (expected.lower() == actual.lower()):
+                return invalid
+            normalized = {"httpStatus": status, "expectedSha256": expected, "actualSha256": actual}
             normalized["artifactId"] = artifact_id
             normalized["exists"] = exists
             normalized["verified"] = verified
@@ -600,6 +826,9 @@ class DriveClient:
             required = ("invocationRef", "scopeId", "rootJobId", "graphHash", "expiresUtc")
             if all(isinstance(result.get(key), str) and result.get(key) for key in required):
                 return {**normalized, "isSuccess": True, "reasonCodes": _reason_codes(result.get("reasonCodes"))}
+        if action in {"graphWatch", "graphStatus", "graphSubmitBrowse", "graphSubmitAcquire"} and (
+                "isSuccess" in result and result["isSuccess"] is not True):
+            return invalid
         if action == "graphWatch":
             watch = result.get("watch")
             if (isinstance(result.get("invocationRef"), str)
@@ -920,6 +1149,8 @@ class DriveClient:
             artifact_id = payload.get("artifactId")
             if not isinstance(artifact_id, str) or not artifact_id or len(artifact_id) > 160:
                 raise DriveClientError("artifact_id_required")
+            if artifact_id in self._pending_receipts:
+                raise DriveClientError("graph_reconciliation_required")
             publication = payload.get("publication")
             if not isinstance(publication, Mapping):
                 raise DriveClientError("publication_required")
@@ -938,8 +1169,125 @@ class DriveClient:
         body["collectionRef"] = collection_ref
         return body
 
+    def _inspect_iso(self, payload: Mapping[str, Any] | None, operation: Mapping[str, str],
+                     control: VerifiedReadControl) -> dict[str, Any]:
+        """Ask the authenticated Engine to inspect an ISO. Never acquire on behalf of this action."""
+        def refused(reason: str) -> dict[str, Any]:
+            return {"action": "dicomCatalog", "isSuccess": False, "reasonCodes": [reason]}
+
+        if (not isinstance(payload, Mapping) or set(payload) != {"connectionId", "retainedArtifactId"}
+                or not all(isinstance(x, str) and x for x in payload.values())):
+            return refused("catalog_publication_required")
+        artifact = payload["retainedArtifactId"]
+        owner = payload["connectionId"]
+        source = self._source_receipts.get(artifact)
+        if (source is None or not source.publication_revision or source.revision is None or not source.size
+                or source.connection != owner or not _valid_opaque_artifact_id(artifact)):
+            return refused("catalog_publication_required")
+        if (operation.get("operationId") != "media.dicom.verified-catalog.read" or operation["method"] != "POST"
+                or operation["path"].count("{artifactId}") != 1 or not self._has_operation("inspect")
+                or not self.config.certificate_sha256 or urllib.parse.urlsplit(self.config.base_url).scheme != "https"):
+            return refused("capability_unavailable")
+
+        def current() -> bool:
+            return (owner in self._connection_ids and artifact in self._artifact_ids.get(owner, ())
+                    and artifact not in self._pending_receipts and self._source_receipts.get(artifact) is source)
+
+        route = {"__routeArtifactId": artifact}
+        inspect = self._operation("inspect")
+        def unchanged() -> bool:
+            if not current() or inspect["method"] != "GET":
+                return False
+            raw = self._request("GET", self._path(inspect["path"], "inspect", route),
+                                query={"purpose": "drive-diagnostics.inspect"}, body=None, read_control=control)
+            if raw.get("httpStatus") != 200:
+                return False
+            item = self._normalize_published_shape("inspect", raw, request=route, tenant_id=self.config.tenant_id)
+            return current() and item.get("isSuccess") is True and source.matches(item)
+
+        try:
+            if not unchanged():
+                return refused("catalog_source_unavailable")
+            received = self._request("POST", self._path(operation["path"], "dicomCatalog", route),
+                                     body={"revision": source.revision, "sourceSha256": source.digest},
+                                     query={}, catalog_source=(artifact, source), read_control=control)
+            if received.get("isSuccess") is not True:
+                return refused("catalog_read_refused")
+            if not unchanged():
+                return refused("catalog_source_unavailable")
+        except DriveClientError:
+            return refused("catalog_transport_failed")
+        # No arbitrary response fields, identifiers, member names, UIDs or bytes cross the UI boundary.
+        return {"action": "dicomCatalog", "isSuccess": True, "reasonCodes": [],
+                "sourceBinding": "publicationRevision", "diagnosticOnly": True,
+                "openVerified": False, "pixelsDecoded": False, "displayVerified": False,
+                "reportedMetadataComplete": True,
+                **{k: received[k] for k in ("inventoryEntryCount", "memberCount", "instanceCount", "studyCount")}}
+
+    def _catalog_response(self, response: http.client.HTTPResponse, connection: http.client.HTTPSConnection,
+                          binding: tuple[str, _SourceReceipt], deadline: float) -> dict[str, Any]:
+        from catalog_cli import MAX_CATALOG_BYTES, CatalogCliError, summarize_catalog
+
+        refused = {"isSuccess": False}
+        length = response.getheader("Content-Length")
+        if (response.status != 200 or response.getheader("Content-Type", "").lower() != _CATALOG_MEDIA_TYPE
+                or response.getheader("Cache-Control", "").lower().strip() != "no-store"
+                or response.getheader("Transfer-Encoding") is not None
+                or response.getheader("Content-Encoding") is not None
+                or not length or not re.fullmatch(r"[1-9][0-9]{0,7}", length) or int(length) > MAX_CATALOG_BYTES):
+            return refused
+        artifact, source = binding
+        data = bytearray()
+        try:
+            # read1 limits a slow peer to one underlying read per deadline check.
+            remaining = int(length)
+            while remaining:
+                budget = deadline - time.monotonic()
+                if budget <= 0:
+                    return refused
+                if connection.sock is not None:
+                    connection.sock.settimeout(min(budget, self.timeout))
+                block = response.read1(min(remaining, 65536))
+                if not block or len(block) > remaining:
+                    return refused
+                data.extend(block)
+                remaining -= len(block)
+            if time.monotonic() >= deadline or response.read(1):
+                return refused
+            counts = summarize_catalog(data, artifact, source.revision, source.digest, complete_only=True)
+            return {"isSuccess": True, **counts} if time.monotonic() < deadline else refused
+        except CatalogCliError:
+            return refused
+        finally:
+            data.clear()
+
+
     def _request(self, method: str, path: str, *, query: Mapping[str, str], body: Mapping[str, Any] | None,
-                 callback_text: bool = False, expect_binary: bool = False) -> dict[str, Any]:
+                 callback_text: bool = False, expect_binary: bool = False,
+                 catalog_source: tuple[str, _SourceReceipt] | None = None,
+                 read_control: VerifiedReadControl | None = None) -> dict[str, Any]:
+        if catalog_source is not None and read_control is None:
+            read_control = VerifiedReadControl()
+            read_control._begin(min(self.timeout, 30.0))
+        watchdog = None
+        response = None
+
+        def remaining() -> float:
+            return min(self.timeout, read_control._remaining()) if read_control else self.timeout
+
+        def constrain_socket() -> None:
+            nonlocal watchdog
+            if read_control is None:
+                return
+            budget = remaining()
+            sock = getattr(connection, "sock", None)
+            if sock is None and catalog_source is not None:
+                raise DriveClientError("engine_unreachable")
+            if sock is not None:
+                if watchdog is None and isinstance(sock, socket.socket):
+                    watchdog = read_control._attach(sock)
+                sock.settimeout(budget)
+
         base = self.config.base_url.rstrip("/")
         url = base + path
         if query:
@@ -949,9 +1297,13 @@ class DriveClient:
         connection: http.client.HTTPConnection | http.client.HTTPSConnection | None = None
         try:
             if parsed.scheme == "https":
-                connection = http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=self.timeout, context=ssl.create_default_context())
+                context = ssl.create_default_context()
+                connection = http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=remaining(),
+                                                         context=context)
             else:
-                connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=self.timeout)
+                connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=remaining())
+                if read_control is not None and hasattr(connection, "connect"):
+                    connection.connect()
             if parsed.scheme == "https":
                 connection.connect()
                 peer_certificate = connection.sock.getpeercert(binary_form=True) if connection.sock is not None else None
@@ -968,16 +1320,27 @@ class DriveClient:
                 "Authorization": f"Bearer {self.config.bearer_token}",
                 _CONSUMER_HEADER: self.config.consumer_id,
             }
+            if catalog_source is not None:
+                headers["Accept"] = _CATALOG_MEDIA_TYPE
             if encoded is not None:
                 headers["Content-Type"] = "application/json"
+            constrain_socket()
             connection.request(method, target, body=encoded, headers=headers)
+            constrain_socket()
             response = connection.getresponse()
+            if catalog_source is not None:
+                try:
+                    remaining()
+                    return self._catalog_response(response, connection, catalog_source, read_control._deadline)
+                finally:
+                    response.close()
+                    response = None
             if 300 <= response.status < 400:
                 return {"isSuccess": False, "reasonCodes": ["engine_redirect_forbidden"]}
             if expect_binary:
                 if response.status >= 400:
                     return {"isSuccess": False, "reasonCodes": ["engine_http_error"], "httpStatus": response.status}
-                return self._read_verified_response(connection, response)
+                return self._read_verified_response(connection, response, read_control)
             data = response.read(_MAX_RESPONSE_BYTES + 1)
             if len(data) > _MAX_RESPONSE_BYTES:
                 return {"isSuccess": False, "reasonCodes": ["engine_response_too_large"]}
@@ -993,25 +1356,114 @@ class DriveClient:
             return self._parse_response(data, response.status)
         except DriveClientError:
             raise
-        except (TimeoutError, OSError, http.client.HTTPException) as exc:
+        except (OSError, http.client.HTTPException) as exc:
+            if read_control is not None and isinstance(exc, TimeoutError):
+                read_control._stop("engine_verified_read_timeout")
             raise DriveClientError("engine_unreachable") from exc
         finally:
-            if connection is not None:
-                connection.close()
+            if watchdog is not None:
+                read_control._detach(watchdog)
+            try:
+                if response is not None and hasattr(response, "close"):
+                    response.close()
+            finally:
+                if connection is not None:
+                    connection.close()
+
+    def _read_bound_artifact(self, route: Mapping[str, Any], operation: Mapping[str, str],
+                             query: Mapping[str, str], receipt: _SourceReceipt | None,
+                             control: VerifiedReadControl, epoch: int) -> dict[str, Any]:
+        """A discard-only read proves bytes, never a seekable lease or a successful open."""
+        def failure(reason: str) -> dict[str, Any]:
+            return {"action": "verifiedRead", "isSuccess": False, "reasonCodes": [reason]}
+
+        if not self._has_operation("inspect"):
+            return failure("capability_unavailable")
+        inspect = self._operation("inspect")
+        path = self._path(inspect["path"], "inspect", route)
+
+        artifact = route["__routeArtifactId"]
+
+        def current() -> bool:
+            return (epoch == self._binding_epoch and artifact not in self._pending_receipts
+                    and self._source_receipts.get(artifact) is receipt)
+
+        def observe() -> dict[str, Any]:
+            if not current():
+                return {}
+            raw = self._request(inspect["method"], path, query=query, body=None, read_control=control)
+            if raw.get("httpStatus") != 200:
+                return {}
+            return self._normalize_published_shape("inspect", raw, request=route, tenant_id=self.config.tenant_id)
+
+        before = observe()
+        if before.get("isSuccess") is not True:
+            return failure("engine_verified_read_inspection_failed")
+        if receipt is not None and not receipt.matches(before):
+            return failure("engine_verified_read_source_changed")
+        if receipt is not None and receipt.revision is None:
+            # The graph pins bytes only. Preserve the first matching observed
+            # revision even when the stream fails and the operation is retried.
+            observed = _SourceReceipt(receipt.connection, receipt.digest, receipt.size, int(before["revision"]))
+            with self._read_lock:
+                if not current() or not self._bind_source(before["artifactId"], observed):
+                    return failure("engine_verified_read_source_changed")
+                receipt = observed
+        if not current():
+            return failure("engine_verified_read_source_changed")
+        if not 0 < before["sizeBytes"] <= _MAX_VERIFIED_READ_BYTES:
+            return failure("engine_verified_read_size_invalid")
+        control._record(0, before["sizeBytes"])
+        result = self._request(operation["method"], self._path(operation["path"], "verifiedRead", route),
+                               query=query, body=None, expect_binary=True, read_control=control)
+        if result.get("isSuccess") is not True:
+            return {"action": "verifiedRead", "isSuccess": False,
+                    "reasonCodes": _failure_reason_codes(result) or ["engine_verified_read_refused"]}
+        if (type(result.get("verifiedBytesRead")) is not int or result["verifiedBytesRead"] != before["sizeBytes"]
+                or result.get("contentSha256") != before["contentSha256"]):
+            return failure("engine_verified_read_integrity_mismatch")
+        try:
+            after = observe()
+        except DriveClientError:
+            return failure("engine_verified_read_inspection_failed")
+        if after.get("isSuccess") is not True:
+            return failure("engine_verified_read_inspection_failed")
+        if after != before or not current():
+            return failure("engine_verified_read_source_changed")
+        # An explicit reload after restart can diagnose the current bytes.
+        # It cannot issue a retained handle or reconstruct acquisition evidence.
+        binding = ("inspectionOnly" if receipt is None else
+                   "publicationRevision" if receipt.publication_revision else "graphContent")
+        diagnostic = {"action": "verifiedRead", "isSuccess": True, "reasonCodes": [],
+                      "diagnosticOnly": True, "openVerified": False, "sourceBinding": binding,
+                      "acquisitionRevisionVerified": binding == "publicationRevision",
+                      "revision": before["revision"], "contentSha256": before["contentSha256"],
+                      "verifiedBytesRead": before["sizeBytes"]}
+        if receipt is not None:
+            diagnostic["artifactId"] = before["artifactId"]
+        return diagnostic
 
     def _read_verified_response(self, connection: http.client.HTTPConnection | http.client.HTTPSConnection,
-                                response: Any) -> dict[str, Any]:
+                                response: Any, control: VerifiedReadControl | None = None) -> dict[str, Any]:
         content_type = response.getheader("Content-Type", "").split(";", 1)[0]
-        if response.status != 200 or content_type != "application/octet-stream":
+        if (response.status != 200 or content_type != "application/octet-stream"
+                or response.getheader("Transfer-Encoding") is not None
+                or response.getheader("Content-Encoding") is not None):
             return {"isSuccess": False, "reasonCodes": ["engine_verified_read_refused"]}
         raw_length = response.getheader("Content-Length")
         if not isinstance(raw_length, str) or not re.fullmatch(r"[0-9]+", raw_length.strip()):
             return {"isSuccess": False, "reasonCodes": ["engine_verified_read_content_length_required"]}
-        declared_length = int(raw_length.strip())
-        if declared_length > _MAX_VERIFIED_READ_BYTES:
+        digits = raw_length.strip().lstrip("0") or "0"
+        if len(digits) > len(str(_MAX_VERIFIED_READ_BYTES)):
+            return {"isSuccess": False, "reasonCodes": ["engine_verified_read_size_invalid"]}
+        declared_length = int(digits)
+        if not 0 < declared_length <= _MAX_VERIFIED_READ_BYTES:
             return {"isSuccess": False, "reasonCodes": ["engine_verified_read_size_invalid"]}
 
-        deadline = time.monotonic() + _VERIFIED_READ_DEADLINE_SECONDS
+        if control is not None and declared_length != control.progress[1]:
+            return {"isSuccess": False, "reasonCodes": ["engine_verified_read_integrity_mismatch"]}
+        deadline = control._deadline if control is not None else time.monotonic() + _VERIFIED_READ_DEADLINE_SECONDS
+        read = response.read1 if isinstance(response, http.client.HTTPResponse) else response.read
         digest = hashlib.sha256()
         remaining = declared_length
         count = 0
@@ -1023,7 +1475,9 @@ class DriveClient:
             if socket is not None and hasattr(socket, "settimeout"):
                 socket.settimeout(min(timeout, self.timeout))
             try:
-                chunk = response.read(min(_VERIFIED_READ_CHUNK_BYTES, remaining + 1))
+                if control is not None:
+                    control._remaining()
+                chunk = read(min(_VERIFIED_READ_CHUNK_BYTES, remaining + 1))
             except TimeoutError:
                 return {"isSuccess": False, "reasonCodes": ["engine_verified_read_timeout"]}
             if not isinstance(chunk, bytes):
@@ -1035,6 +1489,8 @@ class DriveClient:
             digest.update(chunk)
             count += len(chunk)
             remaining -= len(chunk)
+            if control is not None:
+                control._record(count, declared_length)
 
         # A compliant HTTPResponse honors Content-Length, while a test or
         # alternate transport may expose an extra byte.  Reject either case.
@@ -1047,6 +1503,8 @@ class DriveClient:
         try:
             extra = response.read(1)
         except TimeoutError:
+            return {"isSuccess": False, "reasonCodes": ["engine_verified_read_timeout"]}
+        if time.monotonic() >= deadline:
             return {"isSuccess": False, "reasonCodes": ["engine_verified_read_timeout"]}
         if not isinstance(extra, bytes):
             return {"isSuccess": False, "reasonCodes": ["engine_verified_read_invalid_body"]}
@@ -1061,8 +1519,23 @@ class DriveClient:
         if not data:
             return {"isSuccess": False, "reasonCodes": ["engine_empty_response"], "httpStatus": status}
         try:
-            parsed = json.loads(data.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            # Every identity field must have one unambiguous interpretation, including nested records.
+            def unique(pairs):
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError()
+                    result[key] = value
+                return result
+
+            def finite(value):
+                number = float(value)
+                if not math.isfinite(number):
+                    raise ValueError()
+                return number
+
+            parsed = json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_constant=finite, parse_float=finite)
+        except (ValueError, RecursionError):
             return {"isSuccess": False, "reasonCodes": ["engine_invalid_response"], "httpStatus": status}
         if not isinstance(parsed, dict):
             return {"isSuccess": False, "reasonCodes": ["engine_invalid_response"], "httpStatus": status}
@@ -1103,6 +1576,8 @@ class DriveClient:
         for key in ("receiptId", "operationRef", "retainedArtifactId", "artifactId", "graphInvocationRef", "hasMore", "incompleteSearch"):
             if key in result and type(result[key]) in (str, bool):
                 output[key] = result[key]
+        if action == "inspect" and output["isSuccess"] and "revision" in result:
+            output.update(revision=result["revision"], sizeBytes=result["sizeBytes"])
         verified_bytes = result.get("verifiedBytesRead")
         if type(verified_bytes) is int and verified_bytes >= 0:
             output["verifiedBytesRead"] = verified_bytes
@@ -1141,16 +1616,26 @@ class DriveClient:
         self._clear_collection_bindings()
 
     def _clear_connection_bindings(self) -> None:
-        self._connection_ids.clear()
-        self._clear_collection_bindings()
+        with self._read_lock:
+            self._connection_ids.clear()
+            self._clear_collection_bindings()
 
     def _clear_collection_bindings(self) -> None:
+        with self._read_lock:
+            self._binding_epoch += 1
+            if self._active_read is not None:
+                self._active_read._stop("engine_verified_read_source_changed")
+            self._reset_collections()
+
+    def _reset_collections(self) -> None:
         # A refresh is an account/binding boundary even when a provider reuses
         # the same connection ID.  Never let collection refs cross that boundary.
         self._collection_ids = {}
         self._asset_ids = {}
         self._selection_refs = {}
         self._artifact_ids = {}
+        self._source_receipts.clear()
+        self._pending_receipts.clear()
         self._last_collection_connection = None
         self._graph_bindings = {}
 
@@ -1169,6 +1654,8 @@ class DriveClient:
             "scopeId": scope,
             "invocationRef": invocation,
             "requestBody": request_body,
+            "rootJobId": result.get("rootJobId"),
+            "graphHash": result.get("graphHash"),
             "submitted": False,
             "statusTerminal": False,
         }
@@ -1182,15 +1669,9 @@ class DriveClient:
         """
         kind = graph_kind if graph_kind in {"browse", "acquire"} else ("browse" if "Browse" in action else "acquire")
         invocation = raw.get("invocationRef") or raw.get("graphInvocationRef")
-        if action == "graphStatus" and isinstance(invocation, str):
-            for candidate_kind, candidate in self._graph_bindings.items():
-                if candidate.get("invocationRef") == invocation:
-                    kind, binding = candidate_kind, candidate
-                    break
-            else:
-                binding = None
-        else:
-            binding = self._graph_bindings.get(kind)
+        # The request selects the ticket. An echoed invocation can validate
+        # this selection but must never redirect it to a different ticket.
+        binding = self._graph_bindings.get(kind)
         if binding is None:
             if action in {"graphSubmitBrowse", "graphSubmitAcquire", "graphStatus", "graphWatch"}:
                 return self._graph_binding_failure(output)
@@ -1207,10 +1688,12 @@ class DriveClient:
             and 400 <= http_status <= 599
             and not invocation
         ):
-            for key in ("retainedArtifact", "retainedArtifactId", "retainedArtifacts"):
-                output.pop(key, None)
-            output["_graphBindingVerified"] = False
-            return output
+            return {"action": action, "httpStatus": http_status, "isSuccess": False,
+                    "reasonCodes": output["reasonCodes"], "_graphBindingVerified": False}
+        if action in {"graphSubmitBrowse", "graphSubmitAcquire", "graphStatus", "graphWatch"}:
+            if (_has_artifact_alias(raw) or raw.get("graphInvocationRef", invocation) != invocation
+                    or "publication" in raw or "assets" in raw or "collections" in raw):
+                return self._graph_binding_failure(output)
         if action in {"graphSubmitBrowse", "graphSubmitAcquire", "graphStatus", "graphWatch"} and (
                 not isinstance(invocation, str) or invocation != binding.get("invocationRef")):
             return self._graph_binding_failure(output)
@@ -1231,12 +1714,13 @@ class DriveClient:
                 return output
             output["_graphBindingVerified"] = True
             return output
+        if action in {"graphSubmitBrowse", "graphSubmitAcquire", "graphStatus", "graphWatch"}:
+            if any(key in raw and raw[key] != binding.get(key) for key in ("scopeId", "rootJobId", "graphHash")):
+                return self._graph_binding_failure(output)
         if action == "graphStatus":
-            verified = self._project_graph_status(raw, output, binding)
-            output["_graphBindingVerified"] = verified
-            if not verified:
-                output["isSuccess"] = False
-                output["reasonCodes"] = ["graph_binding_mismatch"]
+            if not self._project_graph_status(raw, output, binding, kind):
+                return self._graph_binding_failure(output)
+            output["_graphBindingVerified"] = True
             return output
         if action == "graphWatch":
             watch = raw.get("watch")
@@ -1257,7 +1741,7 @@ class DriveClient:
             status_projection = {
                 "status": {"projection": watch.get("projection"), "nextCursor": next_cursor},
             }
-            verified = self._project_graph_status(status_projection, output, binding)
+            verified = self._project_graph_status(status_projection, output, binding, kind)
             output["_graphBindingVerified"] = verified
             if not verified:
                 return self._graph_binding_failure(output)
@@ -1267,22 +1751,15 @@ class DriveClient:
         if action not in {"graphSubmitBrowse", "graphSubmitAcquire"} or raw.get("isSuccess") is not True:
             return output
         graph_output = raw.get("output")
-        if not isinstance(graph_output, Mapping):
+        if _normalize_graph_status(raw.get("status")) in _GRAPH_ACTIVE_STATUSES:
             return output
+        if not isinstance(graph_output, Mapping):
+            return self._graph_binding_failure(output)
         if kind == "browse":
-            if graph_output.get("isSuccess") is not True:
-                return output
             connection_id = binding.get("connectionId")
-            if not isinstance(connection_id, str) or graph_output.get("connectionId") != connection_id:
-                return output
-            page = graph_output.get("result")
-            if not isinstance(page, Mapping) or page.get("isSuccess") is not True:
-                return output
-            if (isinstance(page.get("connectionId"), str)
-                    and page.get("connectionId") != connection_id):
+            if not _bound_browse_page(graph_output, connection_id):
                 return self._graph_binding_failure(output)
-            if not isinstance(page.get("collections"), list) or not isinstance(page.get("assets"), list):
-                return self._graph_binding_failure(output)
+            page = graph_output["result"]
             collections = [_safe_record(item) for item in page["collections"] if isinstance(item, Mapping)]
             assets = [_safe_record(item) for item in page["assets"] if isinstance(item, Mapping)]
             output["graphOutput"] = {"kind": "browse", "connectionId": connection_id,
@@ -1294,13 +1771,23 @@ class DriveClient:
                 output["continuationToken"] = cursor
             return output
         artifact_id = graph_output.get("artifactId")
-        if isinstance(artifact_id, str) and artifact_id and len(artifact_id) <= 160:
-            output["retainedArtifact"] = {"artifactId": artifact_id}
-            output["retainedArtifactId"] = artifact_id
-            binding["retainedArtifactId"] = artifact_id
-            connection_id = binding.get("connectionId")
-            if isinstance(connection_id, str):
-                self._artifact_ids.setdefault(connection_id, set()).add(artifact_id)
+        expected = _canonical_artifact_value(binding["requestBody"].get("artifactId"))
+        if (set(graph_output) != {"artifactId"} or not isinstance(artifact_id, str)
+                or not _valid_opaque_artifact_id(artifact_id) or artifact_id != expected):
+            return self._graph_binding_failure(output)
+        # A graph submit carries only an ID. A matching terminal status or
+        # watch supplies the immutable file hash and size before a binary read.
+        connection = binding.get("connectionId")
+        if (not isinstance(connection, str) or not connection or artifact_id in self._source_receipts
+                or self._pending_receipts.get(artifact_id, (connection, invocation)) != (connection, invocation)):
+            return self._graph_binding_failure(output)
+        self._pending_receipts[artifact_id] = (connection, invocation)
+        output["retainedArtifact"] = {"artifactId": artifact_id}
+        output["retainedArtifactId"] = artifact_id
+        binding["retainedArtifactId"] = artifact_id
+        connection_id = binding.get("connectionId")
+        if isinstance(connection_id, str):
+            self._artifact_ids.setdefault(connection_id, set()).add(artifact_id)
         return output
 
     @staticmethod
@@ -1308,14 +1795,11 @@ class DriveClient:
         # A provider/tenant/invocation mismatch is an unsafe response, even if
         # a proxy optimistically marked it successful.  Do not let its opaque
         # artifact identity reach the UI or settle the local graph ticket.
-        for key in ("retainedArtifact", "retainedArtifactId", "retainedArtifacts"):
-            output.pop(key, None)
-        output["isSuccess"] = False
-        output["reasonCodes"] = ["graph_binding_mismatch"]
-        output["_graphBindingVerified"] = False
-        return output
+        return {"action": output["action"], "isSuccess": False, "reasonCodes": ["graph_binding_mismatch"],
+                "_graphBindingVerified": False}
 
-    def _project_graph_status(self, raw: Mapping[str, Any], output: dict[str, Any], binding: Mapping[str, Any]) -> bool:
+    def _project_graph_status(self, raw: Mapping[str, Any], output: dict[str, Any],
+                              binding: dict[str, Any], kind: str) -> bool:
         """Recover only the bound retained-handle artifact from a status snapshot."""
         status = raw.get("status")
         if not isinstance(status, Mapping):
@@ -1346,73 +1830,94 @@ class DriveClient:
         if (projection.get("tenantId") != self.config.tenant_id
                 or projection.get("scopeId") != binding.get("scopeId")):
             return False
-        if status_value in _GRAPH_FAILED_STATUSES:
-            for key in ("retainedArtifact", "retainedArtifactId", "retainedArtifacts"):
-                output.pop(key, None)
-            output["isSuccess"] = False
-            output["reasonCodes"] = ["external_media_graph_not_completed"]
-            # The response is bound to this ticket; the failed terminal state
-            # may settle reconciliation only after all scope checks pass.
-            commit_cursor()
-            return True
-        if status_value and status_value not in _GRAPH_COMPLETED_STATUSES | _GRAPH_ACTIVE_STATUSES:
-            output["isSuccess"] = False
-            output["reasonCodes"] = ["engine_response_invalid"]
+        if ("status" in status and status_value not in
+                _GRAPH_FAILED_STATUSES | _GRAPH_COMPLETED_STATUSES | _GRAPH_ACTIVE_STATUSES):
             return False
         job_states = []
-        for job in projection["jobs"][:256]:
-            if not isinstance(job, Mapping):
-                continue
-            state = job.get("currentState")
-            if state is None:
-                state = job.get("state")
-            if state is None:
-                state = job.get("status")
-            normalized_state = _normalize_graph_status(state)
-            if normalized_state:
-                job_states.append(normalized_state)
-        if any(state in _GRAPH_FAILED_STATUSES for state in job_states):
+        # The UI displays only a sample. Settlement must cover every job
+        # joined to the bounded cursor, including a failure after that sample.
+        for job in projection["jobs"]:
+            state = _normalize_graph_status(job.get("currentState", job.get("state", job.get("status"))))
+            if state not in _GRAPH_ACTIVE_STATUSES | _GRAPH_COMPLETED_STATUSES | _GRAPH_FAILED_STATUSES:
+                return False
+            job_states.append(state)
+        if not job_states:
+            return False
+        active = any(state in _GRAPH_ACTIVE_STATUSES for state in job_states)
+        failed = any(state in _GRAPH_FAILED_STATUSES for state in job_states)
+        # Neither an outer label nor a single job can settle a contradictory
+        # snapshot. Keep the last cursor so that the same ticket can recover.
+        if (status_value in _GRAPH_FAILED_STATUSES and (active or not failed)
+                or status_value in _GRAPH_COMPLETED_STATUSES and (active or failed)
+                or failed and (active or status_value in _GRAPH_ACTIVE_STATUSES)):
+            return False
+        if failed:
             for key in ("retainedArtifact", "retainedArtifactId", "retainedArtifacts"):
                 output.pop(key, None)
             output["isSuccess"] = False
             output["reasonCodes"] = ["external_media_graph_not_completed"]
+            output["graphStatuses"] = ["failed"]
+            # Only a fully validated terminal observation retires a pending
+            # handle. A cancel request alone does not settle an invocation.
+            if kind == "acquire":
+                artifact_id = (_canonical_artifact_value(binding.get("requestBody", {}).get("artifactId"))
+                               or binding.get("retainedArtifactId"))
+                pending = self._pending_receipts.get(artifact_id)
+                if (pending is not None and artifact_id not in self._source_receipts
+                        and pending == (binding.get("connectionId"), binding.get("invocationRef"))):
+                    del self._pending_receipts[artifact_id]
+                    self._artifact_ids.get(pending[0], set()).discard(artifact_id)
+                    binding.pop("retainedArtifactId", None)
             commit_cursor()
             return True
-        if status_value in _GRAPH_ACTIVE_STATUSES or (
-                not status_value and any(state in _GRAPH_ACTIVE_STATUSES for state in job_states)):
+        if status_value in _GRAPH_ACTIVE_STATUSES or active:
+            output["graphStatuses"] = ["running"]
             # The status request itself succeeded, but an active job is not a
             # valid source of a retained artifact yet.
             commit_cursor()
             return True
-        if job_states and not all(state in _GRAPH_COMPLETED_STATUSES for state in job_states):
-            output["isSuccess"] = False
-            output["reasonCodes"] = ["engine_response_invalid"]
-            return False
-        recovered: list[dict[str, Any]] = []
-        for job in projection["jobs"][:256]:
-            if not isinstance(job, Mapping) or not isinstance(job.get("artifacts"), list):
-                continue
-            for artifact in job["artifacts"][:256]:
-                if not isinstance(artifact, Mapping) or artifact.get("payloadSchemaId") != "external-media.retained-handle.v1":
+        request = binding.get("requestBody", {})
+        expected = _canonical_artifact_value(request.get("artifactId")) or binding.get("retainedArtifactId")
+        maximum = request.get("maximumBytes")
+        recovered = None
+        for job in projection["jobs"]:
+            if not isinstance(job.get("artifacts"), list):
+                return False
+            for artifact in job["artifacts"]:
+                if not isinstance(artifact, Mapping):
+                    return False
+                if artifact.get("payloadSchemaId") != "external-media.retained-handle.v1":
                     continue
                 artifact_id = artifact.get("artifactId")
                 content_hash = artifact.get("contentHash")
                 byte_size = artifact.get("byteSize")
-                if (not isinstance(artifact_id, str) or not artifact_id or len(artifact_id) > 160
-                        or not isinstance(content_hash, str) or not content_hash or len(content_hash) > 512
-                        or type(byte_size) is not int or byte_size < 0):
-                    continue
-                recovered.append({"artifactId": artifact_id, "contentHash": content_hash, "byteSize": byte_size})
-        if not recovered:
-            commit_cursor()
-            return True
-        output["retainedArtifacts"] = recovered[:32]
-        output["retainedArtifact"] = recovered[0]
-        output["retainedArtifactId"] = recovered[0]["artifactId"]
-        connection_id = binding.get("connectionId")
-        if isinstance(connection_id, str):
-            self._artifact_ids.setdefault(connection_id, set()).update(item["artifactId"] for item in recovered[:32])
-            binding["retainedArtifactId"] = recovered[0]["artifactId"]
+                if (kind != "acquire" or not isinstance(artifact_id, str) or not _valid_opaque_artifact_id(artifact_id)
+                        or expected is not None and artifact_id != expected
+                        or artifact.get("hashAlgorithm") != "sha256" or not isinstance(content_hash, str)
+                        or not re.fullmatch(r"[0-9a-fA-F]{64}", content_hash)
+                        or type(byte_size) is not int or byte_size < 0
+                        or maximum is not None and byte_size > maximum):
+                    return False
+                handle = {"artifactId": artifact_id, "contentHash": content_hash.lower(), "byteSize": byte_size}
+                if (recovered is not None and recovered != handle
+                        or binding.get("observedHandle", handle) != handle):
+                    return False
+                recovered = handle
+        if kind == "acquire" and recovered is None:
+            return False
+        if recovered is not None:
+            connection = binding.get("connectionId")
+            if isinstance(connection, str) and connection:
+                receipt = _SourceReceipt(connection, recovered["contentHash"], recovered["byteSize"])
+                if not self._bind_source(recovered["artifactId"], receipt, binding.get("invocationRef")):
+                    return False
+            elif recovered["artifactId"] in self._pending_receipts or recovered["artifactId"] in self._source_receipts:
+                return False
+            output["retainedArtifacts"] = [recovered]
+            output["retainedArtifact"] = recovered
+            output["retainedArtifactId"] = recovered["artifactId"]
+            binding["observedHandle"] = dict(recovered)
+            binding["retainedArtifactId"] = recovered["artifactId"]
         commit_cursor()
         return True
 
@@ -1426,7 +1931,11 @@ class DriveClient:
             # attempt.  Status reconciliation is required before preparing a
             # fresh explicit retry.
             binding["submitted"] = True
-            binding["statusTerminal"] = _graph_result_terminal(result)
+            # An ID-only acknowledgment must keep its status/watch route
+            # available until the corresponding content receipt arrives.
+            artifact = _canonical_artifact_value(binding["requestBody"].get("artifactId"))
+            binding["statusTerminal"] = (_graph_result_terminal(result)
+                                         and artifact not in self._pending_receipts)
 
     def _remember_graph_status(self, result: Mapping[str, Any]) -> None:
         if result.get("_graphBindingVerified") is False:
@@ -1471,6 +1980,26 @@ class DriveClient:
                     # this successful, connection-bound graph response; do
                     # not infer it from ordinary provider browse records.
                     selections.add(ref)
+
+    def _bind_source(self, artifact_id: str, receipt: _SourceReceipt,
+                     invocation: str | None = None) -> bool:
+        pending = self._pending_receipts.get(artifact_id)
+        if pending is not None and pending != (receipt.connection, invocation):
+            return False
+        current = self._source_receipts.get(artifact_id)
+        if current is not None:
+            # Reconciliation can strengthen a content-only pin. It cannot
+            # replace an account, a digest, a length or a known revision.
+            if (current.connection != receipt.connection or current.digest != receipt.digest
+                    or current.size != receipt.size or (current.revision is not None
+                    and receipt.revision is not None and current.revision != receipt.revision)):
+                return False
+            if current.revision is not None and not receipt.publication_revision:
+                receipt = current
+        self._source_receipts[artifact_id] = receipt
+        self._pending_receipts.pop(artifact_id, None)
+        self._artifact_ids.setdefault(receipt.connection, set()).add(artifact_id)
+        return True
 
     def _remember_artifacts(self, result: Mapping[str, Any], connection_id: str | None) -> None:
         if not isinstance(connection_id, str):
@@ -1527,6 +2056,55 @@ def _failure_reason_codes(result: Mapping[str, Any]) -> list[str]:
     if isinstance(nested, Mapping) and nested.get("isSuccess") is False:
         return _reason_codes(nested.get("reasonCodes"))
     return []
+
+
+def _has_artifact_alias(item: Mapping[str, Any]) -> bool:
+    return any(key in item for key in (
+        "artifactId", "artifacts", "retainedArtifactId", "retainedArtifact", "retainedArtifacts", "items",
+    ))
+
+
+def _bound_browse_page(envelope: Mapping[str, Any], connection_id: Any) -> bool:
+    """Accept the whole page or none of it. Dropped rows would make a cursor ambiguous."""
+    if (not isinstance(connection_id, str) or envelope.get("connectionId") != connection_id
+            or envelope.get("isSuccess") is not True or envelope.get("providerId", _PROVIDER_ID) != _PROVIDER_ID):
+        return False
+    page = envelope.get("result")
+    if not isinstance(page, Mapping) or page.get("isSuccess") is not True:
+        return False
+
+    def matches(item: Any) -> bool:
+        return (isinstance(item, Mapping) and item.get("connectionId", connection_id) == connection_id
+                and item.get("providerId", _PROVIDER_ID) == _PROVIDER_ID)
+
+    cursor = page.get("continuationToken")
+    if (not matches(page) or "nextPageToken" in page
+            or cursor is not None and (not isinstance(cursor, str) or not cursor or len(cursor) > 4096)
+            or "hasMore" in page and page["hasMore"] is not bool(cursor)):
+        return False
+    return all(isinstance(page.get(key), list) and all(matches(row) for row in page[key])
+               for key in ("collections", "assets"))
+
+
+def _bound_publication(record: Mapping[str, Any], request: Mapping[str, Any], tenant_id: str | None) -> bool:
+    artifact_id = _canonical_artifact_value(record.get("artifactId"))
+    state, size, digest = record.get("state"), record.get("sizeBytes"), record.get("contentSha256")
+    if (not isinstance(artifact_id, str) or not _valid_opaque_artifact_id(artifact_id)
+            or artifact_id != _canonical_artifact_value(request.get("artifactId"))
+            or not tenant_id or _canonical_artifact_value(record.get("tenantId")) != tenant_id
+            or not (state == "Published" or type(state) is int and state == 1)
+            or type(record.get("revision")) is not int or not 0 < record["revision"] < 1 << 63
+            or type(size) is not int or not 0 <= size <= request["maximumBytes"]
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)):
+        return False
+    metadata = record.get("metadata", {})
+    # Internal projections may include provenance. It must agree with the
+    # submitted selection, and it never crosses the browser boundary.
+    return (isinstance(metadata, Mapping)
+            and metadata.get("sourceProvider", _PROVIDER_ID) == _PROVIDER_ID
+            and metadata.get("sourceConnectionId", request["connectionId"]) == request["connectionId"]
+            and ("sourceSelectionFingerprint" not in metadata
+                 or metadata["sourceSelectionFingerprint"] == hashlib.sha256(request["selectionRef"].encode()).hexdigest()))
 
 
 def _valid_opaque_artifact_id(value: str) -> bool:
