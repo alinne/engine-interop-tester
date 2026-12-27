@@ -69,6 +69,8 @@ class DiagnosticSchemaTests(unittest.TestCase):
             valid[name] = RETAINED
         cases = [(True, {"action": name, "payload": valid.get(name, {})}) for name in sorted(server.ACTIONS)]
         cases += [
+            (True, {"action": "clearLocalSession"}),
+            (False, {"action": "clearLocalSession", "payload": {"connectionId": "old"}}),
             (True, {"action": "readiness"}),
             (True, {"action": "verifiedReadBegin", "payload": {"connectionId": "", "artifactId": "post-reload"}}),
             (True, {"action": "verifiedReadBegin", "payload": {**RETAINED, "purpose": "fixture"}}),

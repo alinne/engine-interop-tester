@@ -13,6 +13,7 @@ const browseHistory = new Set();
 let activeRequest = null;
 let pendingActions = 0;
 let cleanupPending = false;
+let localResetPending = false;
 let folderRecords = new Map();
 let preparedGraph = null;
 let graphBrowsePage = null;
@@ -32,7 +33,7 @@ function clearGraphPages() {
 clearGraphPages();
 let catalogBinding = null;
 function syncCatalogButton() {
-  const disabled = !!pendingActions || cleanupPending || !catalogBinding
+  const disabled = !!pendingActions || cleanupPending || localResetPending || !catalogBinding
     || catalogBinding.id !== retainedArtifact || catalogBinding.connection !== connectionId()
     || byId("artifact-id").value.trim() !== retainedArtifact;
   byId("iso-catalog").disabled = disabled;
@@ -55,7 +56,7 @@ function syncPendingGraphCancelButton() {
   if (!button) return;
   const pending = pendingGraphSubmission;
   if (!pending) {
-    button.disabled = !!(graphCancelLock || pendingActions || cleanupPending || checkStoppedRead);
+    button.disabled = !!(graphCancelLock || pendingActions || cleanupPending || checkStoppedRead || localResetPending);
     return;
   }
   button.disabled = (
@@ -746,8 +747,45 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
   }
 }
 
+async function clearLocalSession() {
+  if (!csrf || pendingActions || cleanupPending || pendingGraphSubmission) return;
+  if (checkStoppedRead) {
+    signInMessage("Check the previous operation’s status before signing out.", true);
+    return;
+  }
+  const button = byId("clear-local-session");
+  const controls = document.querySelectorAll("button, select");
+  pendingActions++;
+  localResetPending = true;
+  controls.forEach(control => control.disabled = true);
+  signInAttempt = null;
+  hideConsent();
+  clearConnectionState();
+  readProgress.textContent = "";
+  clearResult();
+  signInMessage("Clearing the tester session…");
+  try {
+    const reply = await readAction("clearLocalSession", {});
+    if (reply?.action !== "clearLocalSession" || reply.isSuccess !== true ||
+        !Array.isArray(reply.reasonCodes) || reply.reasonCodes.length) throw new Error();
+    localResetPending = false;
+    signInMessage("Signed out of the tester. Sign in with Google or refresh saved connections.");
+  } catch (_) {
+    // Losing the acknowledgement must not restore the old view or permit a new
+    // account to inherit it. Retrying this local reset has no provider effect.
+    signInMessage("This tab is clear. Sign-out wasn’t confirmed. Finish any active operation and retry sign-out.", true);
+  } finally {
+    pendingActions--;
+    if (!localResetPending) controls.forEach(control => control.disabled = false);
+    button.disabled = false;
+    syncCatalogButton();
+    syncPendingGraphCancelButton();
+  }
+}
+byId("clear-local-session").addEventListener("click", clearLocalSession);
+
 async function run(action, payload = {}, recovery = null, expectedConnection = null) {
-  if (cleanupPending) return;
+  if (cleanupPending || localResetPending) return;
   // Only an explicit context change may discard the one-shot result. Handlers
   // that change a location or consume a graph ticket must wait before doing so.
   if (checkStoppedRead && !recovery) return;
@@ -1174,5 +1212,6 @@ fetch("/session", {credentials: "same-origin"}).then(response => {
   return response.json();
 }).then(session => {
   csrf = session.csrf;
+  byId("clear-local-session").disabled = !csrf || !!pendingActions;
   if (session.readBusy === true) requireCleanup();
 }).catch(() => render("session", {isSuccess: false, reasonCodes: ["diagnostic_session_unavailable"]}));

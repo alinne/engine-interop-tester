@@ -139,6 +139,88 @@ async function begin() {
         result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True, timeout=10)
         self.assertEqual(0, result.returncode, result.stderr)
 
+    def test_local_signout_clears_display_requires_confirmation_and_never_revokes(self):
+        script = r"""
+const assert = require('node:assert/strict'), vm = require('node:vm'), fs = require('node:fs');
+const elements = new Map(), requests = [];
+function el(id) {
+  if (!elements.has(id)) elements.set(id, {
+    value: '', defaultValue: '', hidden: false, textContent: '', dataset: {}, children: [],
+    addEventListener(type, fn) { this[type] = fn; }, add(child) { this.children.push(child); },
+    replaceChildren(...children) { this.children = children; this.value = ''; },
+    removeAttribute(name) { delete this[name]; }
+  });
+  return elements.get(id);
+}
+let settle;
+const controls = [el('clear-local-session'), el('connection'), el('revoke')];
+const ui = vm.createContext({
+  document: {getElementById: el, querySelectorAll: selector => selector === 'button, select' ? controls : []},
+  Option: function(text, value) { this.text = text; this.value = value; },
+  fetch: async (url, options) => {
+    if (url === '/session') return {ok:true, json:async () => ({csrf:'test'})};
+    requests.push(JSON.parse(options.body));
+    return new Promise(resolve => { settle = data => resolve({ok:true, json:async () => data}); });
+  }, URL, AbortSignal
+});
+const evaluate = code => vm.runInContext(code, ui);
+evaluate(fs.readFileSync(process.argv[1], 'utf8'));
+const button = el('clear-local-session');
+(async () => {
+  await new Promise(resolve => setImmediate(resolve));
+  el('connection').value = 'first';
+  el('consent').href = 'https://accounts.google.com/old';
+  el('assets').children = ['first-file'];
+  el('read-progress').textContent = 'prior byte count';
+  el('graph-scope-id').value = el('graph-invocation-ref').value = el('graph-cursor').value = 'first-graph';
+  el('publication-file-name').value = el('result').textContent = 'first-file';
+  ui.renderRetainedArtifact({artifactId:'first-artifact'});
+  evaluate(`signInAttempt = 'first-attempt'; selected = {selectionRef:'first-file'}; continuationToken = 'first-page';
+    preparedGraph = {ticket:{connectionId:'first'}}; graphBrowsePage = {connectionId:'first'};
+    browseHistory.add('first-page'); graphHistory.add('first-page'); folderRecords.set('folder', {});
+    pendingActions = 1;`);
+  await button.click();
+  assert.equal(requests.length, 0);
+  assert.equal(el('connection').value, 'first');
+  evaluate('pendingActions = 0; checkStoppedRead = () => {};');
+  await button.click();
+  assert.equal(requests.length, 0);
+  assert.equal(evaluate('typeof checkStoppedRead'), 'function');
+  evaluate('checkStoppedRead = null');
+  const first = button.click();
+  assert.ok(controls.every(element => element.disabled));
+  assert.equal(el('consent').href, undefined);
+  assert.equal(el('assets').children.length, 0);
+  assert.equal(el('read-progress').textContent, '');
+  assert.doesNotMatch(el('result').textContent, /first/);
+  for (const id of ['connection','artifact-id','publication-file-name','graph-scope-id','graph-invocation-ref','graph-cursor']) {
+    assert.equal(el(id).value, '', id);
+  }
+  assert.ok(evaluate(`!signInAttempt && !selected && !retainedArtifact && !retainedArtifactDetails && !catalogBinding
+    && !continuationToken && !browseContext && !preparedGraph && !graphBrowsePage
+    && !folderRecords.size && !browseHistory.size && !graphHistory.size`));
+  // Even success for a different action cannot stand in for this acknowledgement.
+  settle({isSuccess:true, action:'connections', reasonCodes:[]});
+  await first;
+  assert.equal(el('status').dataset.failed, 'true');
+  assert.equal(button.disabled, false);
+  assert.equal(el('connection').disabled, true);
+  assert.equal(el('revoke').disabled, true);
+  const retry = button.click();
+  settle({isSuccess:true, action:'clearLocalSession', reasonCodes:[]});
+  await retry;
+  assert.equal(el('status').dataset.failed, 'false');
+  assert.match(el('status').textContent, /signed out of the tester/i);
+  assert.ok(controls.every(element => !element.disabled));
+  assert.equal(el('iso-frame').disabled, true);
+  assert.deepEqual(requests, Array(2).fill({action:'clearLocalSession',payload:{}}));
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        web = Path(__file__).parents[2] / "src/drive-diagnostics/web"
+        result = subprocess.run(["node", "-e", script, str(web / "app.js")], capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn('id="clear-local-session"', (web / "index.html").read_text(encoding="utf-8"))
+
     def test_connection_boundaries_clear_file_policy_and_action_drafts(self):
         script = r"""
 const assert = require('node:assert/strict'), vm = require('node:vm'), fs = require('node:fs');

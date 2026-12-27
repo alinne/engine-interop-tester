@@ -508,6 +508,41 @@ class DriveClientTests(unittest.TestCase):
                     "httpStatus": 200, "isSuccess": True, "connections": [READY], **changes}):
                 self.assertFalse(client.execute("connections")["isSuccess"])
 
+    def test_local_signout_forgets_consent_and_handles_without_calling_engine(self):
+        client = self.client()
+        client.execute("start")
+        client.execute("connections")
+        client.execute("collections", {"connectionId": "conn-1"})
+        client.execute("assets", {"connectionId": "conn-1", "collectionRef": "folder-1"})
+        self.assertTrue(client._asset_ids)
+        before = len(EngineHandler.calls)
+        for _ in range(2):
+            client.clear_local_session()
+            with self.assertRaisesRegex(DriveClientError, "callback_state_invalid"):
+                client.complete_callback({"state": "opaque-state", "code": "unused"})
+            self.assertEqual(["authorization_not_started"], client.execute("status")["reasonCodes"])
+            with self.assertRaisesRegex(DriveClientError, "unknown_connection_reference"):
+                client.execute("collections", {"connectionId": "conn-1"})
+            self.assertFalse(client._asset_ids or client._collection_ids or client._signed_in_id)
+            self.assertEqual(before, len(EngineHandler.calls))
+        # Re-selecting a saved connection cannot recreate any previous folder binding.
+        client.execute("connections")
+        with self.assertRaisesRegex(DriveClientError, "unknown_collection_reference"):
+            client.execute("assets", {"connectionId": "conn-1", "collectionRef": "folder-1"})
+
+    def test_local_signout_invalidates_a_late_roster(self):
+        client = self.client()
+        request = client._request
+
+        def delayed(*args, **kwargs):
+            result = request(*args, **kwargs)
+            client.clear_local_session()
+            return result
+
+        with mock.patch.object(client, "_request", side_effect=delayed):
+            self.assertEqual(client.execute("connections")["reasonCodes"], ["connection_binding_changed"])
+        self.assertFalse(client._connection_ids)
+
     def test_new_authorization_attempt_invalidates_previous_account_bindings(self):
         for outcome in ("success", "semantic-failure", "transport-failure"):
             with self.subTest(outcome=outcome):

@@ -14,7 +14,7 @@ from urllib.parse import urlsplit, parse_qs
 
 WEB = Path(__file__).with_name("web")
 ACTIONS = frozenset((
-    "readiness", "start", "status", "connections", "collections", "assets",
+    "readiness", "start", "status", "clearLocalSession", "connections", "collections", "assets",
     "browse", "acquire", "inspect", "verifiedRead", "verify", "materialize", "dicomCatalog", "dicomFrame",
     "release", "delete", "revoke", "graph",
     "acquireBegin", "verifiedReadBegin", "dicomFrameBegin", "verifiedReadProgress", "verifiedReadCancel",
@@ -418,6 +418,8 @@ def make_server(client, port=8765):
                 # explicit selected-asset action.  The bridge never starts an
                 # acquisition from a list response or a missing selection.
                 action = request["action"]
+                if action == "clearLocalSession" and payload:
+                    return self.reject(400)
                 if action in {"acquire", "acquireBegin"} and not (payload.get("selectionRef") or payload.get("opaqueSelectionRef") or payload.get("assetId")):
                     return self.reject(400, "asset_selection_required")
                 if action in {"dicomCatalog", "dicomFrame", "dicomFrameBegin"}:
@@ -454,7 +456,13 @@ def make_server(client, port=8765):
                             return self.reject(409, "engine_read_in_progress")
                         if action in {"acquireBegin", "verifiedReadBegin", "dicomFrameBegin"}:
                             return self.begin_read(payload, action.removesuffix("Begin"))
-                        result = client.execute(action, payload)
+                        if action == "clearLocalSession":
+                            # can_dispatch has joined the worker and retired its one-shot result.
+                            # This local action must never resolve an Engine operation.
+                            client.clear_local_session()
+                            result = {"action": action, "isSuccess": True, "reasonCodes": []}
+                        else:
+                            result = client.execute(action, payload)
             except ValueError as error:
                 # DriveClientError is a sanitized, UI-safe validation reason.
                 # Preserve it so the browser can correct the request, while

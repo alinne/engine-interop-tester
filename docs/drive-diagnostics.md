@@ -39,6 +39,13 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    Check the result again once Engine is ready. **Refresh connections** loads saved choices
    without selecting one. Only ready connections for the exact configured owner appear.
    The tester keeps the consent URL and OAuth state out of the diagnostic panel.
+   To change accounts, finish any pending read or status check and choose **Sign out of tester**.
+   This clears the current tab and the loopback tester’s shared account bindings, including
+   the consent attempt and any unread result. Close other tester tabs first because they can
+   still display earlier results. If confirmation is lost, retry sign-out before continuing.
+   Google stays signed in. Engine keeps its credentials, saved connections, retained files
+   and running jobs. Use **Sign in with Google** to choose the next account, then check the
+   result and browse again. **Revoke selected connection** remains a separate provider action.
 4. Select a connection and browse My Drive, Shared with me, Shared drives, or a selected shared-drive
    folder through the optional canonical browse projection. Continuation cursors are sent back only
    with the same connection, location, page size and browse mode. The tester rejects repeated

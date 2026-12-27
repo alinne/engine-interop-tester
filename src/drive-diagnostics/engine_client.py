@@ -544,6 +544,12 @@ class DriveClient:
     def new_read_control() -> VerifiedReadControl:
         return VerifiedReadControl()
 
+    def clear_local_session(self) -> None:
+        """Forget this tester's account view without changing Engine or Google."""
+        with self._read_lock:
+            self._state = self._callback_state = self._signed_in_id = None
+            self._clear_connection_bindings()
+
     def stop_transports(self) -> None:
         """Stop local waits before joining handlers. Remote settlement is unknown."""
         with self._read_lock:
@@ -833,8 +839,7 @@ class DriveClient:
             # Revocation is a binding boundary.  Do not let a later UI request
             # reuse cached connection, selection, retained-artifact, or graph
             # handles after the provider connection has been revoked.
-            self._state = self._callback_state = self._signed_in_id = None
-            self._clear_connection_bindings()
+            self.clear_local_session()
         elif action == "collections" and result.get("isSuccess"):
             result = {**result, "connectionId": selected_connection}
             self._remember_collections(result, selected_connection)

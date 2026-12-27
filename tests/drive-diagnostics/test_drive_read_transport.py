@@ -833,6 +833,39 @@ class DriveReadTransport(unittest.TestCase):
         self.assertEqual(self.srv.calls, [route(name) for name in
                          ("start", "connections", "status", "connections", "browse")])
 
+    def test_local_signout_waits_for_reader_then_requires_a_fresh_account_over_tls(self):
+        post, ticket, server, _ = self.begin_ui_read("progress")
+        self.wait_ui_read(post, ticket, terminal=False)
+        worker = server.current_read.worker
+        try:
+            post("clearLocalSession", {}, headers={"X-Drive-CSRF": "wrong"}, status=403)
+            post("clearLocalSession", {}, headers={"Origin": "https://example.invalid"}, status=403)
+            post("clearLocalSession", {"connectionId": "conn-1"}, status=400)
+            busy = post("clearLocalSession", {}, status=409)
+            self.assertEqual(busy["reasonCodes"], ["engine_read_in_progress"])
+            self.assertTrue(worker.is_alive())
+        finally:
+            self.srv.advance.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(server.current_read.result["isSuccess"])
+        before = list(self.srv.calls)
+        self.assertEqual(post("clearLocalSession", {}),
+                         {"action": "clearLocalSession", "isSuccess": True, "reasonCodes": []})
+        post("verifiedReadProgress", ticket, status=404)
+        self.assertFalse(self.client._connection_ids or self.client._selection_refs or
+                         self.client._source_receipts or self.client._artifact_ids)
+        self.assertFalse(post("browse", {"locationKind": "my_drive_root", "connectionId": "conn-1"})["isSuccess"])
+        self.assertEqual(self.srv.calls, before)
+        self.assertTrue(post("start", {})["isSuccess"])
+        self.assertEqual(post("status", {})["connection"]["connectionId"], "conn-2")
+        self.assertEqual(post("connections", {})["signedInConnectionId"], "conn-2")
+        page = post("browse", {"locationKind": "shared_with_me", "connectionId": "conn-2"})
+        self.assertEqual(page["collections"][0]["collectionId"], "folder-2")
+        rebound = post("verifiedReadBegin", {**self.target, "connectionId": "conn-2"})
+        self.assert_refused(self.wait_ui_read(post, {"readId": rebound["readId"]}))
+        self.assertEqual(self.srv.calls[len(before):], [route(a) for a in ("start", "status", "connections", "browse")])
+
     def test_browser_switch_after_abandoned_read_forgets_old_result_and_receipts(self):
         post, ticket, server, _ = self.begin_ui_read("progress")
         self.wait_ui_read(post, ticket, terminal=False)

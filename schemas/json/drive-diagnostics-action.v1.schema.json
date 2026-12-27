@@ -11,6 +11,7 @@
         "readiness",
         "start",
         "status",
+        "clearLocalSession",
         "connections",
         "collections",
         "assets",
@@ -44,6 +45,10 @@
   },
   "description": "Local request shapes. Read-control reply envelopes are defined separately in $defs/readReply. For integers beyond JavaScript precision, use decimal text. The bridge enforces byte limits and request ownership. The browser checks source identity, signed revision range and progress across replies.",
   "allOf": [
+    {
+      "if": {"properties": {"action": {"const": "clearLocalSession"}}},
+      "then": {"properties": {"payload": {"maxProperties": 0}}}
+    },
     {
       "if": {"properties": {"action": {"enum": ["verifiedReadProgress", "verifiedReadCancel"]}}},
       "then": {"required": ["payload"], "properties": {"payload": {"$ref": "#/$defs/readQuery"}}},
