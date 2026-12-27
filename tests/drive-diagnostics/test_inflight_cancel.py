@@ -1,5 +1,5 @@
 """Real loopback requests to a synthetic Engine. No Google or medical data."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src/drive-diagnostics"))
 from engine_client import Config, DriveClient, DriveClientError
@@ -157,6 +158,127 @@ class InflightTests(unittest.TestCase):
                 return reply["result"]
             time.sleep(.01)
         self.fail("worker did not close")
+
+    def test_account_reset_interrupts_direct_wait_before_peer_replies(self):
+        ticket = self.direct(ticketed=True)
+        self.client.clear_local_session()
+        self.assertEqual({"action": "acquire", "isSuccess": False,
+                          "reasonCodes": ["connection_binding_changed"]}, self.closed(ticket))
+        self.assertFalse(self.peer.answer_submit.is_set())
+        self.assertIsNone(self.client._inline_wait)
+        self.assertFalse(self.client._source_receipts)
+        self.assertEqual(1, len(self.peer.calls))
+
+    def test_account_reset_interrupts_graph_wait_without_remote_cancel(self):
+        submission = self.submit()
+        self.client.clear_local_session()
+        self.assertTrue(wait([submission], timeout=1).done, "still waiting for the old account")
+        self.assertEqual({"action": "graphSubmitAcquire", "isSuccess": False,
+                          "reasonCodes": ["connection_binding_changed"]}, submission.result()[1])
+        self.assertFalse(self.peer.answer_submit.is_set())
+        self.assertFalse(self.peer.cancel_received.is_set())
+        self.assertIsNone(self.client._inline_wait)
+        self.assertFalse(self.client._graph_bindings or self.client._pending_receipts)
+        self.assertEqual(2, len(self.peer.calls))
+
+    def test_reset_after_validation_prevents_direct_dispatch_with_reused_ids(self):
+        payload = fixtures.OptionalDriveCapabilityTests._acquisition()
+        original = self.client._bound_body
+
+        def switch(action, request):
+            validated = original(action, request)
+            self.client.clear_local_session()
+            self.client._connection_ids.add("conn-1")
+            self.client._selection_refs["conn-1"] = {"selection-1"}
+            return validated
+
+        self.peer.answer_submit.set()
+        with patch.object(self.client, "_bound_body", side_effect=switch):
+            result = self.client.execute("acquire", payload)
+        self.assertEqual(["connection_binding_changed"], result["reasonCodes"])
+        self.assertEqual([], self.peer.calls)
+
+    def test_reset_after_validation_cannot_consume_reprepared_graph(self):
+        payload = fixtures.OptionalDriveCapabilityTests._acquisition()
+        self.assertTrue(self.client.execute("graphPrepareAcquire", payload)["isSuccess"])
+        original = self.client._bound_body
+
+        def switch(action, request, **kwargs):
+            validated = original(action, request, **kwargs)
+            if action == "graphSubmitAcquire":
+                self.client.clear_local_session()
+                self.client._connection_ids.add("conn-1")
+                self.client._selection_refs["conn-1"] = {"selection-1"}
+                self.assertTrue(self.client.execute("graphPrepareAcquire", payload)["isSuccess"])
+            return validated
+
+        self.peer.answer_submit.set()
+        with patch.object(self.client, "_bound_body", side_effect=switch):
+            result = self.client.execute("graphSubmitAcquire", TICKET)
+        self.assertEqual(["connection_binding_changed"], result["reasonCodes"])
+        self.assertFalse(self.client._graph_bindings["acquire"]["submitted"])
+        self.assertFalse(self.client._pending_receipts)
+        self.assertFalse(self.peer.submitting.is_set())
+        self.assertEqual(2, len(self.peer.calls))
+
+    def test_busy_acquisition_cannot_consume_prepared_graph(self):
+        payload = fixtures.OptionalDriveCapabilityTests._acquisition()
+        self.assertTrue(self.client.execute("graphPrepareAcquire", payload)["isSuccess"])
+        self.direct(ticketed=True)
+        with self.assertRaisesRegex(DriveClientError, "graph_submit_unavailable"):
+            self.client.execute("graphSubmitAcquire", TICKET)
+        self.assertFalse(self.client._graph_bindings["acquire"]["submitted"])
+        self.assertFalse(self.client._pending_receipts)
+        self.assertEqual(2, len(self.peer.calls))
+
+    def test_reset_cannot_spend_the_new_accounts_browse_ticket(self):
+        payload = {"connectionId": "conn-1", "locationKind": "shared_with_me"}
+        ticket = {**TICKET, "graphKind": "browse"}
+        self.assertTrue(self.client.execute("graphPrepareBrowse", payload)["isSuccess"])
+        original = self.client._bound_body
+
+        def switch(action, request, **kwargs):
+            validated = original(action, request, **kwargs)
+            if action == "graphSubmitBrowse":
+                self.client.clear_local_session()
+                self.client._connection_ids.add("conn-1")
+                self.assertTrue(self.client.execute("graphPrepareBrowse", payload)["isSuccess"])
+            return validated
+
+        self.peer.answer_submit.set()
+        with patch.object(self.client, "_bound_body", side_effect=switch):
+            result = self.client.execute("graphSubmitBrowse", ticket)
+        self.assertEqual(["connection_binding_changed"], result["reasonCodes"])
+        self.assertFalse(self.client._graph_bindings["browse"]["submitted"])
+        self.assertFalse(self.peer.submitting.is_set())
+        self.assertEqual(2, len(self.peer.calls))
+
+    def test_reset_refuses_stale_browse_or_prepare_without_losing_new_cursor(self):
+        account = {"connectionId": "conn-1", "locationKind": "my_drive_root"}
+        acquisition = fixtures.OptionalDriveCapabilityTests._acquisition()
+        page = {"isSuccess": True, "assets": [], "collections": [], "continuationToken": "next"}
+        original = self.client._bound_body
+        for name, payload in (("browse", account), ("graphPrepareBrowse", account),
+                              ("graphPrepareAcquire", acquisition)):
+            with self.subTest(action=name), patch.object(self.client, "_request", return_value=page) as transport:
+                switched = False
+
+                def switch(action, request, **kwargs):
+                    nonlocal switched
+                    validated = original(action, request, **kwargs)
+                    if action == name and not switched:
+                        switched = True
+                        self.client.clear_local_session()
+                        self.client._connection_ids.add("conn-1")
+                        self.client._selection_refs["conn-1"] = {"selection-1"}
+                        self.assertTrue(self.client.execute("browse", account)["isSuccess"])
+                    return validated
+
+                with patch.object(self.client, "_bound_body", side_effect=switch):
+                    result = self.client.execute(name, payload)
+                self.assertEqual(["connection_binding_changed"], result["reasonCodes"])
+                self.assertEqual(1, transport.call_count)
+                self.assertEqual("next", self.client._browse_chain.cursor)
 
     def test_direct_wait_honors_transfer_time_and_preserves_publication_identity(self):
         self.client.timeout = .2

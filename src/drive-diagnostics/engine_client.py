@@ -713,24 +713,6 @@ class DriveClient:
         if action == "revoke":
             request_body = None
 
-        if action in {"graphSubmitBrowse", "graphSubmitAcquire"}:
-            kind = "browse" if action == "graphSubmitBrowse" else "acquire"
-            binding = self._graph_bindings.get(kind)
-            if binding is not None:
-                if kind == "acquire":
-                    # The request already names its intended artifact. Protect
-                    # that ID even if a submit response is lost before headers.
-                    artifact = _canonical_artifact_value(binding["requestBody"].get("artifactId"))
-                    owner = binding.get("connectionId")
-                    if artifact and isinstance(owner, str) and owner:
-                        if artifact in self._source_receipts or artifact in self._pending_receipts:
-                            raise DriveClientError("graph_binding_mismatch")
-                        self._pending_receipts[artifact] = (owner, binding["invocationRef"])
-                # Submission is one-shot even when transport fails. Status
-                # reconciliation must settle this attempt before another submit.
-                binding["submitted"] = True
-                binding["statusTerminal"] = False
-
         selected_connection = route_body.get("connectionId") if isinstance(route_body, Mapping) else None
         if action in {"inspect", "verify"}:
             return self._check_artifact(action, operation, route_body, query if action == "inspect" else request_body,
@@ -776,17 +758,33 @@ class DriveClient:
         if action == "materialize":
             return self._materialize(operation, route_body, request_body, payload, epoch)
         chain = None
-        if action in {"browse", "graphPrepareBrowse"}:
-            # Consume before dispatch. A response failure or lost graph prepare
-            # cannot make the previous page available for another submission.
-            chain = self._browse_chain_for(body, graph=action == "graphPrepareBrowse")
-            self._browse_chain = None
-        elif action == "graphSubmitBrowse":
-            chain = self._graph_bindings["browse"].get("pages")
         path = self._path(operation["path"], action, route_body)
+        if action in {"browse", "graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse"}:
+            with self._read_lock:
+                if epoch != self._binding_epoch:
+                    return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
+                if action in {"browse", "graphPrepareBrowse"}:
+                    # Consume before dispatch. Losing a response must not
+                    # make this page available for another submission.
+                    chain = self._browse_chain_for(body, graph=action == "graphPrepareBrowse")
+                    self._browse_chain = None
+                elif action == "graphSubmitBrowse":
+                    binding = self._checked_submission("browse", route_body, request_body)
+                    chain = binding.get("pages")
+                    binding["submitted"] = True
+                    binding["statusTerminal"] = False
         if action in {"acquire", "graphSubmitAcquire"}:
-            result = self._submit_acquire(operation["method"], path, query, request_body,
-                                          graph=action == "graphSubmitAcquire", control=read_control)
+            try:
+                result = self._submit_acquire(operation["method"], path, query, request_body,
+                                              epoch=epoch, control=read_control,
+                                              graph_route=route_body if action == "graphSubmitAcquire" else None)
+            except DriveClientError:
+                # A reset can interrupt the transport at any stage, including
+                # while waiting for the first header. Never publish its old error.
+                with self._read_lock:
+                    if epoch == self._binding_epoch:
+                        raise
+                return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
         else:
             result = self._request(operation["method"], path, query=query, body=request_body, expect_binary=False)
         if action in {"start", "status", "connections"}:
@@ -1206,6 +1204,21 @@ class DriveClient:
                 or chain.connection != body["connectionId"] or chain.location != location):
             raise DriveClientError("continuation_token_scope_mismatch")
         return chain
+
+    def _checked_submission(self, kind: str, route: Mapping[str, Any],
+                            body: Mapping[str, Any]) -> dict[str, Any]:
+        """Recheck under _read_lock before consuming a prepared ticket."""
+        binding = self._graph_bindings.get(kind)
+        owner = body.get("connectionId")
+        if (not binding or not isinstance(owner, str) or owner not in self._connection_ids
+                or binding.get("connectionId") != owner or binding.get("tenantId") != self.config.tenant_id
+                or binding.get("scopeId") != route["__graphScopeId"]
+                or binding.get("invocationRef") != route["__graphInvocationRef"]
+                or binding.get("requestBody") != body):
+            raise DriveClientError("graph_binding_mismatch")
+        if binding.get("submitted") or binding.get("cancelPending"):
+            raise DriveClientError("graph_reconciliation_required")
+        return binding
 
     def _graph_binding_for_payload(self, graph_kind: str, payload: Mapping[str, Any], *,
                                    recover: bool = True) -> dict[str, Any] | None:
@@ -1645,7 +1658,7 @@ class DriveClient:
                 "contentSha256": record["contentSha256"]}
 
     def _submit_acquire(self, method: str, path: str, query: Mapping[str, str],
-                        body: Mapping[str, Any], *, graph: bool,
+                        body: Mapping[str, Any], *, epoch: int, graph_route: Mapping[str, Any] | None,
                         control: VerifiedReadControl | None) -> dict[str, Any]:
         # Both retained acquisition routes execute inline before sending headers.
         # Only a submitted graph has an Engine cancellation endpoint.
@@ -1653,10 +1666,25 @@ class DriveClient:
         if type(seconds) is not int or not 1 <= seconds <= 3600:
             raise DriveClientError("maximum_duration_invalid")
         control = control or VerifiedReadControl()
-        control._begin(self.timeout + seconds)
+        graph = graph_route is not None
         with self._read_lock:
+            if epoch != self._binding_epoch:
+                raise DriveClientError("connection_binding_changed")
             if self._stopping or self._inline_wait is not None:
                 raise DriveClientError("graph_submit_unavailable" if graph else "acquire_unavailable")
+            # Claim the wait and consume its one-shot ticket together. A local
+            # refusal must leave the original graph available for submission.
+            if graph:
+                binding = self._checked_submission("acquire", graph_route, body)
+                artifact = _canonical_artifact_value(body.get("artifactId"))
+                if not artifact or artifact in self._source_receipts or artifact in self._pending_receipts:
+                    raise DriveClientError("graph_binding_mismatch")
+            control._begin(self.timeout + seconds)
+            if graph:
+                # A missing response cannot establish whether Engine published.
+                self._pending_receipts[artifact] = (binding["connectionId"], binding["invocationRef"])
+                binding["submitted"] = True
+                binding["statusTerminal"] = False
             self._inline_wait = control
             self._inline_graph = graph
         try:
@@ -2171,6 +2199,11 @@ class DriveClient:
     def _clear_collection_bindings(self) -> None:
         with self._read_lock:
             self._binding_epoch += 1
+            if self._inline_wait is not None:
+                # Only the original request may release the slot after closing
+                # its socket and timers. Remote settlement remains unknown.
+                self._graph_sent = False
+                self._inline_wait._stop("connection_binding_changed")
             if self._active_read is not None:
                 self._active_read._stop("engine_verified_read_source_changed")
             self._reset_collections()

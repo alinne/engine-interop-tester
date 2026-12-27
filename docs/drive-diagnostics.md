@@ -72,10 +72,14 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    the connection that requested it, even when two replies arrive out of order. The tester
    rejects incomplete search results and conflicting page identities before saving file
    choices or continuation tokens.
-   A late reply after an account refresh cannot add or remove references in the new session,
-   even when the same connection ID appears again. If an acquisition or revocation was in
-   progress, check its outcome in Engine before retrying. Discarding the reply locally
-   does not undo the operation.
+   The browser serializes account changes with active downloads. If a caller resets the
+   Python client during a direct or graph acquisition, the tester interrupts its local
+   wait and reports `connection_binding_changed`. A request validated before the reset
+   cannot claim a new download slot, consume the next account's prepared graph or discard
+   its page cursor, even when the same connection ID appears again. A late reply cannot
+   change the new session.
+   Check the original acquisition or revocation in Engine before retrying. Interrupting
+   the local wait does not cancel the Engine job or undo a publication.
    A partial HTTP response cannot confirm consent, supply a page, or prove acquisition.
    The tester rejects range replies, ambiguous framing and responses shorter than their
    declared length, even if the received text looks complete. If the consent callback

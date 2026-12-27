@@ -2882,20 +2882,47 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
         self.client = DriveClient(self.client.config, self.contracts.name)
         self.client._connection_ids = {"conn-1"}
-        self.client._graph_bindings["acquire"] = {"connectionId": "conn-1", "tenantId": "tenant",
-                                                   "scopeId": "scope-acquire", "invocationRef": invocation,
-                                                   "requestBody": {"connectionId": "conn-1", "maximumDurationSeconds": 60},
-                                                   "submitted": False, "statusTerminal": False}
+        self.client._selection_refs["conn-1"] = {"selection-graph"}
         mismatched = {"isSuccess": True, "invocationRef": "2" * 64, "scopeId": "scope-acquire",
                       "status": "Completed", "output": {"artifactId": "wrong-artifact"}}
-        with mock.patch.object(self.client, "_request", return_value=mismatched):
+        with mock.patch.object(self.client, "_request", side_effect=[prepare, mismatched]) as request:
+            self.assertTrue(self.client.execute("graphPrepareAcquire", payload)["isSuccess"])
             result = self.client.execute("graphSubmitAcquire", {"graphKind": "acquire"})
+            self.assertEqual(2, request.call_count)
         self.assertFalse(result["isSuccess"])
         self.assertEqual(["graph_binding_mismatch"], result["reasonCodes"])
         self.assertNotIn("retainedArtifactId", result)
         self.assertFalse(self.client._graph_bindings["acquire"]["statusTerminal"])
         with self.assertRaisesRegex(DriveClientError, "unknown_artifact_reference"):
             self.client.execute("inspect", {"connectionId": "conn-1", "retainedArtifactId": "wrong-artifact"})
+
+    def test_incomplete_graph_acquisition_cannot_reserve_or_dispatch(self):
+        for invalid in ("artifact", "owner", "tenant", "disconnected"):
+            with self.subTest(invalid=invalid):
+                payload = self._acquisition()
+                prepare = {"isSuccess": True, "invocationRef": "1" * 64, "scopeId": "scope-acquire",
+                           "rootJobId": "job-acquire", "graphHash": "b" * 64, "expiresUtc": "2099-01-01T00:00:00Z"}
+                self.client._connection_ids.add("conn-1")
+                self.client._selection_refs["conn-1"] = {"selection-1"}
+                self.client._graph_bindings.clear()
+                with mock.patch.object(self.client, "_request", return_value=prepare):
+                    self.assertTrue(self.client.execute("graphPrepareAcquire", payload)["isSuccess"])
+                binding = self.client._graph_bindings["acquire"]
+                if invalid == "artifact":
+                    del binding["requestBody"]["artifactId"]
+                elif invalid == "owner":
+                    binding["connectionId"] = "conn-2"
+                elif invalid == "tenant":
+                    binding["tenantId"] = "other"
+                else:
+                    self.client._connection_ids.clear()
+                with mock.patch.object(self.client, "_request", return_value={}) as request:
+                    with self.assertRaisesRegex(DriveClientError, "graph_binding_mismatch"):
+                        self.client.execute("graphSubmitAcquire", {"graphKind": "acquire"})
+                    request.assert_not_called()
+                self.assertFalse(binding["submitted"])
+                self.assertFalse(self.client._pending_receipts)
+                self.assertIsNone(self.client._inline_wait)
 
     def test_graph_status_recovers_bound_retained_handle_and_redacts_job_tree(self):
         invocation = "3" * 64
