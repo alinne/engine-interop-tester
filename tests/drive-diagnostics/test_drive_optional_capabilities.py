@@ -120,6 +120,61 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         self.assertEqual("opaque-cursor", request.call_args.kwargs["body"]["location"]["continuationToken"])
         self.assertEqual("shared_with_me", request.call_args.kwargs["body"]["location"]["locationKind"])
 
+    def test_page_cursor_stays_with_origin_and_expires_after_refresh(self):
+        client = self.client
+        client._connection_ids.add("conn-2")
+        start = {"connectionId": "conn-1", "locationKind": "folder", "locationRef": "f1",
+                 "driveId": "drive-1", "pageSize": 20}
+        follow = {**start, "continuationToken": "opaque"}
+        page = {"isSuccess": True, "assets": [], "collections": [], "continuationToken": "opaque"}
+        with mock.patch.object(client, "_request", return_value=page) as request:
+            self.assertTrue(client.execute("browse", start)["isSuccess"])
+            for changes in ({"connectionId": "conn-2"}, {"locationKind": "shared_drive"},
+                            {"locationRef": "f2"}, {"driveId": "drive-2"}, {"pageSize": 30},
+                            {"continuationToken": "other"}):
+                with self.subTest(changes=changes), self.assertRaisesRegex(
+                        DriveClientError, "continuation_token_scope_mismatch"):
+                    client.execute("browse", {**follow, **changes})
+            with self.assertRaisesRegex(DriveClientError, "continuation_token_scope_mismatch"):
+                client.execute("graphPrepareBrowse", follow)
+            client._clear_connection_bindings()
+            client._connection_ids.add("conn-1")
+            with self.assertRaisesRegex(DriveClientError, "continuation_token_scope_mismatch"):
+                client.execute("browse", follow)
+            self.assertEqual(1, request.call_count)
+
+    def test_page_cursor_cycle_stops_before_remembering_rows(self):
+        start = {"connectionId": "conn-1", "locationKind": "my_drive_root"}
+        def page(cursor, assets=()):
+            return {"isSuccess": True, "collections": [], "assets": list(assets), "continuationToken": cursor}
+        with mock.patch.object(self.client, "_request", side_effect=[
+                page("A"), page("B"), page("A", [{"selectionRef": "discard"}])]) as request:
+            self.client.execute("browse", start)
+            self.client.execute("browse", {**start, "continuationToken": "A"})
+            with self.assertRaisesRegex(DriveClientError, "continuation_token_scope_mismatch"):
+                self.client.execute("browse", {**start, "continuationToken": "A"})
+            result = self.client.execute("browse", {**start, "continuationToken": "B"})
+            self.assertFalse(result["isSuccess"])
+            self.assertEqual(["continuation_token_repeated"], result["reasonCodes"])
+            self.assertNotIn("discard", self.client._selection_refs.get("conn-1", set()))
+            with self.assertRaisesRegex(DriveClientError, "continuation_token_scope_mismatch"):
+                self.client.execute("browse", {**start, "continuationToken": "B"})
+            self.assertEqual(3, request.call_count)
+
+    def test_page_cursor_late_response_cannot_rebind_same_connection(self):
+        def late(*args, **kwargs):
+            self.client._clear_connection_bindings()
+            self.client._connection_ids.add("conn-1")
+            return {"isSuccess": True, "assets": [{"selectionRef": "discard"}], "continuationToken": "late"}
+        start = {"connectionId": "conn-1", "locationKind": "shared_with_me"}
+        with mock.patch.object(self.client, "_request", side_effect=late) as request:
+            result = self.client.execute("browse", start)
+            self.assertFalse(result["isSuccess"])
+            self.assertNotIn("discard", self.client._selection_refs.get("conn-1", set()))
+            with self.assertRaisesRegex(DriveClientError, "continuation_token_scope_mismatch"):
+                self.client.execute("browse", {**start, "continuationToken": "late"})
+            self.assertEqual(1, request.call_count)
+
     def test_browse_projects_only_canonical_download_capability_from_metadata(self):
         response = {
             "isSuccess": True,
@@ -1992,6 +2047,57 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         self.client._graph_bindings["browse"] = {"scopeId": "scope", "invocationRef": "e" * 64}
         with self.assertRaisesRegex(DriveClientError, "graph_cancel_idempotency_key_required"):
             self.client.execute("graphCancel", {"graphKind": "browse"})
+
+    def test_page_graph_next_requires_new_ticket_and_exact_location(self):
+        start = {"connectionId": "conn-1", "locationKind": "shared_drive",
+                 "locationRef": "drive-ref", "driveId": "drive-1"}
+        ticket = {"httpStatus": 200, "invocationRef": "a" * 64, "scopeId": "scope-browse",
+                  "rootJobId": "job-browse", "graphHash": "b" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
+        second = {**ticket, "invocationRef": "c" * 64, "rootJobId": "job-second"}
+        def complete(prepared, status, token):
+            return {**prepared, "status": status, "output": {"connectionId": "conn-1", "isSuccess": True,
+                    "result": {"isSuccess": True, "assets": [], "collections": [], "continuationToken": token}}}
+        def handle(prepared):
+            return {"graphKind": "browse", "connectionId": "conn-1",
+                    "graphScopeId": prepared["scopeId"], "graphInvocationRef": prepared["invocationRef"]}
+        follow = {**start, "continuationToken": "next-page"}
+        with mock.patch.object(self.client, "_request", side_effect=[
+                ticket, complete(ticket, 0, "next-page"), second, complete(second, "Completed", None)]) as request:
+            self.assertTrue(self.client.execute("graphPrepareBrowse", start)["isSuccess"])
+            result = self.client.execute("graphSubmitBrowse", handle(ticket))
+            self.assertTrue(result["isSuccess"], result)
+            self.assertEqual("next-page", result["continuationToken"])
+            for action, change in (("graphPrepareBrowse", {"driveId": "other"}), ("browse", {})):
+                with self.assertRaisesRegex(DriveClientError, "continuation_token_scope_mismatch"):
+                    self.client.execute(action, {**follow, **change})
+            self.assertTrue(self.client.execute("graphPrepareBrowse", follow)["isSuccess"])
+            with self.assertRaisesRegex(DriveClientError, "graph_binding_mismatch"):
+                self.client.execute("graphSubmitBrowse", handle(ticket))
+            self.assertTrue(self.client.execute("graphSubmitBrowse", handle(second))["isSuccess"])
+            expected = {"connectionId": "conn-1", "location": {k: v for k, v in follow.items() if k != "connectionId"}}
+            self.assertEqual(4, request.call_count)
+            for call in request.call_args_list[2:]:
+                self.assertEqual(expected, call.kwargs["body"])
+            with self.assertRaisesRegex(DriveClientError, "continuation_token_scope_mismatch"):
+                self.client.execute("graphPrepareBrowse", follow)
+
+    def test_page_graph_cross_account_operations_refused_before_dispatch(self):
+        self.client._connection_ids.add("conn-2")
+        ticket = {"isSuccess": True, "invocationRef": "a" * 64, "scopeId": "scope-browse",
+                  "rootJobId": "job-browse", "graphHash": "b" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
+        with mock.patch.object(self.client, "_request", return_value=ticket) as request:
+            self.client.execute("graphPrepareBrowse", {"connectionId": "conn-1"})
+            for action in ("graphStatus", "graphWatch", "graphCancel", "graphSubmitBrowse"):
+                with self.subTest(action=action), self.assertRaisesRegex(DriveClientError, "graph_binding_mismatch"):
+                    self.client.execute(action, {"graphKind": "browse", "connectionId": "conn-2",
+                                                 "idempotencyKey": "cancel-1"})
+            self.assertFalse(self.client._graph_bindings["browse"]["submitted"])
+            self.assertEqual(1, request.call_count)
+            self.client._clear_connection_bindings()
+            with self.assertRaisesRegex(DriveClientError, "graph_binding_mismatch"):
+                self.client.execute("graphStatus", {"connectionId": "conn-2", "graphKind": "browse",
+                                    "graphScopeId": "scope-browse", "graphInvocationRef": "a" * 64})
+            self.assertFalse(self.client._graph_bindings)
 
     def test_graph_browse_output_projects_bound_page_and_remembers_selection(self):
         invocation = "f" * 64

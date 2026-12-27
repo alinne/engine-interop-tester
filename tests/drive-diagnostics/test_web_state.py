@@ -79,6 +79,9 @@ const ui = vm.createContext({
 vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), ui);
 const page = token => ({isSuccess: true, continuationToken: token,
   collections: [{collectionRef: 'folder1', kind: 'folder'}], assets: []});
+const ticket = id => ({isSuccess: true, scopeId: 'scope', invocationRef: id.repeat(64)});
+const graphPage = (id, token) => ({...ticket(id), ...page(token),
+  graphOutput: {kind: 'browse', connectionId: 'first'}, graphNextCursor: {sequence: 7}});
 const result = () => JSON.parse(element('result').textContent);
 async function click(id, reply) {
   if (reply !== undefined) replies.push(reply);
@@ -207,8 +210,8 @@ async function checkCannotContinue() {
       break;
     }
     case 'graph-submit':
-      await click('graph-prepare-browse', {isSuccess: true});
-      await click('graph-submit', {...page('graph-page'), graphNextCursor: {sequence: 7}});
+      await click('graph-prepare-browse', ticket('a'));
+      await click('graph-submit', graphPage('a', 'graph-page'));
       assert.equal(requests.at(-1).graphKind, 'browse');
       assert.deepEqual(JSON.parse(element('graph-cursor').value), {sequence: 7});
       await checkCannotContinue();
@@ -216,6 +219,58 @@ async function checkCannotContinue() {
       await click('next-page', page('A'));
       checkStopped('continuation_token_repeated');
       break;
+    case 'graph-pages':
+    case 'graph-reset':
+    case 'graph-error':
+    case 'graph-cycle': {
+      element('folder').value = 'folder1';
+      element('folder').change();
+      const context = {connectionId: 'first', locationKind: 'folder', locationRef: 'folder1'};
+      await click('graph-prepare-browse', ticket('a'));
+      assert.deepEqual(requests.at(-1), context);
+      await click('graph-submit', graphPage('a', 'A'));
+      assert.deepEqual(requests.at(-1), {graphKind: 'browse', connectionId: 'first',
+        graphScopeId: 'scope', graphInvocationRef: 'a'.repeat(64)});
+      assert.equal(element('graph-next-page').hidden, false);
+      await checkCannotContinue();
+      if (process.argv[2] === 'graph-reset') {
+        element('connection').value = 'second';
+        element('connection').change();
+        const count = requests.length;
+        await click('graph-next-page');
+        await click('graph-submit');
+        assert.equal(requests.length, count);
+        assert.equal(element('graph-next-page').hidden, true);
+        await click('graph-status', {isSuccess: false});
+        assert.equal(requests.at(-1).connectionId, 'second');
+        assert.equal(requests.at(-1).graphScopeId, undefined);
+        break;
+      }
+      const count = requests.length;
+      await click('graph-next-page', process.argv[2] === 'graph-error' ? new Error('offline') : ticket('b'));
+      assert.equal(requests.length, count + 1);
+      assert.equal(requestedActions.at(-1), 'graphPrepareBrowse');
+      assert.deepEqual(requests.at(-1), {...context, continuationToken: 'A'});
+      assert.equal(element('graph-next-page').hidden, true);
+      await click('graph-next-page');
+      assert.equal(requests.length, count + 1);
+      if (process.argv[2] === 'graph-error') {
+        await click('graph-submit');
+        assert.equal(requests.length, count + 1);
+        break;
+      }
+      assert.equal(element('graph-cursor').value, '');
+      await click('graph-submit', graphPage('b', 'B'));
+      assert.equal(requests.at(-1).graphInvocationRef, 'b'.repeat(64));
+      await click('graph-next-page', ticket('c'));
+      assert.deepEqual(requests.at(-1), {...context, continuationToken: 'B'});
+      await click('graph-submit', graphPage('c', process.argv[2] === 'graph-cycle' ? 'A' : null));
+      if (process.argv[2] === 'graph-cycle') checkStopped('continuation_token_repeated');
+      else assert.equal(result().isSuccess, true);
+      assert.equal(element('graph-next-page').hidden, true);
+      await checkCannotContinue();
+      break;
+    }
     case 'invalid-json':
     case 'http-error':
     case 'invalid-token':
@@ -299,7 +354,8 @@ async function checkCannotContinue() {
                          "late-connections", "late-materialize", "late-graphStatus", "late-graphSubmitAcquire",
                          "stale-same-account", "graph-submit", "invalid-json", "http-error", "invalid-token",
                          "overlong-token", "conflicting-token", "missing-token", "terminal-error", "failed-acquire",
-                         "catalog", "catalog-late", "catalog-manual"):
+                         "catalog", "catalog-late", "catalog-manual",
+                         "graph-pages", "graph-reset", "graph-error", "graph-cycle"):
             with self.subTest(scenario=scenario):
                 result = subprocess.run(
                     ["node", "-e", script, str(app), scenario],
@@ -314,6 +370,7 @@ async function checkCannotContinue() {
         self.assertIn('byId("folder").replaceChildren(new Option("Browse to load folders", ""))', source)
         self.assertIn('byId("open-folder").addEventListener("click", openSelectedFolder)', source)
         self.assertIn('id="open-folder"', page)
+        self.assertIn('id="graph-next-page"', page)
         self.assertNotIn('id="files"', page)
         self.assertNotIn('shared-drive-folder', page)
         self.assertIn('run("browse", {...browseContext, continuationToken})', source)
