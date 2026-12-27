@@ -13,7 +13,7 @@ import stat
 import sys
 
 
-FIXTURES = Path(__file__).resolve().parents[2] / "tests/drive-diagnostics/workflows"
+FIXTURES = Path(__file__).resolve().parent / "workflows"
 RAW = FIXTURES / "raw-drafts"
 VERIFY = "retained-media-verify"
 

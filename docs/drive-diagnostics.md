@@ -301,7 +301,7 @@ $fixtures = "tests/drive-diagnostics/workflows"
 $raw = "$fixtures/raw-drafts"
 $pins = @('-EngineCommit', $engineCommit, '-EngineGraphsAssembly', $assembly,
           '-EngineGraphsSha256', $assemblySha256, '-Registry', 'built-in', '-RequireBoundInputs')
-$check = @('-I', '-B', 'scripts/ops/Check-DriveWorkflow.py', '--catalog', $catalog,
+$check = @('-I', '-B', 'tests/drive-diagnostics/check_workflow_reports.py', '--catalog', $catalog,
            '--reports', $reports, '--engine-commit', $engineCommit,
            '--engine-graphs-sha256', $assemblySha256)
 $project = Get-Content -Raw -LiteralPath "$fixtures/project.draft.json" | ConvertFrom-Json

@@ -10,7 +10,7 @@ import unittest
 
 FIXTURES = Path(__file__).resolve().parent / "workflows"
 RAW = FIXTURES / "raw-drafts"
-CHECK = FIXTURES.parents[2] / "scripts/ops/Check-DriveWorkflow.py"
+CHECK = FIXTURES.parent / "check_workflow_reports.py"
 BROWSE = "external-media-browse"
 VERIFY = "retained-media-verify"
 COMBINED = "external-media-acquire-retained-verify"
