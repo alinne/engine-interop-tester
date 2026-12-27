@@ -536,10 +536,19 @@ add no Engine endpoint or compliance event.
   validation and the configured pin still precede any authenticated request. The tester uses
   CPython's per-connection `http.client` hook `_create_connection`. Controlled reads fail
   before dialing if that hook is unavailable. Run the transport suite on interpreter upgrades.
-- After Engine confirms a tombstone or deletion for this artifact, the tester forgets its retained
-  binding and any matching pending acquisition. A tombstone leaves the ID visible for explicit
-  deletion. A successful deletion clears the matching field. A failed or mismatched reply does
-  not authorize a change to the binding.
+- For a tombstone or deletion, the tester checks the selected account against any known owner
+  before sending the request. The reply must match the requested artifact and state, any known
+  hash and byte count, and the original account and acquisition. A state change must advance a
+  known revision. A repeat confirmation of the same state must match its revision exactly.
+  With only an explicit ID after reload, Engine checks owner access and the tester can check
+  only the returned record and request until it has a local reference for comparison.
+- Once confirmed, the tester retires the matching read and acquisition references. It keeps
+  the ID, known owner, hash, length, revision and state in memory to reject stale graph results
+  and check a later delete. Refreshing the connection list or clearing the session forgets
+  this comparison record. A tombstone leaves the ID visible for an explicit delete. Deletion
+  clears the matching field and confirms the Engine record state. Shared bytes may still exist.
+- A failed, lost or mismatched reply leaves cleanup unconfirmed. Engine may already have acted.
+  Reconcile the record before another manual attempt. The tester never retries cleanup automatically.
 - A verified read checks the binding, byte count and hash. Revisions cross the browser boundary as
   positive decimal text from 1 through 9223372036854775807. ISO or DICOM opening needs its own
   reader result. A DICOM catalog describes metadata.
