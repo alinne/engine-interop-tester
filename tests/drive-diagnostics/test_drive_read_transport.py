@@ -438,7 +438,8 @@ class DriveReadTransport(unittest.TestCase):
         self.acquire()
         real = self.client._operation
         for change in (None, {"method": "POST"}, {"visibility": "internal"},
-                       {"operationId": "other"}, {"path": "/identity?tenant=other"}):
+                       {"operationId": "other"}, {"path": "/identity?tenant=other"},
+                       {"path": "/v1/auth/other"}, {"path": "/v1/auth/whoami/extra"}):
             with self.subTest(change=change):
                 def lookup(action):
                     if action != "whoAmI":

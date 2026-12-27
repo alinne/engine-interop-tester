@@ -196,7 +196,9 @@ include the verified DICOM frame feature and the caller must have catalog and fr
 access. The tester uses the configured Engine credential and never asks the browser for a
 member path, a hash, a generation or a revision. A denied request ends the check.
 
-Each ISO action first calls the projected Engine `auth.whoami` route over pinned HTTPS with
+Each ISO action checks the projected Engine `auth.whoami` path against its reviewed SHA-256
+before sending credentials. A route change requires review of the Engine projection, the
+shell guard and this runtime pin together. The action calls that route over pinned HTTPS with
 the same credential used for the catalog. The response must identify the configured tenant
 exactly. A missing route, ambiguous reply or tenant mismatch stops the check before artifact
 inspection. The tester discards session and principal details, never caches this result and

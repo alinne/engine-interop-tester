@@ -32,6 +32,9 @@ from typing import Any, Iterable, Mapping
 
 
 _MAX_RESPONSE_BYTES = 1024 * 1024
+# Pin the reviewed auth.whoami path independently of the runtime projection.
+# Only the generated operation supplies a request target. A route change requires review.
+_WHOAMI_PATH_SHA256 = "6f6a8513949951b51b6ae9941d9afd971f657a3acb3553c32bd52bd4b335cb6d"
 _MAX_VERIFIED_READ_BYTES = 64 * 1024 * 1024 * 1024
 _VERIFIED_READ_CHUNK_BYTES = 64 * 1024
 _VERIFIED_READ_DEADLINE_SECONDS = 600.0
@@ -1584,7 +1587,8 @@ class DriveClient:
         except DriveClientError:
             return refused("capability_unavailable")
         if (identity.get("operationId") != "auth.whoami" or identity.get("visibility") != "stable"
-                or identity["method"] != "GET" or not re.fullmatch(r"(/[A-Za-z0-9_-]+)+", identity["path"])):
+                or identity["method"] != "GET" or not identity["path"].isascii()
+                or hashlib.sha256(identity["path"].encode("ascii")).hexdigest() != _WHOAMI_PATH_SHA256):
             return refused("capability_unavailable")
 
         route = {"__routeArtifactId": artifact}
