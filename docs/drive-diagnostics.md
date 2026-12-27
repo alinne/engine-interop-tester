@@ -206,6 +206,11 @@ at most 30 seconds. Use **Cancel read** to stop a pending frame check. The brows
 uses a local ticket for progress, cancellation and recovery. The bridge reports closure
 only after the reader exits. Programmatic callers can pass the same read control.
 
+Before reporting either result, the tester rechecks the original source receipt as
+it closes the read. A release or delete request for that file during the check
+invalidates the result even if cleanup cannot be confirmed. While that request is
+pending, the tester refuses new ISO checks for the same file.
+
 The browser gets a verdict only. The tester never writes the frame to disk or presents it.
 The in-memory check drops sample buffers after use. Python cannot guarantee secure erasure.
 A successful check confirms delivery of this frame only. Opening a standalone DICOM file,

@@ -514,6 +514,9 @@ class DriveClient:
         self._config = config
         self._read_lock = threading.RLock()
         self._active_read: VerifiedReadControl | None = None
+        # One read slot, but independent cleanup requests can overlap.
+        self._active_iso: tuple[str, _SourceReceipt] | None = None
+        self._iso_cleanups: dict[object, tuple[int, str]] = {}
         self._requests: set[VerifiedReadControl] = set()
         self._inline_wait: VerifiedReadControl | None = None
         self._stopping = False
@@ -653,6 +656,10 @@ class DriveClient:
             finally:
                 with self._read_lock:
                     stopped = self._close_read(control)
+                    if (not stopped and catalog and catalog.get("isSuccess")
+                            and (epoch != self._binding_epoch or not self._iso_source_current())):
+                        stopped = "catalog_source_unavailable"
+                    self._active_iso = None
                     if stopped or not catalog or not catalog.get("isSuccess"):
                         self._verified_graph_source = None
             if stopped:
@@ -1512,6 +1519,19 @@ class DriveClient:
         body["collectionRef"] = collection_ref
         return body
 
+    def _iso_source_current(self) -> bool:
+        """Check the original receipt, including the gap after the final Engine response."""
+        with self._read_lock:
+            if self._active_iso is None:
+                return False
+            artifact, source = self._active_iso
+            owner = source.connection
+            return (owner in self._connection_ids and artifact in self._artifact_ids.get(owner, ())
+                    and artifact not in self._pending_receipts and artifact not in self._retired
+                    and (self._binding_epoch, artifact) not in self._iso_cleanups.values()
+                    and self._source_receipts.get(artifact) is source
+                    and (source.publication_revision or self._verified_graph_source is source))
+
     def _inspect_iso(self, action: str, payload: Mapping[str, Any] | None, operation: Mapping[str, str],
                      control: VerifiedReadControl) -> dict[str, Any]:
         """Ask the authenticated Engine to inspect an ISO. Never acquire on behalf of this action."""
@@ -1523,11 +1543,13 @@ class DriveClient:
             return refused("catalog_publication_required")
         artifact = payload["retainedArtifactId"]
         owner = payload["connectionId"]
-        source = self._source_receipts.get(artifact)
-        if (source is None or source.revision is None or not source.size
-                or (not source.publication_revision and source is not self._verified_graph_source)
-                or source.connection != owner or not _valid_opaque_artifact_id(artifact)):
-            return refused("catalog_publication_required")
+        with self._read_lock:
+            source = self._source_receipts.get(artifact)
+            if (source is None or source.revision is None or not source.size
+                    or (not source.publication_revision and source is not self._verified_graph_source)
+                    or source.connection != owner or not _valid_opaque_artifact_id(artifact)):
+                return refused("catalog_publication_required")
+            self._active_iso = (artifact, source)
         binding = "publicationRevision" if source.publication_revision else "graphContent"
         def valid_route(route, name):
             return (route.get("operationId") == f"media.dicom.verified-{name}.read"
@@ -1544,21 +1566,17 @@ class DriveClient:
                 or not self.config.certificate_sha256 or urllib.parse.urlsplit(self.config.base_url).scheme != "https"):
             return refused("capability_unavailable")
 
-        def current() -> bool:
-            return (owner in self._connection_ids and artifact in self._artifact_ids.get(owner, ())
-                    and artifact not in self._pending_receipts and self._source_receipts.get(artifact) is source)
-
         route = {"__routeArtifactId": artifact}
         inspect = self._operation("inspect")
         def unchanged() -> bool:
-            if not current() or inspect["method"] != "GET":
+            if not self._iso_source_current() or inspect["method"] != "GET":
                 return False
             raw = self._request("GET", self._path(inspect["path"], "inspect", route),
                                 query={"purpose": "drive-diagnostics.inspect"}, body=None, read_control=control)
             if raw.get("httpStatus") != 200:
                 return False
             item = self._normalize_published_shape("inspect", raw, request=route, tenant_id=self.config.tenant_id)
-            return current() and item.get("isSuccess") is True and source.matches(item)
+            return self._iso_source_current() and item.get("isSuccess") is True and source.matches(item)
 
         if action == "dicomFrame":
             check = FrameCheck(self.config.tenant_id, artifact, source.revision, source.digest)
@@ -2273,9 +2291,12 @@ class DriveClient:
             # Even a lost response may mean the mutation took effect.
             if source is self._verified_graph_source:
                 self._verified_graph_source = None
-        reply = self._request(operation["method"], path, query={}, body=body, expect_binary=False)
-        result = self._sanitize(action, self._normalize_published_shape(action, reply, request=route))
-        with self._read_lock:
+            if self._active_iso is not None and self._active_iso[0] == artifact:
+                self._active_iso = None
+            cleanup = object()
+            self._iso_cleanups[cleanup] = (epoch, artifact)
+
+        def settle(reply, result):
             if not current():
                 return changed
             if not result["isSuccess"]:
@@ -2296,6 +2317,15 @@ class DriveClient:
                 return changed
             self._retired[artifact] = _CleanupReceipt(owner, digest, size, revision, result["state"])
             return result
+
+        try:
+            reply = self._request(operation["method"], path, query={}, body=body, expect_binary=False)
+            result = self._sanitize(action, self._normalize_published_shape(action, reply, request=route))
+            with self._read_lock:
+                return settle(reply, result)
+        finally:
+            with self._read_lock:
+                del self._iso_cleanups[cleanup]
 
     def _retire_artifact(self, artifact: str, epoch: int) -> bool:
         with self._read_lock:

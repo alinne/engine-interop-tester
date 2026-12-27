@@ -6,6 +6,7 @@ import json
 import sys
 import time
 import unittest
+from dataclasses import replace
 from unittest import mock
 
 import test_drive_optional_capabilities as fixtures
@@ -156,6 +157,71 @@ class FrameCheckTests(unittest.TestCase):
                     self.assertEqual(["GET", "POST", "GET"], self.calls)
                 self.assertEqual(["catalog_publication_required"], self.refused())
                 self.assertEqual([], self.calls)
+
+    def test_iso_close_rechecks_the_original_source_after_last_inspection(self):
+        f = self.fixture
+        for graph in (False, True):
+            for action in ("dicomCatalog", "dicomFrame"):
+                for transition in ("release", "delete", "replacement", "unrelated", "unconfirmed"):
+                    with self.subTest(graph=graph, action=action, transition=transition):
+                        c = self.client = f._catalog_client()
+                        if graph:
+                            f._pending_submit(c)
+                            f._finish_source(c)
+                        else:
+                            self.assertTrue(f._publish_source(c)["isSuccess"])
+                        inspect = c._inspect_iso
+
+                        def change_before_close(*args, **kwargs):
+                            checked = inspect(*args, **kwargs)
+                            self.assertTrue(checked["isSuccess"])
+                            self.assertIsNotNone(c._active_read)
+                            if transition == "replacement":
+                                # A new receipt can have equal values without being the original read.
+                                source = c._source_receipts["artifact-1"]
+                                c._source_receipts["artifact-1"] = replace(source)
+                            elif transition == "unrelated":
+                                self.assertTrue(c._retire_artifact("other", c._binding_epoch))
+                            else:
+                                cleanup = "delete" if transition == "delete" else "release"
+                                state = "Deleted" if cleanup == "delete" else "Tombstoned"
+                                reply = {**f._inspection(), "state": state, "revision": 9007199254740994}
+                                if transition == "unconfirmed":
+                                    reply["sizeBytes"] += 1
+                                result = f._cleanup(c, cleanup, reply)
+                                self.assertEqual(transition != "unconfirmed", result["isSuccess"])
+                            return checked
+
+                        with mock.patch.object(c, "_inspect_iso", side_effect=change_before_close):
+                            result = self.check() if action == "dicomFrame" else f._catalog_call(c)[0]
+                        self.assertIsNone(c._active_read)
+                        if transition == "unrelated":
+                            self.assertTrue(result["isSuccess"])
+                        else:
+                            self.assertEqual({"action": action, "isSuccess": False,
+                                              "reasonCodes": ["catalog_source_unavailable"]}, result)
+                            self.assertIsNone(c._verified_graph_source)
+
+    def test_iso_close_blocks_new_checks_until_matching_cleanup_settles(self):
+        c, f = self.client, self.fixture
+        payload = {**f._catalog_target(), "purpose": "cleanup", "idempotencyKey": "cleanup-5"}
+        original = c._request
+
+        def delayed(*args, **kwargs):
+            with mock.patch.object(c, "_request", original):
+                result, calls, _, _ = f._catalog_call(c)
+                self.assertEqual(["catalog_source_unavailable"], result["reasonCodes"])
+                self.assertEqual([], calls)
+                self.assertEqual(["catalog_source_unavailable"], self.refused())
+                self.assertEqual([], self.calls)
+            raise module.DriveClientError("engine_request_interrupted")
+
+        with mock.patch.object(c, "_request", side_effect=delayed):
+            with self.assertRaises(module.DriveClientError):
+                c.execute("delete", payload)
+        # A later direct check must inspect the source afresh.
+        self.assertTrue(self.check()["isSuccess"])
+        self.assertEqual(["GET", "POST", "GET", "POST", "GET"], self.calls)
 
     def test_pinned_frame_only_projects_a_diagnostic_verdict(self):
         self.assertEqual({"action": "dicomFrame", "isSuccess": True, "reasonCodes": [],
