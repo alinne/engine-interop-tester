@@ -2356,6 +2356,99 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 self.assertEqual(["engine_verified_read_source_changed"], result["reasonCodes"])
                 self.assertIsNone(c._active_read)
 
+    def test_cleanup_barrier_discards_inflight_checks_even_if_the_reply_is_lost(self):
+        record = self._inspection()
+        for action in ("inspect", "verify", "verifiedRead", "materialize"):
+            for mutation in ("release", "delete"):
+                for retained in (True, False):
+                    with self.subTest(action=action, mutation=mutation, retained=retained):
+                        c = DriveClient(self.client.config)
+                        if retained:
+                            self.assertTrue(self._recover_source(c)["isSuccess"])
+                        target = self._catalog_target() if retained else {"artifactId": "artifact-1"}
+                        replies = [record]
+                        if action == "verifiedRead":
+                            replies += [{"isSuccess": True, "verifiedBytesRead": 13,
+                                         "contentSha256": record["contentSha256"]}, record]
+                        elif action == "verify":
+                            replies = [record, self._verified_ack(), record] if retained else [self._verified_ack()]
+                        elif action == "materialize":
+                            replies = [{"httpStatus": 200, "artifactId": "artifact-1", "sizeBytes": 13,
+                                        "sha256": record["contentSha256"],
+                                        "reasonCode": "media_artifact_integrity_verified"}]
+
+                        def exchange(*args, **kwargs):
+                            response = replies.pop(0)
+                            if not replies:
+                                with mock.patch.object(c, "_request", side_effect=DriveClientError("engine_unreachable")):
+                                    with self.assertRaisesRegex(DriveClientError, "engine_unreachable"):
+                                        c.execute(mutation, {**target, "purpose": "test", "idempotencyKey": "cleanup-1"})
+                            return response
+
+                        with mock.patch.object(c, "_request", side_effect=exchange):
+                            result = c.execute(action, {**target, "purpose": "test", "relativeOutputPath": "fixture.iso"})
+                        self.assertFalse(replies)
+                        self.assertFalse(result["isSuccess"])
+                        self.assertEqual(["engine_verified_read_source_changed"], result["reasonCodes"])
+                        self.assertIsNone(c._verified_graph_source)
+                        self.assertIsNone(c._active_read)
+                        self.assertNotIn("artifact-1", c._retired)
+                        # A fresh check can reconcile the original identity.
+                        self.assertTrue(self._read_source(c, record, alias=not retained)[0]["isSuccess"])
+
+    def test_cleanup_barrier_refuses_new_checks_until_all_matching_requests_finish(self):
+        c = DriveClient(self.client.config)
+        self.assertTrue(self._publish_source(c)["isSuccess"])
+        record = self._inspection()
+        cleanup = {**self._catalog_target(), "purpose": "test", "idempotencyKey": "cleanup-2"}
+
+        def while_pending(*args, **kwargs):
+            for action in ("inspect", "verify", "verifiedRead", "materialize"):
+                for target in (self._catalog_target(), {"artifactId": "artifact-1"}):
+                    with self.subTest(action=action, target=target), mock.patch.object(c, "_request") as send:
+                        result = c.execute(action, {**target, "purpose": "test", "relativeOutputPath": "fixture.iso"})
+                        send.assert_not_called()
+                        self.assertEqual(["engine_verified_read_source_changed"], result["reasonCodes"])
+                        self.assertIsNone(c._active_read)
+            with mock.patch.object(c, "_request", return_value={**record, "artifactId": "other"}):
+                self.assertTrue(c.execute("inspect", {"artifactId": "other"})["isSuccess"])
+            return {**record, "state": 2, "sizeBytes": 12, "revision": record["revision"] + 1}
+
+        def first(*args, **kwargs):
+            with mock.patch.object(c, "_request", side_effect=while_pending):
+                self.assertFalse(c.execute("delete", {**cleanup, "idempotencyKey": "cleanup-3"})["isSuccess"])
+            return while_pending()
+
+        with mock.patch.object(c, "_request", side_effect=first):
+            self.assertFalse(c.execute("release", cleanup)["isSuccess"])
+        self.assertTrue(self._read_source(c, record)[0]["isSuccess"])
+
+    def test_cleanup_barrier_checks_graph_identity_after_the_last_byte_observation(self):
+        for change in ("wrong-confirmation", "replacement", "other"):
+            c = DriveClient(self.client.config)
+            self.assertTrue(self._recover_source(c)["isSuccess"])
+            read = c._read_bound_artifact
+
+            def after_check(*args):
+                result, receipt = read(*args)
+                self.assertTrue(result["isSuccess"])
+                if change == "replacement":
+                    c._source_receipts["artifact-1"] = module._SourceReceipt(
+                        receipt.connection, receipt.digest, receipt.size, receipt.revision)
+                else:
+                    target = {"artifactId": "other"} if change == "other" else self._catalog_target()
+                    self.assertFalse(self._cleanup(c, "release", self._inspection(), target)["isSuccess"])
+                return result, receipt
+
+            with self.subTest(change=change), mock.patch.object(c, "_read_bound_artifact", side_effect=after_check):
+                result, calls = self._read_source(c, self._inspection())
+                self.assertEqual(3, calls)
+                self.assertIs(result["isSuccess"], change == "other")
+                self.assertIs(c._verified_graph_source is not None, change == "other")
+                if change != "other":
+                    self.assertEqual(["engine_verified_read_source_changed"], result["reasonCodes"])
+                    self.assertNotIn("verifiedBytesRead", result)
+
     def test_cleanup_tombstone_comparison_ends_at_account_reset(self):
         c = DriveClient(self.client.config)
         self.assertTrue(self._publish_source(c)["isSuccess"])

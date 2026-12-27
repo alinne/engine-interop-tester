@@ -165,6 +165,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise AssertionError("unexpected verification request")
             data = json.dumps({"artifactId": doc["artifactId"], "exists": True, "verified": True,
                                "reasonCode": "media_artifact_integrity_verified"}).encode()
+        elif self.command == "POST" and path == route("release") and mode == "invalidate":
+            self.close_connection = True  # Lose the reply after receiving the request.
+            return
         elif self.command == "POST" and path == route("materialize"):
             if json.loads(body) != {"relativeOutputPath": "output/fixture.iso", "purpose": "diagnostic"}:
                 raise AssertionError("unexpected materialization request")
@@ -460,6 +463,43 @@ class DriveReadTransport(unittest.TestCase):
 
     def test_cancel_during_read(self):
         self.running_read("cancel")
+
+    def test_cleanup_barrier_interrupts_a_partial_tls_body_despite_lost_release_reply(self):
+        self.acquire()
+        self.client.timeout = 3.0
+        control = engine.VerifiedReadControl()
+        results = []
+
+        def read():
+            try:
+                results.append(self.attempt("invalidate", read_control=control))
+            finally:
+                # The single-threaded peer cannot receive cleanup until this
+                # check closes or its finite fixture wait expires.
+                self.srv.advance.set()
+
+        worker = threading.Thread(target=read)
+        worker.start()
+        try:
+            self.assertTrue(self.srv.entered.wait(1))
+            until = time.monotonic() + 0.55
+            while control.progress[0] != 4 and time.monotonic() < until:
+                time.sleep(0.005)
+            self.assertEqual(control.progress, (4, len(PAYLOAD)))
+            with self.assertRaisesRegex(engine.DriveClientError, "engine_unreachable"):
+                self.client.execute("release", {**self.target, "purpose": "test", "idempotencyKey": "cleanup-1"})
+        finally:
+            self.srv.advance.set()
+            worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(len(results), 1)
+        self.assert_refused(results[0])
+        self.assertEqual(["engine_verified_read_source_changed"], results[0]["reasonCodes"])
+        self.assertEqual(control.progress, (4, len(PAYLOAD)))
+        self.assertEqual(self.srv.calls, [route("inspect"), route("verifiedRead"), route("release")])
+        self.assertIsNone(self.client._active_read)
+        self.assertNotIn("artifact-1", self.client._retired)
+        self.assertTrue(self.attempt("normal")["isSuccess"])
 
     def test_cancel_during_post_inspection(self):
         self.acquire()

@@ -559,6 +559,11 @@ add no Engine endpoint or compliance event.
   clears the matching field and confirms the Engine record state. Shared bytes may still exist.
 - A failed, lost or mismatched reply leaves cleanup unconfirmed. Engine may already have acted.
   Reconcile the record before another manual attempt. The tester never retries cleanup automatically.
+  Starting cleanup invalidates overlapping inspection, verification, byte reads and server-copy
+  results for that file in the current account. It also clears eligibility for ISO checks.
+  The tester refuses new checks for that file until all matching cleanup requests have finished.
+  A fresh read can then verify a surviving source. It cannot confirm what happened to an earlier
+  cleanup or server copy.
 - A verified read checks the binding, byte count and hash. Revisions cross the browser boundary as
   positive decimal text from 1 through 9223372036854775807. ISO or DICOM opening needs its own
   reader result. A DICOM catalog describes metadata.

@@ -514,9 +514,11 @@ class DriveClient:
         self._config = config
         self._read_lock = threading.RLock()
         self._active_read: VerifiedReadControl | None = None
-        # One read slot, but independent cleanup requests can overlap.
+        # One read slot, but materialization and cleanup may overlap. Track
+        # only live operations, never a permanent history of artifact IDs.
         self._active_iso: tuple[str, _SourceReceipt] | None = None
-        self._iso_cleanups: dict[object, tuple[int, str]] = {}
+        self._artifact_cleanups: dict[object, tuple[int, str]] = {}
+        self._artifact_checks: dict[object, tuple[int, str]] = {}
         self._requests: set[VerifiedReadControl] = set()
         self._inline_wait: VerifiedReadControl | None = None
         self._stopping = False
@@ -589,7 +591,8 @@ class DriveClient:
             binding["cancelPending"] = True
             return body
 
-    def _claim_read(self, control: VerifiedReadControl, epoch: int, seconds: float) -> str | None:
+    def _claim_read(self, control: VerifiedReadControl, epoch: int, seconds: float,
+                    artifact: str | None = None) -> str | None:
         with self._read_lock:
             if self._stopping:
                 return "engine_request_interrupted"
@@ -599,8 +602,12 @@ class DriveClient:
                 return "engine_read_in_progress"
             if epoch != self._binding_epoch:
                 return "engine_verified_read_source_changed"
+            if artifact is not None and (artifact in self._retired or (epoch, artifact) in self._artifact_cleanups.values()):
+                return "engine_verified_read_source_changed"
             control._begin(seconds)
             self._active_read = control
+            if artifact is not None:
+                self._artifact_checks[control] = (epoch, artifact)
             return None
 
     def _close_read(self, control: VerifiedReadControl) -> str | None:
@@ -609,6 +616,7 @@ class DriveClient:
             # timer settlement. A concurrent account reset only requests stop.
             assert self._active_read is control
             stopped = control._finish()
+            self._artifact_checks.pop(control, None)
             self._active_read = None
             return stopped
 
@@ -748,10 +756,11 @@ class DriveClient:
                     and supplied["connectionId"] != receipt.connection):
                 raise DriveClientError("unknown_artifact_reference")
             control = read_control or VerifiedReadControl()
-            refused = self._claim_read(control, epoch, _VERIFIED_READ_DEADLINE_SECONDS)
+            refused = self._claim_read(control, epoch, _VERIFIED_READ_DEADLINE_SECONDS, artifact_id)
             if refused:
                 return {"action": action, "isSuccess": False, "reasonCodes": [refused]}
             verified = None
+            result = None
             try:
                 control._remaining()
                 result, verified = self._read_bound_artifact(route_body, operation, query, receipt, control, epoch)
@@ -766,13 +775,17 @@ class DriveClient:
                 with self._read_lock:
                     stopped = self._close_read(control)
                     self._verified_graph_source = None
-                    if not stopped and (epoch != self._binding_epoch or artifact_id in self._retired):
+                    success = result is not None and result.get("isSuccess") is True
+                    # A graph read can pin its first revision during inspection.
+                    # Compare the final receipt, including an explicit ID with no receipt.
+                    replaced = (artifact_id in self._pending_receipts
+                                or self._source_receipts.get(artifact_id) is not verified)
+                    if not stopped and (epoch != self._binding_epoch or artifact_id in self._retired
+                                        or (success and replaced)):
                         stopped = "engine_verified_read_source_changed"
-                    if (not stopped and verified is not None and not verified.publication_revision
-                            and epoch == self._binding_epoch and artifact_id not in self._pending_receipts
+                    if (success and not stopped and verified is not None and not verified.publication_revision
                             and supplied.get("retainedArtifactId") == artifact_id and "artifactId" not in supplied
-                            and supplied.get("connectionId") == verified.connection
-                            and self._source_receipts.get(artifact_id) is verified):
+                            and supplied.get("connectionId") == verified.connection):
                         self._verified_graph_source = verified
             if stopped:
                 return {"action": action, "isSuccess": False, "reasonCodes": [stopped]}
@@ -1528,7 +1541,7 @@ class DriveClient:
             owner = source.connection
             return (owner in self._connection_ids and artifact in self._artifact_ids.get(owner, ())
                     and artifact not in self._pending_receipts and artifact not in self._retired
-                    and (self._binding_epoch, artifact) not in self._iso_cleanups.values()
+                    and (self._binding_epoch, artifact) not in self._artifact_cleanups.values()
                     and self._source_receipts.get(artifact) is source
                     and (source.publication_revision or self._verified_graph_source is source))
 
@@ -1925,9 +1938,10 @@ class DriveClient:
         artifact = route["__routeArtifactId"]
 
         def current() -> bool:
-            return (epoch == self._binding_epoch and artifact not in self._retired
-                    and artifact not in self._pending_receipts
-                    and self._source_receipts.get(artifact) is receipt)
+            with self._read_lock:
+                return (control in self._artifact_checks and epoch == self._binding_epoch
+                        and artifact not in self._retired and artifact not in self._pending_receipts
+                        and self._source_receipts.get(artifact) is receipt)
 
         def observe() -> dict[str, Any]:
             if not current():
@@ -2294,7 +2308,15 @@ class DriveClient:
             if self._active_iso is not None and self._active_iso[0] == artifact:
                 self._active_iso = None
             cleanup = object()
-            self._iso_cleanups[cleanup] = (epoch, artifact)
+            target = (epoch, artifact)
+            self._artifact_cleanups[cleanup] = target
+            # Removing the cleanup marker after a failed response must never
+            # revalidate an older check. Its original caller still owns close.
+            for check, binding in tuple(self._artifact_checks.items()):
+                if binding == target:
+                    del self._artifact_checks[check]
+                    if check is self._active_read:
+                        self._active_read._stop("engine_verified_read_source_changed")
 
         def settle(reply, result):
             if not current():
@@ -2325,7 +2347,7 @@ class DriveClient:
                 return settle(reply, result)
         finally:
             with self._read_lock:
-                del self._iso_cleanups[cleanup]
+                del self._artifact_cleanups[cleanup]
 
     def _retire_artifact(self, artifact: str, epoch: int) -> bool:
         with self._read_lock:
@@ -2778,7 +2800,7 @@ class DriveClient:
                 raise DriveClientError("unknown_artifact_reference")
             if pending and action == "verify":
                 return failure("engine_verified_read_receipt_required")
-            refused = self._claim_read(control, epoch, self.timeout)
+            refused = self._claim_read(control, epoch, self.timeout, artifact)
             if refused:
                 return failure(refused)
 
@@ -2859,7 +2881,7 @@ class DriveClient:
         with self._read_lock:
             if epoch != self._binding_epoch:
                 return failure("connection_binding_changed")
-            if artifact in self._retired:
+            if artifact in self._retired or (epoch, artifact) in self._artifact_cleanups.values():
                 return failure("engine_verified_read_source_changed")
             source = self._source_receipts.get(artifact)
             if (artifact in self._pending_receipts
@@ -2867,12 +2889,15 @@ class DriveClient:
                 return failure("engine_verified_read_receipt_required")
             if source is not None and supplied.get("connectionId") not in (None, "", source.connection):
                 raise DriveClientError("unknown_artifact_reference")
+            check = object()
+            self._artifact_checks[check] = (epoch, artifact)
 
         accepted = False
         try:
             reply = self._request(operation["method"], path, query={}, body=body, expect_binary=False)
             with self._read_lock:
-                if (epoch != self._binding_epoch or self._source_receipts.get(artifact) is not source
+                if (check not in self._artifact_checks or epoch != self._binding_epoch
+                        or self._source_receipts.get(artifact) is not source
                         or artifact in self._retired or artifact in self._pending_receipts):
                     return failure("engine_verified_read_source_changed")
                 status = reply.get("httpStatus")
@@ -2898,6 +2923,7 @@ class DriveClient:
                         "materialized": True, "openVerified": False}
         finally:
             with self._read_lock:
+                self._artifact_checks.pop(check, None)
                 if not accepted and source is not None and self._verified_graph_source is source:
                     self._verified_graph_source = None
 
