@@ -76,6 +76,10 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    permanent delete additionally requires the fixed UI confirmation. The UI never auto-acquires,
    opens bytes, or falls back to the legacy public import path. Provider resource keys, raw refs,
    local paths and content are removed from the browser projection.
+   A direct acquisition can take the selected transfer time plus a short wait for the receipt.
+   **Stop waiting** ends the local wait. Engine may still publish the artifact. If the result
+   is uncertain, choose **Check wait status** when available and inspect the original artifact
+   in Engine before retrying. Use the acquisition graph to request cancellation in Engine.
    **Materialize verified artifact** asks Engine to copy the file under its approved output
    root. The tester checks the returned artifact ID, SHA-256, byte count and integrity verdict.
    It compares the content with the acquisition receipt when available and refuses a pending
@@ -384,6 +388,16 @@ The [diagnostic action schema](../schemas/json/drive-diagnostics-action.v1.schem
 loopback UI. The existing Engine verified-read route still owns the byte stream. The local controls
 add no Engine endpoint or compliance event.
 
+- `acquireBegin` submits one direct acquisition. The bridge checks that the byte limit fits
+  an exact browser integer. The validated transfer budget is 1 to 3,600 seconds. The bridge
+  allows the transfer budget plus its control timeout for headers and bounds the reply body
+  separately within the remaining deadline. Engine supplies no live download count on this
+  route, so both counters remain zero and the browser shows **Waiting for Engine**.
+  A successful receipt exposes the matching artifact ID, SHA-256 and byte count. The exact
+  publication revision stays in the bridge. A lost poll can only repeat a status check.
+  **Check wait status** uses the original local ticket. Changing the selection or settings
+  discards recovery. If the terminal reply was lost, use **Check cleanup** to check the worker
+  and inspect the original artifact in Engine. The tester never resubmits the acquisition.
 - `verifiedReadBegin` takes a connection and one retained reference. After a reload, an explicitly
   entered artifact ID can use an empty connection field. Its inspection alone cannot establish
   which acquisition produced it.

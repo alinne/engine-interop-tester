@@ -309,7 +309,11 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
   if (action === "materialize" && success) {
     byId("status").textContent = "Engine confirmed a server copy of " + data.sizeBytes + " bytes. The file was not opened.";
   }
-  if (isTicketedRead(action) && data.reasonCodes?.includes("verified_read_closure_unconfirmed")) {
+  if (action === "acquire" && !success) {
+    byId("status").textContent = checkStoppedRead
+      ? "Choose Check wait status to recover the original request. Check Engine before retrying."
+      : "Check the artifact in Engine before retrying. Stopping the local wait does not confirm cancellation in Engine.";
+  } else if (isTicketedRead(action) && data.reasonCodes?.includes("verified_read_closure_unconfirmed")) {
     byId("status").textContent = "Read may still be stopping. Choose Check read status before starting another action.";
   }
   if (action === "verifiedRead" && success) {
@@ -412,7 +416,7 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
   if (action === "acquire" && success) {
     const publicationArtifact = data.publication?.artifactId;
     const id = data.retainedArtifactId || data.artifactId || publicationArtifact || data.artifacts?.[0]?.retainedArtifactId || data.artifacts?.[0]?.artifactId || null;
-    if (id) renderRetainedArtifact({artifactId: id});
+    if (id) renderRetainedArtifact({artifactId: id, contentHash:data.contentSha256, byteSize:data.byteSize});
     if (id && connectionId()) {
       catalogBinding = {id, connection: connectionId(), sourceBinding: "publicationRevision"};
       syncCatalogButton();
@@ -526,7 +530,7 @@ function requireCleanup() {
   readCancel.hidden = false;
   readCancel.disabled = !!pendingActions;
   readCancel.textContent = "Check cleanup";
-  readProgress.textContent = "Previous read cleanup pending. Check again before starting another action.";
+  readProgress.textContent = "Previous operation cleanup pending. Check again before starting another action.";
 }
 function forgetRecovery() {
   if (checkStoppedRead) requireCleanup();
@@ -560,6 +564,8 @@ async function readAction(action, payload) {
     body: JSON.stringify({action, payload})
   });
   const value = await response.json();
+  if (action === "verifiedReadProgress" && response.status === 404 &&
+      value?.reasonCodes?.[0] === "verified_read_unknown") return {state:"unknown"};
   if (!response.ok) throw new Error("read_control_unavailable");
   return value;
 }
@@ -592,12 +598,32 @@ function validateReadResult(result, payload, expected) {
   return result;
 }
 
+function validateAcquireResult(result, payload) {
+  if (typeof result.isSuccess !== "boolean" || !Array.isArray(result.reasonCodes)) throw new SyntaxError();
+  if (!result.isSuccess) {
+    if (!result.reasonCodes.length || result.reasonCodes.length > 32 || result.reasonCodes.some(code =>
+      typeof code !== "string" || !/^[a-z0-9_:-]{1,128}$/.test(code))) throw new SyntaxError();
+    return {action:"acquire", isSuccess:false, reasonCodes:result.reasonCodes};
+  }
+  const limit = Number(payload.maximumBytes);
+  if (Object.keys(result).length !== 6 || result.reasonCodes.length ||
+      !payload.connectionId || payload.connectionId !== connectionId() ||
+      typeof result.retainedArtifactId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(result.retainedArtifactId) ||
+      result.retainedArtifactId !== payload.artifactId || byId("artifact-id").value.trim() !== payload.artifactId ||
+      !Number.isSafeInteger(limit) || limit <= 0 || !Number.isSafeInteger(result.byteSize) ||
+      result.byteSize < 0 || result.byteSize > limit ||
+      typeof result.contentSha256 !== "string" || !/^[0-9a-f]{64}$/.test(result.contentSha256)) throw new SyntaxError();
+  return result;
+}
+
 function isTicketedRead(action) {
-  return action === "verifiedRead" || action === "dicomFrame";
+  return action === "acquire" || action === "verifiedRead" || action === "dicomFrame";
 }
 
 async function readWithProgress(action, payload, isCurrent, recovery) {
-  clearResult(recovery ? "Checking read status…" : "Checking source…");
+  const acquiring = action === "acquire";
+  const intent = acquiring ? JSON.stringify(graphAcquirePayload()) : null;
+  clearResult(acquiring ? "Waiting for Engine to acquire the file…" : recovery ? "Checking read status…" : "Checking source…");
   let started;
   try {
     started = recovery ? {state:"pending", readId:recovery.ticket.readId}
@@ -610,8 +636,11 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
     throw error;
   }
   const ticket = {readId: started.readId};
-  // Allow 15 seconds for cleanup after the corresponding reader deadline.
-  const deadlineMs = action === "dicomFrame" ? 30000 : 600000;
+  // The Engine transfer budget precedes the bridge's bounded control wait.
+  // Allow 15 more seconds for local cleanup or a status-only recovery.
+  const seconds = Number(payload.maximumDurationSeconds);
+  const deadlineMs = acquiring ? 1000 * (60 + (Number.isInteger(seconds) && seconds >= 1 && seconds <= 3600 ? seconds : 3600))
+    : action === "dicomFrame" ? 30000 : 600000;
   let end = Date.now() + 15000 + (recovery ? 0 : deadlineMs);
   // A lost cancellation acknowledgement leaves ownership uncertain.
   // Status recovery may only poll this ticket, even after a failed poll.
@@ -619,6 +648,7 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
   let requested = recovery?.requested ?? false;
   let stop = requested;
   let closed = false;
+  let unknown = false;
   let previous = recovery?.previous ?? 0;
   let expected = recovery?.expected ?? 0;
   let lost = 0;
@@ -626,7 +656,13 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
     if (isCurrent()) {
       // Only this closure holds the original local ticket. Never recreate a
       // read just because the response was lost.
-      checkStoppedRead = () => run(action, payload, {ticket, previous, expected, requested});
+      checkStoppedRead = () => {
+        if (acquiring && intent !== JSON.stringify(graphAcquirePayload())) {
+          clearResult("The selection or settings changed. Check the original artifact in Engine before retrying.");
+          return requireCleanup();
+        }
+        return run(action, payload, {ticket, previous, expected, requested});
+      };
     }
     return {action, isSuccess:false, reasonCodes:["verified_read_closure_unconfirmed"]};
   };
@@ -634,10 +670,10 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
     stop = true;
     end = Math.min(end, Date.now() + 15000);
     readCancel.disabled = true;
-    readProgress.textContent = "Stopping read…";
+    readProgress.textContent = acquiring ? "Stopping local wait…" : "Stopping read…";
   };
   stopRead = cancel;
-  readCancel.textContent = "Cancel read";
+  readCancel.textContent = acquiring ? "Stop waiting" : "Cancel read";
   readCancel.hidden = observeOnly || !isCurrent();
   readCancel.disabled = observeOnly || stop || !isCurrent();
   try {
@@ -655,10 +691,17 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
         value = await readAction("verifiedReadProgress", ticket);
       } catch (error) {
         if (error?.name === "SyntaxError") throw error;
-        if (!observeOnly) cancel();
+        if (!observeOnly && !acquiring) cancel();
         if (++lost >= 3) return uncertain();
         await new Promise(resolve => setTimeout(resolve, 150 * lost));
         continue;
+      }
+      lost = 0;
+      if (value?.state === "unknown") {
+        // A terminal reply can be lost after the bridge consumed it. Only a
+        // session cleanup check can establish that the worker slot is free.
+        unknown = true;
+        return {action, isSuccess:false, reasonCodes:["verified_read_unknown"]};
       }
       if (value?.state === "stopping") {
         requested = true;
@@ -669,6 +712,10 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
       if (value?.state === "closed") {
         closed = true;
         if (value.result?.action !== action) throw new SyntaxError();
+        if (acquiring) {
+          if (intent !== JSON.stringify(graphAcquirePayload())) throw new SyntaxError();
+          return validateAcquireResult(value.result, payload);
+        }
         // The frame-specific allowlist in render() handles this verdict.
         return action === "dicomFrame" ? value.result : validateReadResult(value.result, payload, expected);
       }
@@ -677,20 +724,22 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
           count < previous || total < count || (expected && expected !== total)) throw new SyntaxError();
       previous = count;
       expected = total;
-      if (!stop && isCurrent()) readProgress.textContent = total
+      if (acquiring && (count || total)) throw new SyntaxError();
+      if (!stop && isCurrent()) readProgress.textContent = acquiring ? "Waiting for Engine…" : total
         ? count + " of " + total + " bytes" + (count === total ? " · Checking source…" : "")
         : "Checking source…";
-      await new Promise(resolve => setTimeout(resolve, 150));
+      await new Promise(resolve => setTimeout(resolve, acquiring ? 500 : 150));
     }
     return uncertain();
   } finally {
-    if (!observeOnly && !closed && !requested) {
+    // A lost poll cannot justify stopping a recoverable acquisition.
+    if (!observeOnly && !closed && !unknown && !requested && !(acquiring && checkStoppedRead)) {
       try { await readAction("verifiedReadCancel", ticket); } catch (_) { /* Server idle expiry also stops orphaned reads. */ }
     }
     if (stopRead === cancel) {
       stopRead = null;
       readCancel.hidden = !checkStoppedRead;
-      if (checkStoppedRead) readCancel.textContent = "Check read status";
+      if (checkStoppedRead) readCancel.textContent = acquiring ? "Check wait status" : "Check read status";
       readProgress.textContent = "";
       if (!closed && !checkStoppedRead) requireCleanup();
     }
@@ -747,6 +796,8 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
   pendingActions++;
   const buttons = document.querySelectorAll("button, select");
   buttons.forEach(button => button.disabled = true);
+  const acquisitionInputs = action === "acquire" ? document.querySelectorAll("input:enabled") : [];
+  acquisitionInputs.forEach(input => input.disabled = true);
   if (action === "graphSubmitAcquire") syncPendingGraphCancelButton();
   byId("status").textContent = "Waiting for Engine…";
   try {
@@ -830,6 +881,7 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
       pendingGraphSubmission = null;
     }
     if (activeRequest === request) activeRequest = null;
+    acquisitionInputs.forEach(input => input.disabled = false);
     pendingActions--;
     if (!pendingActions) {
       if (cleanupPending) requireCleanup();
@@ -933,14 +985,7 @@ byId("next-page").addEventListener("click", () => {
   if (!browseContext || !continuationToken) return;
   run("browse", {...browseContext, continuationToken});
 });
-byId("acquire").addEventListener("click", () => run("acquire", {
-  connectionId: connectionId(),
-  selectionRef: selectedSelectionRef(),
-  artifactId: byId("artifact-id").value.trim(),
-  maximumBytes: byId("maximum-bytes").value.trim(),
-  maximumDurationSeconds: byId("maximum-duration").value.trim(),
-  publication: publicationPayload()
-}));
+byId("acquire").addEventListener("click", () => run("acquire", graphAcquirePayload()));
 byId("inspect").addEventListener("click", () => runRetained("inspect"));
 byId("verify").addEventListener("click", () => runRetained("verify", {purpose: byId("access-purpose").value.trim()}));
 byId("iso-frame").addEventListener("click", () => {

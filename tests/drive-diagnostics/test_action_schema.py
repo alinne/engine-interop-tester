@@ -64,6 +64,7 @@ class DiagnosticSchemaTests(unittest.TestCase):
             "verifiedReadCancel": {"readId": TICKET},
             "verifiedReadProgress": {"readId": TICKET},
         }
+        valid["acquireBegin"] = valid["acquire"]
         for name in ("inspect", "verifiedRead", "verifiedReadBegin", "verify", "materialize", "release", "dicomCatalog", "dicomFrame", "dicomFrameBegin"):
             valid[name] = RETAINED
         cases = [(True, {"action": name, "payload": valid.get(name, {})}) for name in sorted(server.ACTIONS)]
@@ -78,6 +79,8 @@ class DiagnosticSchemaTests(unittest.TestCase):
             (False, {"action": "verifiedReadBegin"}),
             (False, {"action": "verifiedReadCancel"}),
             (False, {"action": "acquire"}),
+            (False, {"action": "acquireBegin"}),
+            (False, {"action": "acquireBegin", "payload": {"selectionRef": ""}}),
         ]
         for action, payload in [
             ("verifiedReadBegin", {"retainedArtifactId": "a"}),
@@ -127,6 +130,8 @@ class DiagnosticSchemaTests(unittest.TestCase):
         frame = {"action": "dicomFrame", "isSuccess": True, "reasonCodes": [], "diagnosticOnly": True,
                  "openVerified": False, "sourceBinding": "publicationRevision",
                  "frameDeliveryVerified": True, "displayVerified": False}
+        acquired = {"action": "acquire", "isSuccess": True, "reasonCodes": [],
+                    "retainedArtifactId": "retained:1", "byteSize": 13, "contentSha256": "a" * 64}
         # Probe both sides of each prefix of the signed maximum. Revisions
         # are text on the wire so a floating-point round trip cannot mask drift.
         maximum = (1 << 63) - 1
@@ -146,6 +151,11 @@ class DiagnosticSchemaTests(unittest.TestCase):
             (True, {"state": "stopping"}),
             (True, {"state": "closed", "result": failure}),
             (True, {"state": "closed", "result": {**failure, "action": "dicomFrame"}}),
+            (True, {"state": "closed", "result": {**failure, "action": "acquire"}}),
+            (True, {"state": "closed", "result": acquired}),
+            (False, {"state": "closed", "result": {**acquired, "contentSha256": "bad"}}),
+            (False, {"state": "closed", "result": {**acquired, "byteSize": -1}}),
+            (False, {"state": "closed", "result": {**acquired, "selectionRef": "hidden"}}),
             (True, {"state": "closed", "result": frame}),
             (True, {"state": "closed", "result": {**frame, "sourceBinding": "graphContent"}}),
             (False, {"state": "closed", "result": {**frame, "sourceBinding": "inspectionOnly"}}),

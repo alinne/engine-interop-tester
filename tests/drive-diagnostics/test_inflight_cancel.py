@@ -132,6 +132,141 @@ class InflightTests(unittest.TestCase):
         self.assertTrue(self.peer.submitting.wait(1))
         return future
 
+    def direct(self, seconds=60, *, ticketed=False):
+        payload = {**fixtures.OptionalDriveCapabilityTests._acquisition(), "maximumDurationSeconds": seconds}
+        record = {**fixtures.OptionalDriveCapabilityTests._inspection(),
+                  "tenantId": {"value": "tenant"}, "artifactId": {"value": "artifact-1"}}
+        del record["httpStatus"]
+        self.peer.submission = {"isSuccess": True, "publication": {"record": record}}
+        if ticketed:
+            status, result = self.post("acquireBegin", payload)
+            self.assertEqual(200, status)
+            self.assertEqual("pending", result["state"])
+            wait = {"readId": result["readId"]}
+        else:
+            wait = self.pool.submit(self.post, "acquire", payload)
+        self.assertTrue(self.peer.submitting.wait(1))
+        return wait
+
+    def closed(self, ticket):
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            status, reply = self.post("verifiedReadProgress", ticket)
+            self.assertEqual(200, status)
+            if reply["state"] == "closed":
+                return reply["result"]
+            time.sleep(.01)
+        self.fail("worker did not close")
+
+    def test_direct_wait_honors_transfer_time_and_preserves_publication_identity(self):
+        self.client.timeout = .2
+        wait = self.direct(seconds=2)
+        self.assertFalse(self.peer.answer_submit.wait(.35))
+        self.assertFalse(wait.done(), "inline transfer expired at the short control timeout")
+        self.assertEqual(409, self.post("graphCancel", CANCEL)[0])
+        self.peer.answer_submit.set()
+        result = wait.result(1)[1]
+        self.assertTrue(result["isSuccess"], result)
+        self.assertEqual("artifact-1", result["retainedArtifactId"])
+        receipt = self.client._source_receipts["artifact-1"]
+        self.assertTrue(receipt.publication_revision)
+        self.assertEqual((9007199254740993, 13), (receipt.revision, receipt.size))
+        self.assertEqual(fixtures.OptionalDriveCapabilityTests._inspection()["contentSha256"], receipt.digest)
+        self.assertEqual(1, len(self.peer.calls))
+
+    def test_direct_body_still_has_short_deadline(self):
+        self.client.timeout = .2
+        self.peer.slow_submit_body = True
+        wait = self.direct()
+        self.peer.answer_submit.set()
+        self.assertEqual(["engine_request_timeout"], wait.result(1)[1]["reasonCodes"])
+        self.assertFalse(self.client._source_receipts)
+        self.assertIsNone(self.client._inline_wait)
+
+    def test_direct_deadline_never_replays_or_publishes_a_late_reply(self):
+        self.client.timeout = .2
+        wait = self.direct(seconds=1)
+        self.assertFalse(self.peer.answer_submit.wait(.4))
+        self.assertFalse(wait.done())
+        self.assertEqual(["engine_request_timeout"], wait.result(2)[1]["reasonCodes"])
+        self.peer.answer_submit.set()
+        self.assertFalse(self.client._source_receipts)
+        self.assertIsNone(self.client._inline_wait)
+        self.assertEqual(1, len(self.peer.calls))
+
+    def test_direct_ticket_exposes_only_bound_receipt_after_join(self):
+        self.client.timeout = .2
+        ticket = self.direct(ticketed=True)
+        self.assertFalse(self.peer.answer_submit.wait(.35))
+        self.assertEqual({"state": "pending", "bytesRead": 0, "totalBytes": 0},
+                         self.post("verifiedReadProgress", ticket)[1])
+        self.assertEqual(409, self.post("connections", {})[0])
+        self.assertEqual(409, self.post("graphCancel", CANCEL)[0])
+        self.peer.answer_submit.set()
+        receipt = self.closed(ticket)
+        self.assertEqual({"action": "acquire", "isSuccess": True, "reasonCodes": [],
+                          "retainedArtifactId": "artifact-1", "byteSize": 13,
+                          "contentSha256": fixtures.OptionalDriveCapabilityTests._inspection()["contentSha256"]},
+                         receipt)
+        self.assertEqual(404, self.post("verifiedReadProgress", ticket)[0])
+        self.assertEqual(1, len(self.peer.calls))
+        self.assertNotIn("readId", self.peer.calls[0][1])
+        self.assertEqual(9007199254740993, self.client._source_receipts["artifact-1"].revision)
+
+    def test_direct_stop_interrupts_only_the_matching_wait_without_remote_success(self):
+        ticket = self.direct(ticketed=True)
+        self.assertEqual(404, self.post("verifiedReadCancel", {"readId": "0" * 32})[0])
+        self.assertEqual("pending", self.post("verifiedReadProgress", ticket)[1]["state"])
+        self.assertEqual({"state": "stopping"}, self.post("verifiedReadCancel", ticket)[1])
+        self.assertEqual({"action": "acquire", "isSuccess": False, "reasonCodes": ["engine_request_interrupted"]},
+                         self.closed(ticket))
+        self.peer.answer_submit.set()
+        self.assertIsNone(self.client._inline_wait)
+        self.assertFalse(self.client._source_receipts)
+        self.assertFalse(self.client._pending_receipts)
+        self.assertEqual(1, len(self.peer.calls))
+
+    def test_direct_ticket_refuses_unknown_selection_and_wrong_publication(self):
+        self.assertEqual(400, self.post("acquireBegin", {})[0])
+        payload = {**fixtures.OptionalDriveCapabilityTests._acquisition(), "selectionRef": "other"}
+        started = self.post("acquireBegin", payload)[1]
+        result = self.closed({"readId": started["readId"]})
+        self.assertEqual(["unknown_selection_reference"], result["reasonCodes"])
+        self.assertFalse(self.peer.calls)
+        ticket = self.direct(ticketed=True)
+        self.peer.submission["publication"]["record"]["artifactId"] = {"value": "other"}
+        self.peer.answer_submit.set()
+        result = self.closed(ticket)
+        self.assertFalse(result["isSuccess"])
+        self.assertNotIn("retainedArtifactId", result)
+        self.assertFalse(self.client._source_receipts)
+
+    def test_direct_ticket_filters_provider_text_but_keeps_source_change(self):
+        ticket = self.direct(ticketed=True)
+        self.peer.submission = {"isSuccess": False, "publication": {}, "reasonCodes": [
+            "fixture_private_identifier", "cloud_download_source_changed", "arbitrary:123"]}
+        self.peer.answer_submit.set()
+        self.assertEqual({"action": "acquire", "isSuccess": False,
+                          "reasonCodes": ["cloud_download_source_changed"]}, self.closed(ticket))
+        self.assertFalse(self.client._source_receipts)
+
+    def test_direct_ticket_refuses_imprecise_limits_before_dispatch(self):
+        self.peer.answer_submit.set()
+        for limit in ("9007199254740993", "1_000", "1.5", "-1", "0"):
+            payload = {**fixtures.OptionalDriveCapabilityTests._acquisition(), "maximumBytes": limit}
+            started = self.post("acquireBegin", payload)[1]
+            self.assertEqual(["maximum_bytes_invalid"], self.closed({"readId": started["readId"]})["reasonCodes"])
+        self.assertFalse(self.peer.calls)
+
+    def test_shutdown_joins_direct_worker_without_consuming_a_receipt(self):
+        self.direct(ticketed=True)
+        self.bridge.shutdown()
+        self.bridge.server_close()
+        self.assertIsNone(self.bridge.current_read)
+        self.assertIsNone(self.client._inline_wait)
+        self.assertFalse(self.client._source_receipts)
+        self.assertEqual(1, len(self.peer.calls))
+
     def test_only_matching_cancel_can_overlap_and_ack_cannot_settle_the_submit(self):
         submit = self.submit()
         self.assertEqual(409, self.post("connections", {})[0])

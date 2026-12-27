@@ -399,7 +399,8 @@ async function checkCannotContinue() {
     case 'late-graphStatus':
     case 'late-graphSubmitAcquire': {
       const action = process.argv[2].slice(5);
-      replies.push({isSuccess: true, retainedArtifact: {artifactId: 'old-artifact'},
+      if (action === 'acquire') replies.push({state:'pending', readId:'b'.repeat(32)}, {state:'stopping'});
+      else replies.push({isSuccess: true, retainedArtifact: {artifactId: 'old-artifact'},
         connections: [{connectionId: 'old'}], scopeId: 'old-scope', invocationRef: 'old-invocation'});
       const pending = ui.run(action, {connectionId: 'first'});
       element('connection').value = 'second';
@@ -412,10 +413,11 @@ async function checkCannotContinue() {
       break;
     }
     case 'stale-same-account': {
-      replies.push({isSuccess: true, artifactId: 'old-artifact'});
+      replies.push({state:'pending', readId:'b'.repeat(32)}, {state:'stopping'});
       const pending = ui.run('acquire', {connectionId: 'first'});
       element('connection').change();
       await pending;
+      assert.deepEqual(requestedActions.slice(-2), ['acquireBegin','verifiedReadCancel']);
       assert.equal(element('artifact-id').value, '');
       assert.equal(element('result').textContent, 'No current result.');
       break;
@@ -743,9 +745,12 @@ async function checkCannotContinue() {
       break;
     }
     case 'failed-acquire':
-      replies.push({isSuccess: false, retainedArtifact: {artifactId: 'failed-artifact'}});
+      replies.push({state:'pending', readId:'b'.repeat(32)}, {state:'closed', result:{
+        action:'acquire', isSuccess:false, reasonCodes:['engine_response_invalid'],
+        retainedArtifactId:'failed-artifact'}});
       await ui.run('acquire', {connectionId: 'first'});
       assert.equal(element('artifact-id').value, '');
+      assert.ok(!element('result').textContent.includes('failed-artifact'));
       assert.equal(element('status').dataset.failed, 'true');
       break;
     case 'bound':
@@ -1081,12 +1086,20 @@ const context = vm.createContext({
     createElement: node,
   },
   Option: function(text, value) { this.text = text; this.value = value; },
-  fetch: (url, options) => url === '/session'
-    ? Promise.resolve({ok: true, json: async () => ({csrf: 'test'})})
-    : (requests.push(JSON.parse(options.body)), Promise.resolve({ok: true, json: async () =>
-        JSON.parse(options.body).action === 'graphPrepareAcquire'
-          ? {isSuccess: true, scopeId: 'scope', invocationRef: 'a'.repeat(64)} : {isSuccess: false}})),
-  URL,
+  async fetch(url, options) {
+    if (url === '/session') return {ok:true, json:async () => ({csrf:'test'})};
+    const request = JSON.parse(options.body);
+    if (request.action === 'verifiedReadProgress') {
+      assert.deepEqual(request.payload, {readId:'b'.repeat(32)});
+      return {ok:true, json:async () => ({state:'closed', result:{
+        action:'acquire', isSuccess:false, reasonCodes:['unknown_selection_reference']}})};
+    }
+    requests.push(request);
+    return {ok:true, json:async () => request.action === 'acquireBegin'
+      ? {state:'pending', readId:'b'.repeat(32)} : request.action === 'graphPrepareAcquire'
+      ? {isSuccess:true, scopeId:'scope', invocationRef:'a'.repeat(64)} : {isSuccess:false}};
+  },
+  URL, AbortSignal, setTimeout,
 });
 vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
 (async () => {
@@ -1098,6 +1111,8 @@ vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
   choose.listener();
   await listeners.get('acquire:click')();
   await listeners.get('graph-prepare-acquire:click')();
+  assert.equal(requests[0].action, 'acquireBegin');
+  assert.equal(requests[1].action, 'graphPrepareAcquire');
   assert.equal(requests[0].payload.selectionRef, cloudSelection);
   assert.equal(requests[1].payload.selectionRef, cloudSelection);
 
@@ -1430,10 +1445,12 @@ const ctx = vm.createContext({
         graphOutput:{kind:'browse',connectionId:'owner-A'}, assets:[], collections:[], hasMore:false
       })};
     }
-    if (action !== 'verifiedReadBegin') assert.deepEqual(payload, {readId:ticket});
+    if (!['verifiedReadBegin', 'acquireBegin'].includes(action)) assert.deepEqual(payload, {readId:ticket});
     calls.push(action);
     const next = scripts.shift();
     assert.ok(next);
+    if (next === 'unknown-ticket') return {ok:false, status:404, json:async () =>
+      ({isSuccess:false, reasonCodes:['verified_read_unknown']})};
     return {ok:true, json: async () => next()};
   }
 });
@@ -1448,6 +1465,68 @@ async function check() {
   element('connection').value = 'owner-A';
   const cancel = element('cancel-read');
   assert.equal(cancel.hidden, true);
+  const acquisition = {connectionId:'owner-A', selectionRef:'chosen', artifactId:'sample',
+    maximumBytes:'1000', maximumDurationSeconds:'3600'};
+  const receipt = {action:'acquire', isSuccess:true, reasonCodes:[], retainedArtifactId:'sample',
+    contentSha256:'e'.repeat(64), byteSize:42};
+  scripts.push(start, () => ({state:'pending', bytesRead:0, totalBytes:0}),
+    () => ({state:'stopping'}),
+    () => terminal({action:'acquire', isSuccess:false, reasonCodes:['engine_request_interrupted']}));
+  const acquiring = ctx.run('acquire', acquisition);
+  for (let i=0; i<120 && cancel.hidden; i++) await wait();
+  assert.equal(cancel.textContent, 'Stop waiting');
+  assert.equal(cancel.disabled, false);
+  assert.match(element('read-progress').textContent, /Waiting for Engine/);
+  cancel.click();
+  await acquiring;
+  assert.deepEqual(calls.splice(0), ['acquireBegin','verifiedReadProgress','verifiedReadCancel','verifiedReadProgress']);
+  assert.match(element('status').textContent, /Check.*Engine.*before retrying/);
+  assert.equal(element('iso-frame').disabled, true);
+  for (const change of [{retainedArtifactId:'other'}, {byteSize:1001}, {contentSha256:'bad'},
+                        {selectionRef:'hidden'}, {reasonCodes:['request_failed']}]) {
+    scripts.push(start, () => terminal({...receipt, ...change}));
+    await ctx.run('acquire', acquisition);
+    assert.equal(element('status').dataset.failed, 'true');
+    assert.equal(element('iso-frame').disabled, true);
+    assert.ok(!element('result').textContent.includes('hidden'));
+    assert.deepEqual(calls.splice(0), ['acquireBegin','verifiedReadProgress']);
+  }
+  const lostPoll = () => { throw new Error('lost'); };
+  scripts.push(start, lostPoll, 'unknown-ticket');
+  await ctx.run('acquire', acquisition);
+  assert.deepEqual(calls.splice(0), ['acquireBegin','verifiedReadProgress','verifiedReadProgress']);
+  assert.equal(cancel.textContent, 'Check cleanup');
+  assert.match(element('status').textContent, /Check.*Engine.*before retrying/);
+  sessions.push({csrf:'test',readBusy:false});
+  await cancel.click();
+  assert.equal(cancel.hidden, true);
+  scripts.push(start, lostPoll, lostPoll, lostPoll);
+  await ctx.run('acquire', acquisition);
+  assert.equal(cancel.textContent, 'Check wait status');
+  element('publication-idempotency').value = 'different-attempt';
+  await cancel.click();
+  assert.deepEqual(calls.splice(0), ['acquireBegin', ...Array(3).fill('verifiedReadProgress')]);
+  assert.equal(cancel.textContent, 'Check cleanup');
+  sessions.push({csrf:'test',readBusy:false});
+  await cancel.click();
+  assert.equal(element('iso-frame').disabled, true);
+  element('publication-idempotency').value = '';
+  scripts.push(start, lostPoll, lostPoll, lostPoll);
+  await ctx.run('acquire', acquisition);
+  assert.deepEqual(calls.splice(0), ['acquireBegin', ...Array(3).fill('verifiedReadProgress')]);
+  assert.equal(cancel.textContent, 'Check wait status');
+  assert.equal(element('iso-frame').disabled, true);
+  await ctx.run('acquire', acquisition);
+  assert.deepEqual(calls, []);
+  scripts.push(() => terminal(receipt));
+  await cancel.click();
+  assert.deepEqual(calls.splice(0), ['verifiedReadProgress']);
+  assert.equal(element('status').dataset.failed, 'false');
+  assert.equal(element('iso-frame').disabled, false);
+  assert.ok(!element('result').textContent.includes(ticket));
+  element('connection').change();
+  element('artifact-id').value = 'sample';
+  element('connection').value = 'owner-A';
   scripts.push(start, () => ({state:'pending',bytesRead:4,totalBytes:42}),
                () => ({state:'stopping'}),
                () => terminal({isSuccess:false,reasonCodes:['engine_verified_read_cancelled']}));
@@ -1647,5 +1726,5 @@ async function check() {
 check().catch(error => { console.error(error); process.exitCode = 1; });
 """
         app = Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js"
-        result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True, timeout=6)
+        result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True, timeout=10)
         self.assertEqual(0, result.returncode, result.stderr)

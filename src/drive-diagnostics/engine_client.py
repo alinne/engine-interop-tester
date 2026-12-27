@@ -90,6 +90,20 @@ _PUBLIC_HTTP_TRANSPORT_REASON_CODES = frozenset((
     "cloud_external_media_operation_failed",
     "media_artifact_caller_unavailable",
 ))
+# Engine can include provider-specific detail alongside publication failures.
+# Only fixed diagnostics may enter a browser ticket, even if text looks like a code.
+_ACQUIRE_FAILURE_CODES = _PUBLIC_HTTP_TRANSPORT_REASON_CODES | frozenset((
+    "engine_http_error", "engine_response_invalid", "engine_unreachable", "capability_unavailable",
+    "engine_request_timeout", "engine_request_interrupted", "connection_binding_changed",
+    "cloud_download_checksum_mismatch", "cloud_download_checksum_unavailable", "cloud_download_invalid_checksum",
+    "cloud_download_unsupported_checksum", "cloud_download_connection_changed", "cloud_download_connection_unavailable",
+    "cloud_download_invalid_response", "cloud_download_metadata_ineligible", "cloud_download_metadata_invalid",
+    "cloud_download_metadata_too_large", "cloud_download_metadata_unavailable", "cloud_download_not_verified",
+    "cloud_download_provider_mismatch", "cloud_download_publication_not_validated", "cloud_download_source_changed",
+    "cloud_download_source_changed_since_selection", "cloud_drive_resource_key_invalid", "cloud_retained_actor_required",
+    "cloud_retained_connection_unavailable", "cloud_retained_publisher_unavailable", "cloud_retained_selection_ineligible",
+    "cloud_retained_selection_invalid",
+))
 # Verify is a consumer-facing acknowledgement, but its reason is still an
 # Engine-owned finite vocabulary.  Keep all outcomes emitted by
 # MediaArtifactLifecycleService.VerifyAsync and the media-artifact-set
@@ -493,7 +507,8 @@ class DriveClient:
         self._requests: set[VerifiedReadControl] = set()
         self._inline_wait: VerifiedReadControl | None = None
         self._stopping = False
-        self._inline_sent = False
+        self._inline_graph = False
+        self._graph_sent = False
         self._binding_epoch = 0
         self.timeout = timeout
         self._contracts_path = Path(contracts_path) if contracts_path else Path(__file__).with_name("contracts.json")
@@ -542,7 +557,7 @@ class DriveClient:
         # same critical section as submission response publication. Either
         # network reply can arrive first. Only a bound observation can rearm.
         with self._read_lock:
-            if during_submit and (self._stopping or not self._inline_sent or not isinstance(payload, Mapping)
+            if during_submit and (self._stopping or not self._graph_sent or not isinstance(payload, Mapping)
                     or set(payload) != {"connectionId", "graphKind", "graphScopeId",
                                         "graphInvocationRef", "idempotencyKey"}
                     or payload["graphKind"] != "acquire"):
@@ -581,7 +596,7 @@ class DriveClient:
                 read_control: VerifiedReadControl | None = None, during_submit: bool = False) -> dict[str, Any]:
         if during_submit and action != "graphCancel":
             raise DriveClientError("graph_cancel_unavailable")
-        if read_control is not None and (action not in {"verifiedRead", "dicomFrame"} or type(read_control) is not VerifiedReadControl):
+        if read_control is not None and (action not in {"acquire", "verifiedRead", "dicomFrame"} or type(read_control) is not VerifiedReadControl):
             raise DriveClientError("engine_verified_read_control_invalid")
         with self._read_lock:
             epoch = self._binding_epoch
@@ -759,8 +774,9 @@ class DriveClient:
         elif action == "graphSubmitBrowse":
             chain = self._graph_bindings["browse"].get("pages")
         path = self._path(operation["path"], action, route_body)
-        if action == "graphSubmitAcquire":
-            result = self._submit_acquire(operation["method"], path, query, request_body)
+        if action in {"acquire", "graphSubmitAcquire"}:
+            result = self._submit_acquire(operation["method"], path, query, request_body,
+                                          graph=action == "graphSubmitAcquire", control=read_control)
         else:
             result = self._request(operation["method"], path, query=query, body=request_body, expect_binary=False)
         if action in {"start", "status", "connections"}:
@@ -1602,25 +1618,48 @@ class DriveClient:
             data.clear()
 
 
+    def acquire_for_ticket(self, payload: Mapping[str, Any], control: VerifiedReadControl) -> dict[str, Any]:
+        """Expose only a completed publication or bounded reasons to the local polling UI."""
+        # Reject limits the browser cannot compare exactly before starting a
+        # side effect. The publication revision remains an Int64 inside the bridge.
+        limit = str(payload.get("maximumBytes", ""))
+        if not re.fullmatch(r"[0-9]{1,32}", limit) or not 0 < int(limit) < 1 << 53:
+            return {"action": "acquire", "isSuccess": False, "reasonCodes": ["maximum_bytes_invalid"]}
+        try:
+            result = self.execute("acquire", payload, read_control=control)
+        except DriveClientError as error:
+            # Local validation and transport errors have a fixed public vocabulary.
+            return {"action": "acquire", "isSuccess": False, "reasonCodes": [str(error)]}
+        if result.get("isSuccess") is not True:
+            reasons = [code for code in result.get("reasonCodes", []) if code in _ACQUIRE_FAILURE_CODES]
+            return {"action": "acquire", "isSuccess": False,
+                    "reasonCodes": reasons or ["diagnostic_request_failed"]}
+        record = result["publication"]
+        return {"action": "acquire", "isSuccess": True, "reasonCodes": [],
+                "retainedArtifactId": result["retainedArtifactId"], "byteSize": record["byteSize"],
+                "contentSha256": record["contentSha256"]}
+
     def _submit_acquire(self, method: str, path: str, query: Mapping[str, str],
-                        body: Mapping[str, Any]) -> dict[str, Any]:
-        # Engine executes this graph inline. Its validated transfer budget
-        # applies while waiting for headers, followed by bounded reconciliation.
+                        body: Mapping[str, Any], *, graph: bool,
+                        control: VerifiedReadControl | None) -> dict[str, Any]:
+        # Both retained acquisition routes execute inline before sending headers.
+        # Only a submitted graph has an Engine cancellation endpoint.
         seconds = body.get("maximumDurationSeconds")
         if type(seconds) is not int or not 1 <= seconds <= 3600:
             raise DriveClientError("maximum_duration_invalid")
-        control = VerifiedReadControl()
+        control = control or VerifiedReadControl()
         control._begin(self.timeout + seconds)
         with self._read_lock:
             if self._stopping or self._inline_wait is not None:
-                raise DriveClientError("graph_submit_unavailable")
+                raise DriveClientError("graph_submit_unavailable" if graph else "acquire_unavailable")
             self._inline_wait = control
+            self._inline_graph = graph
         try:
             return self._request(method, path, query=query, body=body, expect_binary=False, read_control=control)
         finally:
             with self._read_lock:
                 self._inline_wait = None
-                self._inline_sent = False
+                self._inline_graph = self._graph_sent = False
                 stopped = control._finish()
             if stopped:
                 reason = "engine_request_timeout" if stopped == "engine_verified_read_timeout" else "engine_request_interrupted"
@@ -1727,7 +1766,7 @@ class DriveClient:
                 inline = read_control is not None and read_control is self._inline_wait
                 if inline:
                     connection.sock.settimeout(read_control._remaining())
-                    self._inline_sent = True
+                    self._graph_sent = self._inline_graph
             response = connection.getresponse()
             if inline:
                 body_timer = read_control._limit_body(self.timeout)

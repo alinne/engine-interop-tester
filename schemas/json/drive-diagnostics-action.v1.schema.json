@@ -16,6 +16,7 @@
         "assets",
         "browse",
         "acquire",
+        "acquireBegin",
         "inspect",
         "verifiedRead",
         "verify",
@@ -67,7 +68,7 @@
       }
     },
     {
-      "if": {"properties": {"action": {"enum": ["acquire"]}}},
+      "if": {"properties": {"action": {"enum": ["acquire", "acquireBegin"]}}},
       "then": {
         "required": ["payload"],
         "properties": {
@@ -220,7 +221,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "action": {"enum": ["verifiedRead", "dicomFrame"]},
+        "action": {"enum": ["acquire", "verifiedRead", "dicomFrame"]},
         "isSuccess": {"const": false},
         "reasonCodes": {
           "type": "array",
@@ -229,6 +230,19 @@
         }
       },
       "required": ["action", "isSuccess", "reasonCodes"]
+    },
+    "acquireSucceeded": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "isSuccess", "reasonCodes", "retainedArtifactId", "byteSize", "contentSha256"],
+      "properties": {
+        "action": {"const": "acquire"},
+        "isSuccess": {"const": true},
+        "reasonCodes": {"const": []},
+        "retainedArtifactId": {"$ref": "#/$defs/opaqueId"},
+        "byteSize": {"$ref": "#/$defs/count"},
+        "contentSha256": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$"}
+      }
     },
     "frameSucceeded": {
       "type": "object",
@@ -326,7 +340,7 @@
           "additionalProperties": false,
           "properties": {
             "state": {"const": "closed"},
-            "result": {"oneOf": [{"$ref": "#/$defs/readFailed"}, {"$ref": "#/$defs/readSucceeded"}, {"$ref": "#/$defs/frameSucceeded"}]}
+            "result": {"oneOf": [{"$ref": "#/$defs/readFailed"}, {"$ref": "#/$defs/readSucceeded"}, {"$ref": "#/$defs/frameSucceeded"}, {"$ref": "#/$defs/acquireSucceeded"}]}
           },
           "required": ["state", "result"]
         }

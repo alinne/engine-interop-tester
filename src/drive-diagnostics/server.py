@@ -17,7 +17,7 @@ ACTIONS = frozenset((
     "readiness", "start", "status", "connections", "collections", "assets",
     "browse", "acquire", "inspect", "verifiedRead", "verify", "materialize", "dicomCatalog", "dicomFrame",
     "release", "delete", "revoke", "graph",
-    "verifiedReadBegin", "dicomFrameBegin", "verifiedReadProgress", "verifiedReadCancel",
+    "acquireBegin", "verifiedReadBegin", "dicomFrameBegin", "verifiedReadProgress", "verifiedReadCancel",
     "graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse", "graphSubmitAcquire",
     "graphStatus", "graphWatch", "graphCancel",
 ))
@@ -104,7 +104,10 @@ class _Read:
 
     def _run(self, client, payload):
         try:
-            self.result = client.execute(self.action, payload, read_control=self.control)
+            if self.action == "acquire":
+                self.result = client.acquire_for_ticket(payload, self.control)
+            else:
+                self.result = client.execute(self.action, payload, read_control=self.control)
         except Exception:
             # Never include provider, transport or credential details in a worker failure.
             pass
@@ -360,7 +363,9 @@ def make_server(client, port=8765):
             return self.send_body(200, {"state": "pending", "bytesRead": count, "totalBytes": total})
 
         def begin_read(self, payload, action):
-            if (set(payload) - {"connectionId", "retainedArtifactId", "artifactId", "purpose"}
+            # Direct acquisition uses the same validated selection and publication
+            # builder as synchronous acquire. Reader-only fields do not apply.
+            if action != "acquire" and (set(payload) - {"connectionId", "retainedArtifactId", "artifactId", "purpose"}
                     or ("retainedArtifactId" in payload and not payload.get("connectionId", "").strip())
                     or ("artifactId" in payload and "connectionId" not in payload)
                     or ("purpose" in payload and (not payload["purpose"].strip() or len(payload["purpose"]) > 128))):
@@ -413,7 +418,7 @@ def make_server(client, port=8765):
                 # explicit selected-asset action.  The bridge never starts an
                 # acquisition from a list response or a missing selection.
                 action = request["action"]
-                if action == "acquire" and not (payload.get("selectionRef") or payload.get("opaqueSelectionRef") or payload.get("assetId")):
+                if action in {"acquire", "acquireBegin"} and not (payload.get("selectionRef") or payload.get("opaqueSelectionRef") or payload.get("assetId")):
                     return self.reject(400, "asset_selection_required")
                 if action in {"dicomCatalog", "dicomFrame", "dicomFrameBegin"}:
                     if (set(payload) != {"connectionId", "retainedArtifactId"}
@@ -447,8 +452,8 @@ def make_server(client, port=8765):
                     else:
                         if not self.server.can_dispatch():
                             return self.reject(409, "engine_read_in_progress")
-                        if action in {"verifiedReadBegin", "dicomFrameBegin"}:
-                            return self.begin_read(payload, "dicomFrame" if action == "dicomFrameBegin" else "verifiedRead")
+                        if action in {"acquireBegin", "verifiedReadBegin", "dicomFrameBegin"}:
+                            return self.begin_read(payload, action.removesuffix("Begin"))
                         result = client.execute(action, payload)
             except ValueError as error:
                 # DriveClientError is a sanitized, UI-safe validation reason.
