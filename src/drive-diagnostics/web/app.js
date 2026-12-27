@@ -406,8 +406,11 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
   // Allow 15 seconds for cleanup after the corresponding reader deadline.
   const deadlineMs = action === "dicomFrame" ? 30000 : 600000;
   let end = Date.now() + 15000 + (recovery ? 0 : deadlineMs);
-  let stop = !!recovery;
+  // A lost cancellation acknowledgement leaves ownership uncertain.
+  // Status recovery may only poll this ticket, even after a failed poll.
+  const observeOnly = recovery != null;
   let requested = recovery?.requested ?? false;
+  let stop = requested;
   let closed = false;
   let previous = recovery?.previous ?? 0;
   let expected = recovery?.expected ?? 0;
@@ -428,14 +431,15 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
   };
   stopRead = cancel;
   readCancel.textContent = "Cancel read";
-  readCancel.hidden = !isCurrent();
-  readCancel.disabled = stop || !isCurrent();
+  readCancel.hidden = observeOnly || !isCurrent();
+  readCancel.disabled = observeOnly || stop || !isCurrent();
   try {
     while (Date.now() < end) {
+      if (!isCurrent() && observeOnly) return uncertain();
       if (!isCurrent() && !stop) cancel();
       let value;
       try {
-        if (stop && !requested) {
+        if (!observeOnly && stop && !requested) {
           const ack = await readAction("verifiedReadCancel", ticket);
           if (ack?.state !== "stopping") throw new SyntaxError();
           requested = true;
@@ -443,7 +447,7 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
         value = await readAction("verifiedReadProgress", ticket);
       } catch (error) {
         if (error?.name === "SyntaxError") throw error;
-        cancel();
+        if (!observeOnly) cancel();
         if (++lost >= 3) return uncertain();
         await new Promise(resolve => setTimeout(resolve, 150 * lost));
         continue;
@@ -472,7 +476,7 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
     }
     return uncertain();
   } finally {
-    if (!closed && !requested) {
+    if (!observeOnly && !closed && !requested) {
       try { await readAction("verifiedReadCancel", ticket); } catch (_) { /* Server idle expiry also stops orphaned reads. */ }
     }
     if (stopRead === cancel) {

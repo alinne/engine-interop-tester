@@ -1491,6 +1491,10 @@ class DriveClient:
         try:
             # read1 limits a slow peer to one underlying read per deadline check.
             remaining = int(length)
+            # The preliminary catalog and final source checks have different
+            # lengths. Only frame wire bytes belong to this progress counter.
+            if frame_check:
+                control._record(0, remaining)
             while remaining:
                 budget = control._remaining()
                 if connection.sock is not None:
@@ -1500,6 +1504,8 @@ class DriveClient:
                     return refused
                 data.extend(block)
                 remaining -= len(block)
+                if frame_check:
+                    control._record(len(data), int(length))
             if time.monotonic() >= deadline or response.read(1):
                 return refused
             if frame_check:

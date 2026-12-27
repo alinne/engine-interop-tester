@@ -329,10 +329,14 @@ add no Engine endpoint or compliance event.
 - `verifiedReadBegin` takes a connection and one retained reference. After a reload, an explicitly
   entered artifact ID can use an empty connection field. Its inspection alone cannot establish
   which acquisition produced it.
+- `dicomFrameBegin` requires the original connection and a freshly acquired retained reference.
+  Progress counts frame response bytes only. A full count still requires a matching frame and
+  final source check.
 - The browser polls `verifiedReadProgress` with the short-lived read ID. Only that ID is accepted
   for progress and cancellation. Keep it in memory. The reply shapes are in `$defs/readReply`.
 - `verifiedReadCancel` returns `stopping`. Wait for a `closed` result before treating a read as
   finished. If a progress reply is lost, check the same read again before starting another action.
+  **Check read status** only polls the existing ticket, even if a stop acknowledgement was lost.
   The bridge returns a terminal result once. It forgets an undelivered result when a later command
   can change accounts. A lost terminal reply or unknown ticket leaves closure unconfirmed. A new read
   cannot prove the old one closed.
