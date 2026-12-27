@@ -13,6 +13,7 @@ const browseHistory = new Set();
 let activeRequest = null;
 let pendingActions = 0;
 let cleanupPending = false;
+let checkStoppedRead = null;
 let localResetPending = false;
 let folderRecords = new Map();
 let preparedGraph = null;
@@ -32,13 +33,53 @@ function clearGraphPages() {
 }
 clearGraphPages();
 let catalogBinding = null;
+let submittedMediaHint = null;
+let retainedMediaHint = "unknown";
+// File names and MIME types only guide the UI. They never establish source
+// identity or grant access, and are never sent to the medical endpoints.
+function selectedMediaHint(selectionRef) {
+  if (!selectionRef || selectionRef !== selectedSelectionRef()) return "unknown";
+  const mime = String(selected?.mimeType || "").split(";")[0].trim().toLowerCase();
+  const name = String(selected?.displayName || "").trim();
+  if (mime === "application/dicom" || /\.(dcm|dicom)$/i.test(name)) return "dicom";
+  if (["application/x-iso9660-image", "application/x-iso-image"].includes(mime) || /\.iso$/i.test(name)) return "iso";
+  return "unknown";
+}
+function submittedHintFor(payload, data) {
+  const source = submittedMediaHint;
+  // Status and Watch can use the bridge's stored ticket. The bridge checks
+  // its scope, and the response must still echo the original invocation.
+  const savedTicket = payload.graphScopeId == null && payload.graphInvocationRef == null;
+  if (!source || source.connectionId !== connectionId() || source.artifactId !== data.retainedArtifact.artifactId
+      || payload.connectionId !== source.connectionId || payload.graphKind !== "acquire"
+      || (!savedTicket && (payload.graphScopeId !== source.graphScopeId || payload.graphInvocationRef !== source.graphInvocationRef))
+      || (data.scopeId != null && data.scopeId !== source.graphScopeId)
+      || (data.graphInvocationRef != null && data.graphInvocationRef !== source.graphInvocationRef)
+      || (data.invocationRef ?? data.graphInvocationRef) !== source.graphInvocationRef) return "unknown";
+  return source.hint;
+}
 function syncCatalogButton() {
-  const disabled = !!pendingActions || cleanupPending || localResetPending || !catalogBinding
-    || catalogBinding.id !== retainedArtifact || catalogBinding.connection !== connectionId()
-    || byId("artifact-id").value.trim() !== retainedArtifact;
+  const bound = !!catalogBinding && catalogBinding.id === retainedArtifact
+    && catalogBinding.connection === connectionId() && byId("artifact-id").value.trim() === retainedArtifact;
+  const ready = bound && !pendingActions && !checkStoppedRead && !cleanupPending && !localResetPending;
+  const confirmed = retainedMediaHint === "iso" || catalogBinding?.confirmedIso === true;
+  const disabled = !ready || !confirmed;
   byId("iso-catalog").disabled = disabled;
   byId("iso-frame").disabled = disabled;
+  const confirm = byId("confirm-iso");
+  confirm.hidden = !bound || confirmed || retainedMediaHint !== "unknown";
+  confirm.disabled = confirm.hidden || !ready;
+  byId("iso-hint").textContent = retainedMediaHint === "dicom"
+    ? "This looks like a standalone DICOM. Verified read checks its bytes. This tester cannot open standalone DICOM files yet."
+    : !bound ? "" : confirmed ? "Engine checks the disc image when you request metadata or a frame."
+    : "The file type is unclear. Enable ISO checks only if you acquired a disc image.";
 }
+byId("confirm-iso").addEventListener("click", () => {
+  syncCatalogButton();
+  if (byId("confirm-iso").disabled) return;
+  catalogBinding.confirmedIso = true;
+  syncCatalogButton();
+});
 syncCatalogButton();
 function clearResult(message = "Selection changed. Run an action to refresh the diagnostic result.") {
   byId("status").dataset.failed = "false";
@@ -114,6 +155,7 @@ function resetConnectionDrafts() {
 }
 function resetFolders({clearResult: resetResult = false} = {}) {
   graphCancelLock = null;
+  submittedMediaHint = null;
   if (!pendingGraphSubmission) setGraphCancelStatus("");
   resetConnectionDrafts();
   byId("folder").replaceChildren(new Option("Load folders for this connection", ""));
@@ -139,8 +181,9 @@ function signInMessage(message, failed = false) {
   byId("status").textContent = message;
   byId("status").dataset.failed = String(failed);
 }
-function renderRetainedArtifact(record) {
+function renderRetainedArtifact(record, hint = "unknown", sourceBinding = null) {
   catalogBinding = null;
+  retainedMediaHint = record ? hint : "unknown";
   syncCatalogButton();
   const element = byId("retained-artifact-status");
   if (!element) return;
@@ -148,7 +191,9 @@ function renderRetainedArtifact(record) {
     element.textContent = "No retained artifact is bound to this connection yet.";
     return;
   }
-  retainedArtifactDetails = record;
+  // Only the acquisition path determines which kind of proof can re-arm
+  // this source. A later read cannot upgrade a graph to a publication.
+  retainedArtifactDetails = {...record, sourceBinding};
   retainedArtifact = record.artifactId;
   byId("artifact-id").value = record.artifactId;
   const details = ["Bound artifact: " + record.artifactId];
@@ -273,24 +318,23 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
       const reason = data.isSuccess === false && Array.isArray(data.reasonCodes) && data.reasonCodes.length === 1
         && reasons.includes(data.reasonCodes[0]) ? data.reasonCodes[0] : "diagnostic_response_invalid";
       data = {isSuccess: false, reasonCodes: [reason]};
-      if (catalogBinding?.sourceBinding === "graphContent") catalogBinding = null;
     }
   }
-  if (action === "verifiedRead" && data.isSuccess && data.sourceBinding === "graphContent"
-      && payload.retainedArtifactId) {
-    // Only a completed read of the terminal graph handle can enable ISO checks.
-    // A typed ID may refer to the same bytes but cannot establish this binding.
+  if (action === "verifiedRead" && data.isSuccess && payload.retainedArtifactId) {
+    // A matching full read can restore ISO checks after an unsuccessful
+    // verification. An explicit ID is never a retained acquisition receipt.
     if (payload.connectionId && payload.connectionId === connectionId()
         && payload.retainedArtifactId === retainedArtifact && data.artifactId === retainedArtifact
+        && retainedArtifactDetails?.sourceBinding === data.sourceBinding
         && retainedArtifactDetails?.contentHash === data.contentSha256
         && retainedArtifactDetails?.byteSize === data.verifiedBytesRead) {
-      catalogBinding = {id: retainedArtifact, connection: payload.connectionId, sourceBinding: "graphContent"};
+      catalogBinding = {id: retainedArtifact, connection: payload.connectionId, sourceBinding: data.sourceBinding};
     } else {
       data = {isSuccess: false, reasonCodes: ["diagnostic_response_invalid"]};
     }
   }
-  if (["dicomCatalog", "dicomFrame"].includes(action) && !data.isSuccess
-      && catalogBinding?.sourceBinding === "graphContent") catalogBinding = null;
+  if (["inspect", "verify", "verifiedRead", "materialize", "dicomCatalog", "dicomFrame"].includes(action)
+      && data.isSuccess !== true) catalogBinding = null;
   // HTTP success is transport evidence only; Engine's result controls the status.
   const success = data.isSuccess === true;
   // An Int64 sequence may already have rounded during response.json(). The
@@ -320,7 +364,7 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
   if (action === "verifiedRead" && success) {
     byId("status").textContent = "Verified " + data.verifiedBytesRead + " bytes. The file was not opened.";
     if (catalogBinding?.sourceBinding === "graphContent") {
-      byId("status").textContent += " Graph content matched. You can now check ISO metadata or a frame.";
+      byId("status").textContent += " Graph content matched.";
     }
   }
   if (action === "dicomFrame" && success) {
@@ -335,7 +379,10 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
     clearConnectionState();
     signInMessage("Connection revoked. Sign in again or refresh saved connections.");
   }
-  if (success && data.retainedArtifact && typeof data.retainedArtifact === "object") renderRetainedArtifact(data.retainedArtifact);
+  if (success && ["graphSubmitAcquire", "graphStatus", "graphWatch"].includes(action)
+      && data.retainedArtifact && typeof data.retainedArtifact === "object") {
+    renderRetainedArtifact(data.retainedArtifact, submittedHintFor(payload, data), "graphContent");
+  }
   if (action === "start") {
     const link = byId("consent");
     hideConsent();
@@ -417,7 +464,8 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
   if (action === "acquire" && success) {
     const publicationArtifact = data.publication?.artifactId;
     const id = data.retainedArtifactId || data.artifactId || publicationArtifact || data.artifacts?.[0]?.retainedArtifactId || data.artifacts?.[0]?.artifactId || null;
-    if (id) renderRetainedArtifact({artifactId: id, contentHash:data.contentSha256, byteSize:data.byteSize});
+    if (id) renderRetainedArtifact({artifactId: id, contentHash:data.contentSha256, byteSize:data.byteSize},
+      selectedMediaHint(payload.selectionRef), "publicationRevision");
     if (id && connectionId()) {
       catalogBinding = {id, connection: connectionId(), sourceBinding: "publicationRevision"};
       syncCatalogButton();
@@ -480,6 +528,16 @@ function renderAssets(assets) {
         ? "Google Workspace-native files cannot be downloaded as binary content."
         : "Engine reports that this file is not downloadable.";
       choose.addEventListener("change", () => {
+        if (selected !== asset && retainedArtifact) {
+          // Selecting another row must not leave the last file's ISO actions armed.
+          invalidatePendingRead();
+          if (activeRequest?.action === "dicomCatalog") activeRequest = null;
+          retainedArtifact = null;
+          retainedArtifactDetails = null;
+          byId("artifact-id").value = "";
+          renderRetainedArtifact(null);
+          clearResult();
+        }
         selected = asset;
         byId("selection").textContent = asset.displayName || asset.assetId;
       });
@@ -521,7 +579,6 @@ const readCancel = byId("cancel-read");
 const readProgress = byId("read-progress");
 readCancel.hidden = true;
 let stopRead = null;
-let checkStoppedRead = null;
 function requireCleanup() {
   // Drop all ticket and payload references. A different selection may
   // observe only whether the local worker has actually finished.
@@ -795,8 +852,7 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
     return;
   }
   checkStoppedRead = null;
-  if (["acquire", "release", "delete", "revoke", "graphSubmitAcquire"].includes(action)
-      || (action === "verifiedRead" && catalogBinding?.sourceBinding === "graphContent")) {
+  if (["acquire", "release", "delete", "revoke", "graphSubmitAcquire", "verifiedRead"].includes(action)) {
     catalogBinding = null;
     syncCatalogButton();
   }
@@ -1119,6 +1175,10 @@ byId("graph-submit").addEventListener("click", () => {
   }
   preparedGraph = null;
   if (ticket.graphKind === "acquire") {
+    // Status and Watch may arrive after the selection changes. Snapshot only
+    // the hint for this submitted ticket, never the name or provider record.
+    submittedMediaHint = {...ticket, artifactId: byId("artifact-id").value.trim(),
+      hint: selectedMediaHint(selectedSelectionRef())};
     pendingGraphSubmission = {
       ticket: Object.freeze({
         connectionId: ticket.connectionId,

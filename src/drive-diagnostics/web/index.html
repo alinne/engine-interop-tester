@@ -133,8 +133,10 @@
 <output id="read-progress" aria-live="polite"></output>
 <small>Cancel download request closes the connection and may interrupt the download.
 Engine may still finish. Check the artifact in Engine before retrying.</small>
-<button id="iso-catalog" disabled>Inspect ISO metadata</button>
-<button id="iso-frame" disabled>Verify first ISO frame</button>
+<small id="iso-hint" role="status" aria-live="polite"></small>
+<button type="button" id="confirm-iso" hidden disabled>I acquired an ISO</button>
+<button id="iso-catalog" aria-describedby="iso-hint" disabled>Inspect ISO metadata</button>
+<button id="iso-frame" aria-describedby="iso-hint" disabled>Verify first ISO frame</button>
 <small>Use pinned HTTPS. Acquire directly or complete the acquisition graph and run Verified read in this session.
 Metadata shows counts only.
 Frame verification asks Engine for the first DICOM member in path order. The tester checks and discards

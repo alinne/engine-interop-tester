@@ -147,6 +147,18 @@ revision is unknown. A typed ID, a pending graph or inspection alone cannot enab
 these checks. After a failed check or cancelled read, verify the bytes again. After
 an account reset, start a fresh acquisition.
 
+The tester uses the selected Drive file's name and MIME type to guide the ISO
+controls. For a graph it remembers the hint for the submitted connection,
+invocation and artifact, even if you select another row before Status or Watch
+returns. A standalone DICOM can use **Verified read** to check its bytes.
+The tester cannot open a standalone DICOM yet.
+
+If the type is unclear, **I acquired an ISO** enables the two ISO checks only
+for the current bound source. This button sends no request. Neither the file
+name nor your confirmation proves the format. Engine validates the image when
+you request metadata or a frame. Changing the file or editing the artifact ID
+clears the binding. Typing the original ID back in cannot restore it.
+
 **Inspect ISO metadata** returns counts only. **Verify first ISO frame** starts a fresh
 catalog check and requests one frame through the projected Engine route. The broker must
 include the verified DICOM frame feature and the caller must have catalog and frame read

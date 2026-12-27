@@ -415,6 +415,7 @@ async function checkCannotContinue() {
         element('folder').value = 'folder1';
       }
       ui.render('acquire', {isSuccess: true, retainedArtifactId: 'acquired-id'});
+      element('confirm-iso').click();
       const handle = {state: 'pending', readId: '2'.repeat(32)};
       const lost = () => new Error('offline');
       replies.push(handle, lost(), {state: 'stopping'}, lost(), lost());
@@ -686,6 +687,8 @@ async function checkCannotContinue() {
         break;
       }
       assert.equal(result().sourceBinding, 'graphContent');
+      assert.equal(element('iso-frame').disabled, true);
+      element('confirm-iso').click();
       assert.equal(element('iso-catalog').disabled, false);
       assert.equal(element('iso-frame').disabled, false);
       if (process.argv[2].startsWith('graph-materialize')) {
@@ -742,6 +745,7 @@ async function checkCannotContinue() {
       await click('iso-frame');
       assert.equal(requests.length, count);
       ui.render('acquire', {isSuccess: true, retainedArtifactId: 'acquired-id'});
+      element('confirm-iso').click();
       assert.equal(element('iso-frame').disabled, false);
       const stop = ['frame-cancel', 'frame-late'].includes(process.argv[2]);
       const handle = {readId: '8'.repeat(32)};
@@ -800,6 +804,7 @@ async function checkCannotContinue() {
       assert.equal(requests.length, count);
       if (process.argv[2] === 'catalog-manual') break;
       ui.render('acquire', {isSuccess: true, retainedArtifactId: 'acquired-id'});
+      element('confirm-iso').click();
       assert.equal(element('iso-catalog').disabled, false);
       const response = {action:'dicomCatalog', isSuccess:true, reasonCodes:[], reportedMetadataComplete:true,
         inventoryEntryCount:2, memberCount:2, instanceCount:2, studyCount:1, openVerified:false,
@@ -1232,6 +1237,204 @@ vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
         result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True)
         self.assertEqual(0, result.returncode, result.stderr)
 
+    def test_iso_tools_follow_the_acquired_source_not_the_current_selection(self):
+        script = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const elements = new Map(), requests = [], replies = [];
+function node() {
+  return {value:'', hidden:false, disabled:false, children:[], textContent:'', dataset:{},
+    addEventListener(type, callback) {this[type] = callback;}, setAttribute() {}, removeAttribute() {},
+    append(...children) {this.children.push(...children);}, add(child) {this.children.push(child);},
+    replaceChildren(...children) {this.children = children; this.value = '';}};
+}
+function el(id) {
+  if (!elements.has(id)) elements.set(id, node());
+  return elements.get(id);
+}
+const ctx = vm.createContext({
+  document:{getElementById:el, createElement:node, querySelectorAll:sel => sel === 'button, select'
+    ? ['iso-catalog','iso-frame','confirm-iso'].map(el) : []},
+  URL, AbortSignal, setTimeout, Option:function() {},
+  async fetch(url, options) {
+    if (url === '/session') return {ok:true, json:async () => ({csrf:'test'})};
+    requests.push(JSON.parse(options.body));
+    const reply = replies.shift();
+    return {ok:true, json:async () => reply};
+  }
+});
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), ctx);
+const controls = enabled => {
+  for (const id of ['iso-frame', 'iso-catalog']) assert.equal(el(id).disabled, !enabled, id);
+};
+const id = 'fixture-artifact', sha = 'b'.repeat(64);
+const pending = {state:'pending', readId:'7'.repeat(32)};
+const closed = result => ({state:'closed', result:{isSuccess:true, reasonCodes:[], ...result}});
+const ticket = {isSuccess:true, scopeId:'scope', invocationRef:'a'.repeat(64)};
+async function acquire() {
+  replies.push(pending, closed({action:'acquire', retainedArtifactId:id, byteSize:13, contentSha256:sha}));
+  await el('acquire').click();
+  assert.equal(JSON.parse(el('result').textContent).isSuccess, true);
+}
+async function read(binding) {
+  replies.push(pending, closed({action:'verifiedRead', artifactId:id, sourceBinding:binding,
+    openVerified:false, diagnosticOnly:true, acquisitionRevisionVerified:binding === 'publicationRevision',
+    revision:'9007199254740993', verifiedBytesRead:13, contentSha256:sha}));
+  await el('verified-read').click();
+  assert.equal(JSON.parse(el('result').textContent).sourceBinding, binding);
+}
+(async () => {
+  await new Promise(resolve => setImmediate(resolve));
+  const scenario = process.argv[2];
+  el('connection').value = 'first';
+  el('maximum-bytes').value = '100';
+  el('artifact-id').value = id;
+  el('publication-file-name').value = 'misleading.iso';
+  const assets = [
+    {displayName:'misleading.iso', mimeType:' Application/DICOM ; transfer-syntax=1'},
+    {displayName:'image.DCM', mimeType:'application/octet-stream'},
+    {displayName:'disc.ISO', mimeType:'application/octet-stream'},
+    {displayName:'unnamed', mimeType:'application/x-iso9660-image'},
+    {displayName:'binary', mimeType:'application/octet-stream'}
+  ];
+  ctx.renderAssets(assets.map((asset,i) => ({...asset, selectionRef:'selection-'+i})));
+  const choose = i => el('assets').children[i].children[0].children[0].change();
+  const graph = scenario.startsWith('graph-');
+  const which = {'direct-dicom':0, 'direct-extension':1, 'direct-iso':2, 'direct-mime':3,
+    'direct-unknown':4, 'graph-dicom':1, 'graph-iso':2, 'graph-other-ticket':2,
+    'graph-saved-watch':1, 'direct-late-catalog':2, 'direct-uncertain':4,
+    'failed-verify':2, 'failed-catalog':2, 'failed-frame':2, 'failed-read':2,
+    'failed-digest':2, 'failed-mode':2}[scenario];
+  choose(which);
+  if (graph) {
+    replies.push(ticket);
+    await el('graph-prepare-acquire').click();
+    replies.push({...ticket, retainedArtifact:{artifactId:id}});
+    await el('graph-submit').click();
+    controls(false);
+    // Reconciliation belongs to the submitted file even if the selected row changed.
+    choose(which === 2 ? 0 : 2);
+    const recovery = scenario === 'graph-other-ticket' ? {...ticket, invocationRef:'c'.repeat(64)} : ticket;
+    el('graph-invocation-ref').value = recovery.invocationRef;
+    const retainedArtifact = {artifactId:id, contentHash:sha, byteSize:13};
+    if (scenario === 'graph-saved-watch') {
+      // With neither recovery field present the bridge uses its saved ticket.
+      el('graph-invocation-ref').value = el('graph-scope-id').value = '';
+      replies.push({isSuccess:true, graphInvocationRef:ticket.invocationRef, retainedArtifact});
+      el('graph-watch').click();
+    } else {
+      replies.push({...recovery, retainedArtifact});
+      el('graph-status').click();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    controls(false);
+    await read('graphContent');
+  } else {
+    await acquire();
+    await read('publicationRevision');
+  }
+  assert.equal(requests[0].payload.selectionRef, 'selection-'+which);
+  assert.equal(replies.length, 0);
+  if (scenario.startsWith('failed-')) {
+    controls(true);
+    const changed = {isSuccess:false, reasonCodes:['engine_verified_read_source_changed']};
+    if (scenario === 'failed-verify') {
+      replies.push(changed);
+      await el('verify').click();
+    } else if (scenario === 'failed-catalog') {
+      replies.push({isSuccess:false, reasonCodes:['catalog_read_refused']});
+      await el('iso-catalog').click();
+    } else if (scenario === 'failed-frame') {
+      replies.push(pending, closed({action:'dicomFrame', isSuccess:false, reasonCodes:['engine_verified_read_cancelled']}));
+      await el('iso-frame').click();
+    } else {
+      const mode = scenario === 'failed-mode' ? 'graphContent' : 'publicationRevision';
+      const invalid = scenario === 'failed-read' ? changed : {
+        artifactId:id, sourceBinding:mode, openVerified:false, diagnosticOnly:true,
+        acquisitionRevisionVerified:mode === 'publicationRevision', revision:'9007199254740993',
+        verifiedBytesRead:13, contentSha256:scenario === 'failed-digest' ? 'c'.repeat(64) : sha
+      };
+      replies.push(pending, closed({action:'verifiedRead', ...invalid}));
+      await el('verified-read').click();
+    }
+    controls(false);
+    assert.equal(JSON.parse(el('result').textContent).isSuccess, false);
+    const before = requests.length;
+    el('confirm-iso').click();
+    await el('iso-catalog').click();
+    assert.equal(requests.length, before);
+    await read('publicationRevision');
+    controls(true);
+    return;
+  }
+  if (scenario === 'direct-late-catalog') {
+    let resolve;
+    replies.push(new Promise(done => {resolve = done;}));
+    const catalog = el('iso-catalog').click();
+    choose(1);
+    resolve({isSuccess:false, reasonCodes:['catalog_read_refused']});
+    await catalog;
+    assert.equal(el('result').textContent, 'No current result.');
+    controls(false);
+    return;
+  }
+  if (scenario === 'direct-uncertain') {
+    // Stand in for an unresolved original read without opening a second ticket.
+    vm.runInContext('checkStoppedRead = () => {}; syncCatalogButton()', ctx);
+    assert.equal(el('confirm-iso').disabled, true);
+    el('confirm-iso').click();
+    vm.runInContext('checkStoppedRead = null; syncCatalogButton()', ctx);
+    controls(false);
+    assert.equal(el('confirm-iso').disabled, false);
+    return;
+  }
+  const count = requests.length;
+  if (scenario === 'direct-unknown' || scenario === 'graph-other-ticket') {
+    controls(false);
+    assert.equal(el('confirm-iso').hidden, false);
+    el('confirm-iso').click();
+    controls(true);
+  } else if (which <= 1) {
+    controls(false);
+    assert.equal(el('confirm-iso').hidden, true);
+    assert.match(el('iso-hint').textContent, /standalone DICOM/i);
+    assert.doesNotMatch(el('status').textContent, /can now check ISO/i);
+    el('confirm-iso').click();
+    await el('iso-frame').click();
+    await el('iso-catalog').click();
+    controls(false);
+  } else {
+    controls(true);
+    assert.equal(el('confirm-iso').hidden, true);
+    if (!graph) {
+      choose(1);
+      controls(false);
+    }
+  }
+  assert.equal(requests.length, count);
+  el('artifact-id').value = 'manual';
+  el('artifact-id').input();
+  el('artifact-id').value = id;
+  el('artifact-id').input();
+  el('confirm-iso').click();
+  controls(false);
+  assert.equal(el('confirm-iso').hidden, true);
+  el('connection').value = 'other';
+  el('connection').change();
+  assert.doesNotMatch(el('iso-hint').textContent, /standalone DICOM/i);
+  controls(false);
+})().catch(error => {console.error(error); process.exitCode = 1;});
+"""
+        app = Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js"
+        for scenario in ("direct-dicom", "direct-extension", "direct-iso", "direct-mime",
+                         "direct-unknown", "graph-dicom", "graph-iso", "graph-other-ticket",
+                         "graph-saved-watch", "direct-late-catalog", "direct-uncertain",
+                         "failed-verify", "failed-catalog", "failed-frame", "failed-read",
+                         "failed-digest", "failed-mode"):
+            with self.subTest(scenario=scenario):
+                result = subprocess.run(["node", "-e", script, str(app), scenario],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(0, result.returncode, result.stderr)
+
     def test_pending_graph_acquire_allows_one_frozen_cancel_without_stale_render(self):
         script = r"""
 const assert = require('node:assert/strict');
@@ -1612,6 +1815,8 @@ async function check() {
   await cancel.click();
   assert.deepEqual(calls.splice(0), ['verifiedReadProgress']);
   assert.equal(element('status').dataset.failed, 'false');
+  assert.equal(element('iso-frame').disabled, true);
+  element('confirm-iso').click();
   assert.equal(element('iso-frame').disabled, false);
   assert.ok(!element('result').textContent.includes(ticket));
   element('connection').change();
