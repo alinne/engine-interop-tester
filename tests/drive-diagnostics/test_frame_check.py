@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -283,6 +284,14 @@ class FrameCheckTests(unittest.TestCase):
                 handle = {"readId": started["readId"]}
                 if mode == "hold":
                     self.assertTrue(case.srv.entered.wait(1))
+                    until = time.monotonic() + 0.5
+                    while time.monotonic() < until:
+                        progress = post("verifiedReadProgress", handle)
+                        if progress.get("bytesRead") == 10:
+                            break
+                        time.sleep(0.005)
+                    self.assertEqual(10, progress["bytesRead"])
+                    self.assertGreater(progress["totalBytes"], 10)
                     post("connections", {}, status=409)
                     self.assertEqual({"state": "stopping"}, post("verifiedReadCancel", handle))
                 result = case.wait_ui_read(post, handle)

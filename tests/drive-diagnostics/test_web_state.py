@@ -968,6 +968,16 @@ async function check() {
   assert.equal(calls.filter(c => c === "verifiedReadCancel").length, 1);
   assert.equal(cancel.hidden, true);
   assert.match(element('result').textContent, /verified_read_expired/);
+  // A lost stop acknowledgement is not authority to issue another stop
+  // when someone later asks only to observe the original ticket.
+  scripts.push(start, lost, lost, lost, lost);
+  await element('verified-read').click();
+  assert.equal(cancel.textContent, "Check read status");
+  const beforeStatus = calls.length;
+  scripts.push(lost, () => terminal({isSuccess:false,reasonCodes:["verified_read_expired"]}));
+  await cancel.click();
+  assert.deepEqual(calls.slice(beforeStatus), ["verifiedReadProgress", "verifiedReadProgress"]);
+  assert.match(element('result').textContent, /verified_read_expired/);
   scripts.push(start, lost, () => ({state:"stopping"}), lost, lost);
   await element('verified-read').click();
   assert.equal(cancel.hidden, false);
