@@ -277,6 +277,66 @@ Synthetic HTTP tests prove the harness only. They do not qualify Engine's provid
 Google account. Live proof still requires configured Google OAuth consent and personal/shared test
 locations, synthetic provider failure/recovery tests in Engine, and successful ISO/DICOM opening.
 
+## Prepare the eight Catalog workflows
+
+The project key is `engine-interop-tester`. The reviewed inputs in
+[`tests/drive-diagnostics/workflows`](../tests/drive-diagnostics/workflows) cover the seven
+schema-v1 node types in Engine PR #2035 at `d61717803d894956f5f61259d9e48f639fd4a0cc`
+and one two-node flow. A person chooses the item after Browse. The acquisition request
+comes from the authenticated selection boundary. The only graph edge connects
+`acquire.retained` to `verify.handle`. Standalone Verify accepts exactly one of
+`request` and `handle`, exercised by two separate imports. Keep the project declaration
+and raw inputs in tests until Engine has exported and reimported the portable files.
+
+Use the installed `linnaeus-node-workflow` skill in PowerShell 7.6 from the tester root.
+Obtain `$engineCommit`, `$assembly` and `$assemblySha256` from a trusted Engine build
+receipt for the reviewed registry with its matching dependencies. Recheck the schemas
+if the Engine commit changes. Set `$catalog` to a fresh approved staging directory with
+an empty `flows` directory. Set `$reports` to a separate, empty evidence directory.
+Use physical paths. The authoring tool verifies the assembly version and digest.
+
+```powershell
+$author = "$HOME/.codex/skills/linnaeus-node-workflow/scripts/author-graph.ps1"
+$fixtures = "tests/drive-diagnostics/workflows"
+$raw = "$fixtures/raw-drafts"
+$pins = @('-EngineCommit', $engineCommit, '-EngineGraphsAssembly', $assembly,
+          '-EngineGraphsSha256', $assemblySha256, '-Registry', 'built-in', '-RequireBoundInputs')
+$check = @('-I', '-B', 'scripts/ops/Check-DriveWorkflow.py', '--catalog', $catalog,
+           '--reports', $reports, '--engine-commit', $engineCommit,
+           '--engine-graphs-sha256', $assemblySha256)
+$project = Get-Content -Raw -LiteralPath "$fixtures/project.draft.json" | ConvertFrom-Json
+foreach ($flow in $project.flows.id) {
+    $inputs = "$raw/$flow.external-inputs.json"
+    $portable = "$catalog/flows/$flow.graphspec.json"
+    pwsh -NoProfile -File $author @pins -Origin authored -Graph "$raw/$flow.raw.graphspec.json" `
+        -ExternalInputs $inputs -Output $portable > "$reports/$flow.author.json"
+    if ($LASTEXITCODE -ne 0) { throw "Export failed for $flow" }
+    pwsh -NoProfile -File $author @pins -Origin import -Graph $portable `
+        -ExternalInputs $inputs > "$reports/$flow.import.json"
+    if ($LASTEXITCODE -ne 0) { throw "Import failed for $flow" }
+    if ($flow -eq 'retained-media-verify') {
+        pwsh -NoProfile -File $author @pins -Origin import -Graph $portable `
+            -ExternalInputs "$raw/$flow.handle-alternative.external-inputs.json" `
+            > "$reports/$flow.handle.import.json"
+        if ($LASTEXITCODE -ne 0) { throw "Verify handle import failed" }
+    }
+    python3 @check --flow $flow
+    if ($LASTEXITCODE -ne 0) { throw "Report mismatch for $flow" }
+}
+[IO.File]::Copy((Resolve-Path "$fixtures/project.draft.json").Path, "$catalog/project.json", $false)
+python3 @check
+if ($LASTEXITCODE -ne 0) { throw "Project or registry mismatch" }
+```
+
+Preserve the original report bytes and build receipt. The checker compares graph content,
+input and portable file digests, bindings, node rows and the shared registry projection.
+It cannot authenticate reports or establish Engine's canonical hashes independently.
+An individual flow check omits the project check. After the full set passes, review and
+commit only `catalog/project.json` and the eight unmodified `catalog/flows/<id>.graphspec.json`
+files from staging. Keep evidence outside the repo. An import proves wiring only.
+Runtime registration, provider fixtures, real execution and live Catalog readback each
+need separate receipts. These commands perform no acquisition, tombstone or deletion.
+
 ## Ownership and retention
 
 External Connections owns this consumer-only source slice and its isolated Engine readiness candidate

@@ -1,0 +1,32 @@
+{
+  "graphId": "graph.external-media.retained.verify.v1",
+  "templateId": "external.media.retained.verify",
+  "templateName": "Retained Media verify",
+  "schemaVersion": 1,
+  "nodes": [
+    {
+      "nodeId": "verify",
+      "nodeTypeId": "external.media.retained.verify",
+      "config": {
+        "contractVersion": "retained-media-node.v1",
+        "resourceProfile": "retained-media-verify",
+        "resourceDisposition": {
+          "cpu": "required",
+          "gpu": "not_applicable",
+          "npu": "not_applicable"
+        },
+        "latencyInstrumentation": "required",
+        "effectPolicy": "read-only"
+      },
+      "bindings": [],
+      "extensions": {}
+    }
+  ],
+  "edges": [],
+  "extensions": {
+    "featureFamily": "retained_media",
+    "providerNeutral": true,
+    "executionMode": "verify",
+    "selectionAuthority": "authenticated_media_artifact_lifecycle_service"
+  }
+}

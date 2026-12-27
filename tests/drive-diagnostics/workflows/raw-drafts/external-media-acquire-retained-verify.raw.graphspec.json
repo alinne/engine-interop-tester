@@ -1,0 +1,63 @@
+{
+  "graphId": "graph.external-media.acquire-retained.verify.v1",
+  "templateId": "external.media.acquire_retained_verify",
+  "templateName": "Acquire and Verify Retained External Media",
+  "schemaVersion": 1,
+  "nodes": [
+    {
+      "nodeId": "acquire",
+      "nodeTypeId": "external.media.acquire.retained",
+      "config": {
+        "contractVersion": "external-media-node.v1",
+        "resourceProfile": "external-media-retained-acquire",
+        "resourceDisposition": {
+          "cpu": "required",
+          "gpu": "not_applicable",
+          "npu": "not_applicable"
+        },
+        "latencyInstrumentation": "required",
+        "effectPolicy": "artifact-write"
+      },
+      "bindings": [],
+      "extensions": {}
+    },
+    {
+      "nodeId": "verify",
+      "nodeTypeId": "external.media.retained.verify",
+      "config": {
+        "contractVersion": "retained-media-node.v1",
+        "resourceProfile": "retained-media-verify",
+        "resourceDisposition": {
+          "cpu": "required",
+          "gpu": "not_applicable",
+          "npu": "not_applicable"
+        },
+        "latencyInstrumentation": "required",
+        "effectPolicy": "read-only"
+      },
+      "bindings": [],
+      "extensions": {}
+    }
+  ],
+  "edges": [
+    {
+      "edgeId": "acquire-to-verify",
+      "source": {
+        "nodeId": "acquire",
+        "portId": "retained"
+      },
+      "target": {
+        "nodeId": "verify",
+        "portId": "handle"
+      },
+      "extensions": {}
+    }
+  ],
+  "extensions": {
+    "featureFamily": "external_media",
+    "providerNeutral": true,
+    "executionMode": "acquire_retained_verify",
+    "selectionAuthority": "authenticated_external_media_acquisition_control",
+    "lifecycleAuthority": "authenticated_media_artifact_lifecycle_service"
+  }
+}

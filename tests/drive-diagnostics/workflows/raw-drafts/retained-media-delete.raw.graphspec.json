@@ -1,0 +1,32 @@
+{
+  "graphId": "graph.external-media.retained.delete.v1",
+  "templateId": "external.media.retained.delete",
+  "templateName": "Retained Media delete",
+  "schemaVersion": 1,
+  "nodes": [
+    {
+      "nodeId": "delete",
+      "nodeTypeId": "external.media.retained.delete",
+      "config": {
+        "contractVersion": "retained-media-node.v1",
+        "resourceProfile": "retained-media-delete",
+        "resourceDisposition": {
+          "cpu": "required",
+          "gpu": "not_applicable",
+          "npu": "not_applicable"
+        },
+        "latencyInstrumentation": "required",
+        "effectPolicy": "artifact-delete"
+      },
+      "bindings": [],
+      "extensions": {}
+    }
+  ],
+  "edges": [],
+  "extensions": {
+    "featureFamily": "retained_media",
+    "providerNeutral": true,
+    "executionMode": "delete",
+    "selectionAuthority": "authenticated_media_artifact_lifecycle_service"
+  }
+}

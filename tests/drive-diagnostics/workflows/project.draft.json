@@ -1,0 +1,38 @@
+{
+  "format": "provinode.node-catalog.project.v1",
+  "label": "Engine Interop Tester",
+  "flows": [
+    {
+      "id": "external-media-browse",
+      "label": "Browse external media"
+    },
+    {
+      "id": "external-media-acquire-retained",
+      "label": "Acquire retained external media"
+    },
+    {
+      "id": "external-media-acquire-retained-verify",
+      "label": "Acquire and verify retained external media"
+    },
+    {
+      "id": "retained-media-inspect",
+      "label": "Inspect retained media"
+    },
+    {
+      "id": "retained-media-verify",
+      "label": "Verify retained media"
+    },
+    {
+      "id": "retained-media-materialize",
+      "label": "Materialize retained media"
+    },
+    {
+      "id": "retained-media-tombstone",
+      "label": "Tombstone retained media"
+    },
+    {
+      "id": "retained-media-delete",
+      "label": "Delete retained media"
+    }
+  ]
+}
