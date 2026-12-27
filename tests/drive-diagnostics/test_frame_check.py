@@ -327,7 +327,7 @@ class FrameCheckTests(unittest.TestCase):
                 self.send_header("Connection", "close")
                 self.close_connection = True
                 self.end_headers()
-                if is_frame and self.server.mode == "hold":
+                if self.server.mode == ("hold" if is_frame else "hold-catalog"):
                     self.wfile.write(data[:10])
                     self.server.entered.set()
                     self.server.advance.wait(1.5)
@@ -423,7 +423,7 @@ class FrameCheckTests(unittest.TestCase):
             self.assertEqual(calls, case.srv.calls)
             case.srv.mode = "normal"
             self.assertTrue(read("verifiedRead", target)["isSuccess"])
-        catalog = post("dicomCatalog", case.target)
+        catalog = read("dicomCatalog", case.target)
         self.assertEqual("graphContent", catalog["sourceBinding"])
         frame = read("dicomFrame", case.target)
         self.assertEqual("graphContent", frame["sourceBinding"])
@@ -434,6 +434,75 @@ class FrameCheckTests(unittest.TestCase):
         calls = case.srv.calls.copy()
         self.assertFalse(post("dicomCatalog", case.target)["isSuccess"])
         self.assertEqual(calls, case.srv.calls)
+
+    def test_catalog_ticket_cancels_stalled_body_before_slot_reuse(self):
+        case, transport = self._frame_server()
+        post, server, _ = case.read_bridge("hold-catalog")
+        case.srv.calls.clear()
+        for extra in ("purpose", "memberPath", "artifactId"):
+            post("dicomCatalogBegin", {**case.target, extra: "injected"}, status=400)
+        started = post("dicomCatalogBegin", case.target)
+        self.assertEqual({"state", "readId"}, set(started))
+        handle = {"readId": started["readId"]}
+        try:
+            self.assertTrue(case.srv.entered.wait(1))
+            until = time.monotonic() + 0.5
+            while True:
+                progress = post("verifiedReadProgress", handle)
+                if progress.get("bytesRead") == 10 or time.monotonic() >= until:
+                    break
+                time.sleep(0.005)
+            self.assertEqual({"state": "pending", "bytesRead": 10,
+                              "totalBytes": len(json.dumps(self.catalog).encode())}, progress)
+            post("connections", {}, status=409)
+            post("dicomCatalogBegin", case.target, status=409)
+            self.assertEqual({"state": "stopping"}, post("verifiedReadCancel", handle))
+            self.assertEqual({"action": "dicomCatalog", "isSuccess": False,
+                              "reasonCodes": ["engine_verified_read_cancelled"]}, case.wait_ui_read(post, handle))
+            self.assertIsNone(server.current_read)
+            self.assertIsNone(case.client._active_read)
+            self.assertEqual([transport.route(key) for key in ("inspect", "dicomCatalog")], case.srv.calls)
+        finally:
+            case.srv.advance.set()
+        case.srv.mode = "normal"
+        case.srv.calls.clear()
+        retry = post("dicomCatalogBegin", case.target)
+        self.assertNotEqual(retry["readId"], handle["readId"])
+        post("verifiedReadCancel", handle, status=404)
+        result = case.wait_ui_read(post, {"readId": retry["readId"]})
+        self.assertEqual("dicomCatalog", result["action"])
+        self.assertTrue(result["isSuccess"] and result["reportedMetadataComplete"])
+        self.assertFalse(result["openVerified"] or result["pixelsDecoded"] or result["displayVerified"])
+        self.assertEqual({"action", "isSuccess", "reasonCodes", "sourceBinding", "diagnosticOnly", "openVerified",
+                          "pixelsDecoded", "displayVerified", "reportedMetadataComplete", "inventoryEntryCount",
+                          "memberCount", "instanceCount", "studyCount"}, set(result))
+        self.assertEqual([transport.route(key) for key in ("inspect", "dicomCatalog", "inspect")], case.srv.calls)
+        self.assertTrue(post("connections", {})["isSuccess"])
+        post("verifiedReadProgress", {"readId": retry["readId"]}, status=404)
+
+    def test_catalog_timeout_and_frame_preparation_have_distinct_progress(self):
+        for action in ("dicomCatalog", "dicomFrame"):
+            with self.subTest(action=action):
+                case, transport = self._frame_server()
+                post, server, _ = case.read_bridge("hold-catalog")
+                case.client.timeout = 0.5
+                case.srv.calls.clear()
+                started = post(action + "Begin", case.target)
+                handle = {"readId": started["readId"]}
+                try:
+                    self.assertTrue(case.srv.entered.wait(1))
+                    worker = server.current_read
+                    self.assertTrue(worker.joined(1))
+                    expected = (10, len(json.dumps(self.catalog).encode())) if action == "dicomCatalog" else (0, 0)
+                    self.assertEqual(expected, worker.control.progress)
+                    result = case.wait_ui_read(post, handle)
+                    self.assertEqual({"action": action, "isSuccess": False,
+                                      "reasonCodes": ["engine_verified_read_timeout"]}, result)
+                    self.assertIsNone(case.client._active_read)
+                    self.assertIsNone(server.current_read)
+                    self.assertEqual([transport.route(key) for key in ("inspect", "dicomCatalog")], case.srv.calls)
+                finally:
+                    case.srv.advance.set()
 
     def test_browser_bridge_over_pinned_https_and_cancel_during_body(self):
         case, transport = self._frame_server()

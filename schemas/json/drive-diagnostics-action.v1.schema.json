@@ -23,6 +23,7 @@
         "verify",
         "materialize",
         "dicomCatalog",
+        "dicomCatalogBegin",
         "dicomFrame",
         "dicomFrameBegin",
         "release",
@@ -59,7 +60,7 @@
       "then": {"required": ["payload"], "properties": {"payload": {"$ref": "#/$defs/begin"}}}
     },
     {
-      "if": {"properties": {"action": {"enum": ["dicomCatalog", "dicomFrame", "dicomFrameBegin"]}}},
+      "if": {"properties": {"action": {"enum": ["dicomCatalog", "dicomCatalogBegin", "dicomFrame", "dicomFrameBegin"]}}},
       "then": {
         "required": ["payload"],
         "properties": {
@@ -226,7 +227,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "action": {"enum": ["acquire", "verifiedRead", "dicomFrame"]},
+        "action": {"enum": ["acquire", "verifiedRead", "dicomCatalog", "dicomFrame"]},
         "isSuccess": {"const": false},
         "reasonCodes": {
           "type": "array",
@@ -247,6 +248,29 @@
         "retainedArtifactId": {"$ref": "#/$defs/opaqueId"},
         "byteSize": {"$ref": "#/$defs/count"},
         "contentSha256": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "catalogCount": {"type": "integer", "minimum": 0, "maximum": 1000000},
+    "catalogSucceeded": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "isSuccess", "reasonCodes", "diagnosticOnly", "openVerified", "sourceBinding",
+                   "pixelsDecoded", "displayVerified", "reportedMetadataComplete", "inventoryEntryCount",
+                   "memberCount", "instanceCount", "studyCount"],
+      "properties": {
+        "action": {"const": "dicomCatalog"},
+        "isSuccess": {"const": true},
+        "reasonCodes": {"const": []},
+        "diagnosticOnly": {"const": true},
+        "openVerified": {"const": false},
+        "sourceBinding": {"enum": ["publicationRevision", "graphContent"]},
+        "pixelsDecoded": {"const": false},
+        "displayVerified": {"const": false},
+        "reportedMetadataComplete": {"const": true},
+        "inventoryEntryCount": {"$ref": "#/$defs/catalogCount"},
+        "memberCount": {"$ref": "#/$defs/catalogCount"},
+        "instanceCount": {"$ref": "#/$defs/catalogCount"},
+        "studyCount": {"$ref": "#/$defs/catalogCount"}
       }
     },
     "frameSucceeded": {
@@ -345,7 +369,7 @@
           "additionalProperties": false,
           "properties": {
             "state": {"const": "closed"},
-            "result": {"oneOf": [{"$ref": "#/$defs/readFailed"}, {"$ref": "#/$defs/readSucceeded"}, {"$ref": "#/$defs/frameSucceeded"}, {"$ref": "#/$defs/acquireSucceeded"}]}
+            "result": {"oneOf": [{"$ref": "#/$defs/readFailed"}, {"$ref": "#/$defs/readSucceeded"}, {"$ref": "#/$defs/catalogSucceeded"}, {"$ref": "#/$defs/frameSucceeded"}, {"$ref": "#/$defs/acquireSucceeded"}]}
           },
           "required": ["state", "result"]
         }

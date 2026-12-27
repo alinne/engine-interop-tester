@@ -602,7 +602,8 @@ class DriveClient:
                 read_control: VerifiedReadControl | None = None, during_submit: bool = False) -> dict[str, Any]:
         if during_submit and action != "graphCancel":
             raise DriveClientError("graph_cancel_unavailable")
-        if read_control is not None and (action not in {"acquire", "verifiedRead", "dicomFrame"} or type(read_control) is not VerifiedReadControl):
+        if read_control is not None and (action not in {"acquire", "verifiedRead", "dicomCatalog", "dicomFrame"}
+                                         or type(read_control) is not VerifiedReadControl):
             raise DriveClientError("engine_verified_read_control_invalid")
         with self._read_lock:
             epoch = self._binding_epoch
@@ -1593,9 +1594,10 @@ class DriveClient:
         try:
             # read1 limits a slow peer to one underlying read per deadline check.
             remaining = int(length)
-            # The preliminary catalog and final source checks have different
-            # lengths. Only frame wire bytes belong to this progress counter.
-            if frame_check:
+            # One ticket reports one response length. A catalog used to select
+            # a frame is preparatory, so only the later frame reports progress.
+            report_progress = select_member is None
+            if report_progress:
                 control._record(0, remaining)
             while remaining:
                 budget = control._remaining()
@@ -1606,7 +1608,7 @@ class DriveClient:
                     return refused
                 data.extend(block)
                 remaining -= len(block)
-                if frame_check:
+                if report_progress:
                     control._record(len(data), int(length))
             if time.monotonic() >= deadline or response.read(1):
                 return refused

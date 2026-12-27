@@ -65,13 +65,15 @@ class DiagnosticSchemaTests(unittest.TestCase):
             "verifiedReadProgress": {"readId": TICKET},
         }
         valid["acquireBegin"] = valid["acquire"]
-        for name in ("inspect", "verifiedRead", "verifiedReadBegin", "verify", "materialize", "release", "dicomCatalog", "dicomFrame", "dicomFrameBegin"):
+        for name in ("inspect", "verifiedRead", "verifiedReadBegin", "verify", "materialize", "release", "dicomCatalog", "dicomCatalogBegin", "dicomFrame", "dicomFrameBegin"):
             valid[name] = RETAINED
         cases = [(True, {"action": name, "payload": valid.get(name, {})}) for name in sorted(server.ACTIONS)]
         cases += [
             (True, {"action": "clearLocalSession"}),
             (False, {"action": "clearLocalSession", "payload": {"connectionId": "old"}}),
             (True, {"action": "readiness"}),
+            (True, {"action": "dicomCatalogBegin", "payload": RETAINED}),
+            (False, {"action": "dicomCatalogBegin"}),
             (True, {"action": "verifiedReadBegin", "payload": {"connectionId": "", "artifactId": "post-reload"}}),
             (True, {"action": "verifiedReadBegin", "payload": {**RETAINED, "purpose": "fixture"}}),
             (True, {"action": "acquire", "payload": {"assetId": "id"}}),
@@ -96,6 +98,9 @@ class DiagnosticSchemaTests(unittest.TestCase):
             ("dicomFrame", {**RETAINED, "memberPath": "unexpected"}),
             ("dicomFrame", {**RETAINED, "selectionGeneration": 1}),
             ("dicomFrame", {"retainedArtifactId": "artifact"}),
+            ("dicomCatalogBegin", {**RETAINED, "purpose": "unexpected"}),
+            ("dicomCatalogBegin", {**RETAINED, "memberPath": "unexpected"}),
+            ("dicomCatalogBegin", {"retainedArtifactId": "artifact"}),
             ("dicomCatalog", {**RETAINED, "purpose": "unexpected"}),
             ("dicomCatalog", {**RETAINED, "connectionId": ""}),
             ("dicomCatalog", {"artifactId": "id", "connectionId": "a"}),
@@ -132,6 +137,10 @@ class DiagnosticSchemaTests(unittest.TestCase):
         frame = {"action": "dicomFrame", "isSuccess": True, "reasonCodes": [], "diagnosticOnly": True,
                  "openVerified": False, "sourceBinding": "publicationRevision",
                  "frameDeliveryVerified": True, "displayVerified": False}
+        catalog = {"action": "dicomCatalog", "isSuccess": True, "reasonCodes": [], "diagnosticOnly": True,
+                   "openVerified": False, "sourceBinding": "publicationRevision", "pixelsDecoded": False,
+                   "displayVerified": False, "reportedMetadataComplete": True, "inventoryEntryCount": 2,
+                   "memberCount": 2, "instanceCount": 2, "studyCount": 1}
         acquired = {"action": "acquire", "isSuccess": True, "reasonCodes": [],
                     "retainedArtifactId": "retained:1", "byteSize": 13, "contentSha256": "a" * 64}
         # Probe both sides of each prefix of the signed maximum. Revisions
@@ -158,6 +167,14 @@ class DiagnosticSchemaTests(unittest.TestCase):
             (False, {"state": "closed", "result": {**acquired, "contentSha256": "bad"}}),
             (False, {"state": "closed", "result": {**acquired, "byteSize": -1}}),
             (False, {"state": "closed", "result": {**acquired, "selectionRef": "hidden"}}),
+            (True, {"state": "closed", "result": catalog}),
+            (True, {"state": "closed", "result": {**catalog, "sourceBinding": "graphContent"}}),
+            (True, {"state": "closed", "result": {**failure, "action": "dicomCatalog"}}),
+            (False, {"state": "closed", "result": {**catalog, "sourceBinding": "inspectionOnly"}}),
+            (False, {"state": "closed", "result": {**catalog, "pixelsDecoded": True}}),
+            (False, {"state": "closed", "result": {**catalog, "memberPath": "private"}}),
+            (False, {"state": "closed", "result": {**catalog, "memberCount": 1_000_001}}),
+            (False, {"state": "closed", "result": {**catalog, "reportedMetadataComplete": False}}),
             (True, {"state": "closed", "result": frame}),
             (True, {"state": "closed", "result": {**frame, "sourceBinding": "graphContent"}}),
             (False, {"state": "closed", "result": {**frame, "sourceBinding": "inspectionOnly"}}),

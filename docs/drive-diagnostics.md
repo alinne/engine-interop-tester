@@ -501,9 +501,14 @@ add no Engine endpoint or compliance event.
 - `verifiedReadBegin` takes a connection and one retained reference. After a reload, an explicitly
   entered artifact ID can use an empty connection field. Its inspection alone cannot establish
   which acquisition produced it.
-- `dicomFrameBegin` requires the original connection and a freshly acquired retained reference.
-  Progress counts frame response bytes only. A full count still requires a matching frame and
-  final source check.
+- **Inspect ISO metadata** starts `dicomCatalogBegin`. **Verify first ISO frame** starts
+  `dicomFrameBegin`. Both require the original connection and a retained reference bound to
+  the acquisition. Use **Cancel read** to stop either check. The 30-second maximum covers
+  source checks and the response body together.
+- Progress measures the requested response in bytes. Frame progress excludes the preliminary
+  catalog. Even at the full byte count, the tester waits for validation and a final check of
+  the source. A successful metadata check returns counts only. It does not open the ISO for
+  the app, decode pixels or display an image.
 - The browser polls `verifiedReadProgress` with the short-lived read ID. Only that ID is accepted
   for progress and cancellation. Keep it in memory. The reply shapes are in `$defs/readReply`.
 - `verifiedReadCancel` returns `stopping`. Wait for a `closed` result before treating a read as

@@ -318,7 +318,7 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
   }
   // Rebuild the verdict before rendering so an unexpected bridge payload
   // cannot put member identifiers, sample bytes or provider text on screen.
-  if (action === "dicomFrame" || action === "dicomCatalog") {
+  if (isMedicalRead(action)) {
     const bound = data.action === action && data.isSuccess === true
       && !!catalogBinding && data.sourceBinding === catalogBinding.sourceBinding && data.diagnosticOnly === true
       && data.openVerified === false && data.displayVerified === false
@@ -589,7 +589,6 @@ function renderAssets(assets) {
         if (selected !== asset && retainedArtifact) {
           // Selecting another row must not leave the last file's ISO actions armed.
           invalidatePendingRead();
-          if (activeRequest?.action === "dicomCatalog") activeRequest = null;
           retainedArtifact = null;
           retainedArtifactDetails = null;
           byId("artifact-id").value = "";
@@ -732,8 +731,12 @@ function validateAcquireResult(result, payload) {
   return result;
 }
 
+function isMedicalRead(action) {
+  return action === "dicomCatalog" || action === "dicomFrame";
+}
+
 function isTicketedRead(action) {
-  return action === "acquire" || action === "verifiedRead" || action === "dicomFrame";
+  return action === "acquire" || action === "verifiedRead" || isMedicalRead(action);
 }
 
 async function readWithProgress(action, payload, isCurrent, recovery) {
@@ -756,7 +759,7 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
   // Allow 15 more seconds for local cleanup or a status-only recovery.
   const seconds = Number(payload.maximumDurationSeconds);
   const deadlineMs = acquiring ? 1000 * (60 + (Number.isInteger(seconds) && seconds >= 1 && seconds <= 3600 ? seconds : 3600))
-    : action === "dicomFrame" ? 30000 : 600000;
+    : isMedicalRead(action) ? 30000 : 600000;
   let end = Date.now() + 15000 + (recovery ? 0 : deadlineMs);
   // A lost cancellation acknowledgement leaves ownership uncertain.
   // Status recovery may only poll this ticket, even after a failed poll.
@@ -832,8 +835,8 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
           if (intent !== JSON.stringify(graphAcquirePayload())) throw new SyntaxError();
           return validateAcquireResult(value.result, payload);
         }
-        // The frame-specific allowlist in render() handles this verdict.
-        return action === "dicomFrame" ? value.result : validateReadResult(value.result, payload, expected);
+        // render() validates the exact medical verdict and its source binding.
+        return isMedicalRead(action) ? value.result : validateReadResult(value.result, payload, expected);
       }
       const count = value?.bytesRead, total = value?.totalBytes;
       if (value?.state !== "pending" || !Number.isSafeInteger(count) || !Number.isSafeInteger(total) ||

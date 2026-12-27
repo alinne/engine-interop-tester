@@ -17,7 +17,8 @@ ACTIONS = frozenset((
     "readiness", "start", "status", "clearLocalSession", "connections", "collections", "assets",
     "browse", "acquire", "inspect", "verifiedRead", "verify", "materialize", "dicomCatalog", "dicomFrame",
     "release", "delete", "revoke", "graph",
-    "acquireBegin", "verifiedReadBegin", "dicomFrameBegin", "verifiedReadProgress", "verifiedReadCancel",
+    "acquireBegin", "verifiedReadBegin", "dicomCatalogBegin", "dicomFrameBegin",
+    "verifiedReadProgress", "verifiedReadCancel",
     "graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse", "graphSubmitAcquire",
     "graphStatus", "graphWatch", "graphCancel",
 ))
@@ -422,7 +423,7 @@ def make_server(client, port=8765):
                     return self.reject(400)
                 if action in {"acquire", "acquireBegin"} and not (payload.get("selectionRef") or payload.get("opaqueSelectionRef") or payload.get("assetId")):
                     return self.reject(400, "asset_selection_required")
-                if action in {"dicomCatalog", "dicomFrame", "dicomFrameBegin"}:
+                if action in {"dicomCatalog", "dicomCatalogBegin", "dicomFrame", "dicomFrameBegin"}:
                     if (set(payload) != {"connectionId", "retainedArtifactId"}
                             or not isinstance(payload["connectionId"], str) or not payload["connectionId"].strip()
                             or not isinstance(payload["retainedArtifactId"], str)
@@ -454,7 +455,7 @@ def make_server(client, port=8765):
                     else:
                         if not self.server.can_dispatch():
                             return self.reject(409, "engine_read_in_progress")
-                        if action in {"acquireBegin", "verifiedReadBegin", "dicomFrameBegin"}:
+                        if action in {"acquireBegin", "verifiedReadBegin", "dicomCatalogBegin", "dicomFrameBegin"}:
                             return self.begin_read(payload, action.removesuffix("Begin"))
                         if action == "clearLocalSession":
                             # can_dispatch has joined the worker and retired its one-shot result.

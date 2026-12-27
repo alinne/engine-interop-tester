@@ -840,7 +840,7 @@ async function navigation(scenario) {
           pixelsDecoded:false, displayVerified:false, diagnosticOnly:true, sourceBinding:'graphContent'};
         if (process.argv[2] === 'graph-catalog-extra') response.path = 'private-member';
         else response.sourceBinding = 'publicationRevision';
-        replies.push(response);
+        replies.push(start, {state:'closed', result:response});
         await element('iso-catalog').click();
         assert.equal(result().isSuccess, false);
         assert.equal(element('iso-frame').disabled, true);
@@ -928,6 +928,7 @@ async function navigation(scenario) {
       break;
     }
     case 'catalog':
+    case 'catalog-cancel':
     case 'catalog-late':
     case 'catalog-manual': {
       const count = requests.length;
@@ -942,18 +943,39 @@ async function navigation(scenario) {
       const response = {action:'dicomCatalog', isSuccess:true, reasonCodes:[], reportedMetadataComplete:true,
         inventoryEntryCount:2, memberCount:2, instanceCount:2, studyCount:1, openVerified:false,
         pixelsDecoded:false, displayVerified:false, diagnosticOnly:true, sourceBinding:'publicationRevision'};
-      replies.push(response);
+      const late = process.argv[2] === 'catalog-late';
+      const cancel = process.argv[2] === 'catalog-cancel';
+      const handle = {readId:'6'.repeat(32)};
+      replies.push({state:'pending', ...handle});
+      if (cancel) replies.push({state:'pending', bytesRead:10, totalBytes:100});
+      if (late || cancel) replies.push({state:'stopping'});
+      if (!late) replies.push({state:'closed', result:cancel ? {
+        action:'dicomCatalog', isSuccess:false, reasonCodes:['engine_verified_read_cancelled']
+      } : response});
       const pending = element('iso-catalog').click();
-      if (process.argv[2] === 'catalog-late') {
+      if (late) {
         element('connection').value = 'second';
         element('connection').change();
+      } else if (cancel) {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(element('read-progress').textContent, '10 of 100 bytes');
+        assert.equal(element('cancel-read').hidden, false);
+        assert.equal(element('cancel-read').disabled, false);
+        element('cancel-read').click();
       }
       await pending;
-      assert.equal(requests.length, count + 1);
-      assert.equal(requestedActions.at(-1), 'dicomCatalog');
-      assert.deepEqual(requests.at(-1), {connectionId: 'first', retainedArtifactId: 'acquired-id'});
-      if (process.argv[2] === 'catalog-late') {
+      assert.equal(requestedActions[count], 'dicomCatalogBegin');
+      assert.deepEqual(requests[count], {connectionId: 'first', retainedArtifactId: 'acquired-id'});
+      assert.deepEqual(requestedActions.slice(count + 1), late ? ['verifiedReadCancel'] :
+        cancel ? ['verifiedReadProgress', 'verifiedReadCancel', 'verifiedReadProgress'] : ['verifiedReadProgress']);
+      for (const query of requests.slice(count + 1)) assert.deepEqual(query, handle);
+      assert.ok(!element('result').textContent.includes(handle.readId));
+      if (cancel) {
+        assert.deepEqual(result().reasonCodes, ['engine_verified_read_cancelled']);
+        assert.equal(element('iso-frame').disabled, true);
+      } else if (late) {
         assert.equal(element('iso-catalog').disabled, true);
+        assert.equal(element('cancel-read').textContent, 'Check cleanup');
         assert.ok(!element('result').textContent.includes('instanceCount'));
       } else {
         assert.equal(result().instanceCount, 2);
@@ -1004,7 +1026,7 @@ async function navigation(scenario) {
                          "late-connections", "late-materialize", "late-graphStatus", "late-graphSubmitAcquire",
                          "stale-same-account", "graph-submit", "graph-watch-precision", "invalid-json", "http-error", "invalid-token",
                          "overlong-token", "conflicting-token", "missing-token", "terminal-error", "failed-acquire",
-                         "catalog", "catalog-late", "catalog-manual", "frame", "frame-late", "frame-invalid", "frame-cancel",
+                         "catalog", "catalog-late", "catalog-cancel", "catalog-manual", "frame", "frame-late", "frame-invalid", "frame-cancel",
                          "materialize-typed", "materialize-spoof", "graph-materialize", "graph-materialize-mismatch",
                          "graph-frame", "graph-frame-mismatch", "graph-frame-retry",
                          "graph-bad-digest", "graph-bad-size", "graph-catalog-extra", "graph-catalog-binding",
@@ -1479,7 +1501,7 @@ async function read(binding) {
       replies.push(changed);
       await el('verify').click();
     } else if (scenario === 'failed-catalog') {
-      replies.push({isSuccess:false, reasonCodes:['catalog_read_refused']});
+      replies.push(pending, closed({action:'dicomCatalog', isSuccess:false, reasonCodes:['catalog_read_refused']}));
       await el('iso-catalog').click();
     } else if (scenario === 'failed-frame') {
       replies.push(pending, closed({action:'dicomFrame', isSuccess:false, reasonCodes:['engine_verified_read_cancelled']}));
@@ -1506,11 +1528,12 @@ async function read(binding) {
   }
   if (scenario === 'direct-late-catalog') {
     let resolve;
-    replies.push(new Promise(done => {resolve = done;}));
+    replies.push(new Promise(done => {resolve = done;}), {state:'stopping'});
     const catalog = el('iso-catalog').click();
     choose(1);
-    resolve({isSuccess:false, reasonCodes:['catalog_read_refused']});
+    resolve(pending);
     await catalog;
+    assert.deepEqual(requests.at(-1), {action:'verifiedReadCancel', payload:{readId:pending.readId}});
     assert.equal(el('result').textContent, 'No current result.');
     controls(false);
     return;
