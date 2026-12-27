@@ -208,7 +208,10 @@ def make_server(client, port=8765):
             if self.path == "/session":
                 if not self.has_cookie():
                     return self.reject()
-                return self.send_body(200, {"csrf": csrf})
+                # An account switch can strand an old ticket. Observe only
+                # worker lifetime, without renewing it or consuming its result.
+                read = self.server.current_read
+                return self.send_body(200, {"csrf": csrf, "readBusy": read is not None and not read.joined()})
             assets = {"/": ("index.html", "text/html; charset=utf-8"),
                       "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                       "/style.css": ("style.css", "text/css; charset=utf-8")}

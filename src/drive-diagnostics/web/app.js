@@ -11,6 +11,7 @@ const MAX_BROWSE_CURSORS = 128;
 const browseHistory = new Set();
 let activeRequest = null;
 let pendingActions = 0;
+let cleanupPending = false;
 let folderRecords = new Map();
 let preparedGraph = null;
 let graphBrowsePage = null;
@@ -25,7 +26,7 @@ function clearGraphPages() {
 clearGraphPages();
 let catalogBinding = null;
 function syncCatalogButton() {
-  const disabled = !!pendingActions || !catalogBinding
+  const disabled = !!pendingActions || cleanupPending || !catalogBinding
     || catalogBinding.id !== retainedArtifact || catalogBinding.connection !== connectionId()
     || byId("artifact-id").value.trim() !== retainedArtifact;
   byId("iso-catalog").disabled = disabled;
@@ -185,6 +186,34 @@ function render(action, data, retryToken = null, payload = {}) {
       data = {isSuccess: false, reasonCodes: [reason]};
     }
   }
+  if (action === "materialize") {
+    // A copy stays in Engine custody. Keep the selected receipt intact, and
+    // never turn an explicitly entered ID into an acquired source.
+    const id = payload.retainedArtifactId || payload.artifactId;
+    const pin = payload.retainedArtifactId ? retainedArtifactDetails : null;
+    const valid = data.isSuccess === true && data.action === action && data.httpStatus === 200
+      && data.materialized === true && data.openVerified === false && Object.keys(data).length === 9
+      && Array.isArray(data.reasonCodes) && data.reasonCodes.length === 0
+      && typeof id === "string" && id && data.artifactId === id && byId("artifact-id").value.trim() === id
+      && typeof data.contentSha256 === "string" && /^[0-9a-f]{64}$/.test(data.contentSha256)
+      && typeof data.sizeBytes === "string" && /^(0|[1-9][0-9]{0,18})$/.test(data.sizeBytes)
+      && (data.sizeBytes.length < 19 || data.sizeBytes <= "9223372036854775807")
+      && (!payload.retainedArtifactId || (pin?.artifactId === id && payload.connectionId === connectionId()))
+      && (pin?.contentHash == null || pin.contentHash === data.contentSha256)
+      && (pin?.byteSize == null || String(pin.byteSize) === data.sizeBytes);
+    if (!valid) {
+      const reasons = ["engine_http_error", "media_artifact_caller_unavailable", "cloud_external_media_access_denied",
+        "cloud_external_media_operation_failed", "engine_verified_read_receipt_required", "unknown_artifact_reference",
+        "unknown_connection_reference", "connection_binding_changed", "engine_verified_read_source_changed",
+        "artifact_access_purpose_invalid", "materialize_output_path_invalid", "retained_artifact_id_required",
+        "diagnostic_transport_failed", "engine_unreachable", "engine_response_invalid", "capability_unavailable",
+        "engine_read_in_progress", "diagnostic_request_failed", "diagnostic_configuration_required"];
+      const reason = data.isSuccess === false && Array.isArray(data.reasonCodes) && data.reasonCodes.length === 1
+        && reasons.includes(data.reasonCodes[0]) ? data.reasonCodes[0] : "diagnostic_response_invalid";
+      data = {isSuccess: false, reasonCodes: [reason]};
+      if (catalogBinding?.sourceBinding === "graphContent") catalogBinding = null;
+    }
+  }
   if (action === "verifiedRead" && data.isSuccess && data.sourceBinding === "graphContent"
       && payload.retainedArtifactId) {
     // Only a completed read of the terminal graph handle can enable ISO checks.
@@ -213,6 +242,9 @@ function render(action, data, retryToken = null, payload = {}) {
   byId("status").dataset.failed = String(!success);
   byId("status").textContent = success ? "Engine request succeeded." : "Request did not complete successfully. See reason codes below.";
   byId("result").textContent = JSON.stringify(data, null, 2);
+  if (action === "materialize" && success) {
+    byId("status").textContent = "Engine confirmed a server copy of " + data.sizeBytes + " bytes. The file was not opened.";
+  }
   if (isTicketedRead(action) && data.reasonCodes?.includes("verified_read_closure_unconfirmed")) {
     byId("status").textContent = "Read may still be stopping. Check its status before starting another read.";
   }
@@ -283,11 +315,11 @@ function render(action, data, retryToken = null, payload = {}) {
     clearFiles({clearArtifact: true});
     renderAssets(success ? data.assets || [] : []);
   }
-  if (["acquire", "materialize"].includes(action) && success) {
+  if (action === "acquire" && success) {
     const publicationArtifact = data.publication?.artifactId;
     const id = data.retainedArtifactId || data.artifactId || publicationArtifact || data.artifacts?.[0]?.retainedArtifactId || data.artifacts?.[0]?.artifactId || null;
     if (id) renderRetainedArtifact({artifactId: id});
-    if (id && action === "acquire" && connectionId()) {
+    if (id && connectionId()) {
       catalogBinding = {id, connection: connectionId(), sourceBinding: "publicationRevision"};
       syncCatalogButton();
     }
@@ -379,12 +411,40 @@ const readProgress = byId("read-progress");
 readCancel.hidden = true;
 let stopRead = null;
 let checkStoppedRead = null;
-function forgetRecovery() {
-  if (!checkStoppedRead) return;
+function requireCleanup() {
+  // Drop all ticket and payload references. A different selection may
+  // observe only whether the local worker has actually finished.
   checkStoppedRead = null;
-  readCancel.hidden = true;
+  cleanupPending = true;
+  document.querySelectorAll("button, select").forEach(button => button.disabled = true);
+  readCancel.hidden = false;
+  readCancel.disabled = !!pendingActions;
+  readCancel.textContent = "Check cleanup";
+  readProgress.textContent = "Previous read cleanup pending. Check again before starting another action.";
 }
-readCancel.addEventListener("click", () => stopRead ? stopRead() : checkStoppedRead?.());
+function forgetRecovery() {
+  if (checkStoppedRead) requireCleanup();
+}
+async function checkCleanup() {
+  if (readCancel.disabled) return;
+  readCancel.disabled = true;
+  try {
+    const response = await fetch("/session", {credentials:"same-origin", signal:AbortSignal.timeout(5000)});
+    if (!response.ok) return;
+    const state = await response.json();
+    if (!csrf || state?.csrf !== csrf || state.readBusy !== false) return;
+    cleanupPending = false;
+    readProgress.textContent = "";
+    readCancel.hidden = true;
+    document.querySelectorAll("button, select").forEach(button => button.disabled = false);
+    syncCatalogButton();
+  } catch (_) {
+    // A lost status reply says nothing about the original read.
+  } finally {
+    readCancel.disabled = false;
+  }
+}
+readCancel.addEventListener("click", () => cleanupPending ? checkCleanup() : stopRead ? stopRead() : checkStoppedRead?.());
 
 async function readAction(action, payload) {
   const response = await fetch("/action", {
@@ -431,10 +491,17 @@ function isTicketedRead(action) {
 
 async function readWithProgress(action, payload, isCurrent, recovery) {
   clearResult(recovery ? "Checking read status…" : "Checking source…");
-  const started = recovery ? {state:"pending", readId:recovery.ticket.readId}
-    : await readAction(action + "Begin", payload);
-  if (started?.state !== "pending" || typeof started.readId !== "string" ||
-      !/^[0-9a-f]{32}$/.test(started.readId)) throw new SyntaxError();
+  let started;
+  try {
+    started = recovery ? {state:"pending", readId:recovery.ticket.readId}
+      : await readAction(action + "Begin", payload);
+    if (started?.state !== "pending" || typeof started.readId !== "string" ||
+        !/^[0-9a-f]{32}$/.test(started.readId)) throw new SyntaxError();
+  } catch (error) {
+    // A lost begin reply can leave a worker with no ticket in the browser.
+    requireCleanup();
+    throw error;
+  }
   const ticket = {readId: started.readId};
   // Allow 15 seconds for cleanup after the corresponding reader deadline.
   const deadlineMs = action === "dicomFrame" ? 30000 : 600000;
@@ -468,14 +535,15 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
   readCancel.disabled = observeOnly || stop || !isCurrent();
   try {
     while (Date.now() < end) {
-      if (!isCurrent() && observeOnly) return uncertain();
-      if (!isCurrent() && !stop) cancel();
+      if (!isCurrent()) return uncertain();
       let value;
       try {
         if (!observeOnly && stop && !requested) {
+          // A missing acknowledgement does not mean the stop was not sent.
+          requested = true;
           const ack = await readAction("verifiedReadCancel", ticket);
           if (ack?.state !== "stopping") throw new SyntaxError();
-          requested = true;
+          if (!isCurrent()) return uncertain();
         }
         value = await readAction("verifiedReadProgress", ticket);
       } catch (error) {
@@ -517,17 +585,20 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
       readCancel.hidden = !checkStoppedRead;
       if (checkStoppedRead) readCancel.textContent = "Check read status";
       readProgress.textContent = "";
+      if (!closed && !checkStoppedRead) requireCleanup();
     }
   }
 }
 
 async function run(action, payload = {}, recovery = null) {
+  if (cleanupPending) return;
+  if (checkStoppedRead && !recovery) return requireCleanup();
   if (preparedGraph && (action === "graphPrepareBrowse" || action === "graphPrepareAcquire")) {
     render("graphPrepare", {isSuccess: false, reasonCodes: ["graph_already_prepared"]});
     byId("status").textContent = "A graph is ready. Submit it or refresh connections to clear this local selection.";
     return;
   }
-  forgetRecovery();
+  checkStoppedRead = null;
   if (["acquire", "release", "delete", "revoke", "graphSubmitAcquire"].includes(action)
       || (action === "verifiedRead" && catalogBinding?.sourceBinding === "graphContent")) {
     catalogBinding = null;
@@ -608,7 +679,10 @@ async function run(action, payload = {}, recovery = null) {
   } finally {
     if (activeRequest === request) activeRequest = null;
     pendingActions--;
-    if (!pendingActions) buttons.forEach(button => button.disabled = false);
+    if (!pendingActions) {
+      if (cleanupPending) requireCleanup();
+      else buttons.forEach(button => button.disabled = false);
+    }
     syncCatalogButton();
   }
 }
@@ -823,4 +897,7 @@ byId("graph-cancel").addEventListener("click", () => {
 fetch("/session", {credentials: "same-origin"}).then(response => {
   if (!response.ok) throw new Error();
   return response.json();
-}).then(session => csrf = session.csrf).catch(() => render("session", {isSuccess: false, reasonCodes: ["diagnostic_session_unavailable"]}));
+}).then(session => {
+  csrf = session.csrf;
+  if (session.readBusy === true) requireCleanup();
+}).catch(() => render("session", {isSuccess: false, reasonCodes: ["diagnostic_session_unavailable"]}));

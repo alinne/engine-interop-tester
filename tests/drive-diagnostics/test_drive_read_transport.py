@@ -131,6 +131,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise AssertionError("wrong connection")
             item = {**doc, "tenantId": {"value": "tenant"}, "artifactId": {"value": "artifact-1"}}
             data = json.dumps({"isSuccess": True, "publication": {"record": item}}).encode()
+        elif self.command == "POST" and path == route("start"):
+            data = json.dumps({"isSuccess": True, "state": "simulated",
+                               "authorizationUrl": "https://accounts.google.com/o/oauth2/v2/auth"}).encode()
+        elif self.command == "GET" and path == route("connections"):
+            data = json.dumps({"capturedAtUtc": "2026-11-18T12:00:00Z",
+                               "connections": [{"connectionId": "conn-2", "providerId": "google-drive"}]}).encode()
+        elif self.command == "POST" and path == route("browse"):
+            request = json.loads(body)
+            if request["connectionId"] != "conn-2" or request["location"] != {"locationKind": "shared_with_me"}:
+                raise AssertionError("unexpected browse scope")
+            data = json.dumps({"connectionId": "conn-2", "isSuccess": True,
+                               "result": {"isSuccess": True, "collections": [{"collectionRef": "folder-2"}],
+                                          "assets": []}}).encode()
+        elif self.command == "POST" and path == route("materialize"):
+            if json.loads(body) != {"relativeOutputPath": "output/fixture.iso", "purpose": "diagnostic"}:
+                raise AssertionError("unexpected materialization request")
+            reply = {"artifactId": doc["artifactId"], "sha256": doc["contentSha256"].upper(),
+                     "sizeBytes": doc["sizeBytes"], "reasonCode": "media_artifact_integrity_verified"}
+            if mode == "materialize-denied":
+                status = 403
+                reply = {"errorCode": "media_artifact_caller_unavailable", "detail": "private-detail"}
+            elif mode == "materialize-wrong-file":
+                reply["sha256"] = "0" * 64
+            data = json.dumps(reply).encode()
         elif self.command == "GET" and path == route("inspect"):
             if srv.calls.count(path) == 2:
                 if mode == "changed":
@@ -553,6 +577,31 @@ class DriveReadTransport(unittest.TestCase):
         cookie.update({"Origin": "http://" + host, "X-Drive-CSRF": request(path="/session")["csrf"]})
         return request, server, owner
 
+    def test_server_materialization_checks_selected_source_without_opening_or_retrying(self):
+        post, _, _ = self.read_bridge("normal")
+        payload = {**self.target, "relativeOutputPath": "output/fixture.iso", "purpose": "diagnostic"}
+        receipt = self.client._source_receipts["artifact-1"]
+        for index, (mode, reasons) in enumerate((
+            ("normal", []), ("materialize-wrong-file", ["engine_verified_read_source_changed"]),
+            ("materialize-denied", ["media_artifact_caller_unavailable"]),
+        ), 1):
+            with self.subTest(mode=mode):
+                self.srv.mode = mode
+                result = post("materialize", payload)
+                self.assertEqual(self.srv.calls, [route("materialize")] * index)
+                self.assertIs(self.client._source_receipts["artifact-1"], receipt)
+                self.assertNotIn("private", json.dumps(result))
+                self.assertNotIn("fixture", json.dumps(result))
+                self.assertIs(result["isSuccess"], not reasons)
+                self.assertEqual(result["reasonCodes"], reasons)
+                if reasons:
+                    self.assertNotIn("artifactId", result)
+                    self.assertNotIn("contentSha256", result)
+                else:
+                    self.assertEqual(result, {"action": "materialize", "isSuccess": True, "reasonCodes": [],
+                        "httpStatus": 200, "artifactId": "artifact-1", "contentSha256": receipt.digest,
+                        "sizeBytes": str(len(PAYLOAD)), "materialized": True, "openVerified": False})
+
     def begin_ui_read(self, mode):
         post, server, owner = self.read_bridge(mode)
         started = post("verifiedReadBegin", self.target)
@@ -750,6 +799,36 @@ class DriveReadTransport(unittest.TestCase):
         post("verifiedReadCancel", handle, status=404)
         self.assertTrue(self.wait_ui_read(post, {"readId": new})["isSuccess"])
 
+    def test_browser_switch_after_abandoned_read_forgets_old_result_and_receipts(self):
+        post, ticket, server, _ = self.begin_ui_read("progress")
+        self.wait_ui_read(post, ticket, terminal=False)
+        worker = server.current_read.worker
+        self.assertIs(post(path="/session")["readBusy"], True)
+        for action in ("start", "connections"):
+            self.assertEqual(post(action, {}, status=409)["reasonCodes"], ["engine_read_in_progress"])
+        # No progress query collects the terminal payload after selection changes.
+        post("verifiedReadCancel", ticket)
+        self.srv.advance.set()
+        worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.assertIs(post(path="/session")["readBusy"], False)
+        self.assertTrue(post("start", {})["isSuccess"])
+        post("verifiedReadProgress", ticket, status=404)
+        self.assertFalse(self.client._source_receipts or self.client._artifact_ids or self.client._selection_refs)
+        # The local peer now returns only the second synthetic connection.
+        connections = post("connections", {})["connections"]
+        self.assertEqual([row["connectionId"] for row in connections], ["conn-2"])
+        location = {"locationKind": "shared_with_me"}
+        self.assertFalse(post("browse", {**location, "connectionId": "conn-1"})["isSuccess"])
+        page = post("browse", {**location, "connectionId": "conn-2"})
+        self.assertTrue(page["isSuccess"])
+        self.assertEqual(page["collections"][0]["collectionRef"], "folder-2")
+        rebound = {**self.target, "connectionId": "conn-2"}
+        current = post("verifiedReadBegin", rebound)
+        self.assert_refused(self.wait_ui_read(post, {"readId": current["readId"]}))
+        self.assertEqual(self.srv.calls, [route(action) for action in
+                         ("inspect", "verifiedRead", "start", "connections", "browse")])
+
     def test_browser_progress_waits_for_post_read_source_check(self):
         post, handle, _, _ = self.begin_ui_read("progress")
         self.wait_ui_read(post, handle, terminal=False)
@@ -860,6 +939,12 @@ class DriveReadTransport(unittest.TestCase):
 
     def test_browser_idle_worker_keeps_ownership_until_actual_exit(self):
         post, server, _ = self.read_bridge("normal")
+        def assert_busy(expected):
+            session = post(path="/session")
+            self.assertEqual(set(session), {"csrf", "readBusy"})
+            self.assertIs(session["readBusy"], expected)
+
+        assert_busy(False)
         done, release = threading.Event(), threading.Event()
         original = self.client.execute
 
@@ -876,9 +961,13 @@ class DriveReadTransport(unittest.TestCase):
             try:
                 self.assertTrue(done.wait(1))
                 self.assertIsNone(self.client._active_read)
+                last_seen = server.current_read.last_seen
+                assert_busy(True)
+                self.assertEqual(server.current_read.last_seen, last_seen)
                 server.read_idle_seconds = 0.02
                 time.sleep(0.06)
                 self.assertTrue(worker.is_alive())
+                assert_busy(True)
                 self.assertEqual(post("verifiedReadProgress", ticket), {"state": "stopping"})
                 post("verifiedReadBegin", self.target, status=409)
                 post("verifiedReadProgress", {"readId": "0" * 32}, status=404)
@@ -887,6 +976,7 @@ class DriveReadTransport(unittest.TestCase):
                 release.set()
             worker.join(1)
             self.assertFalse(worker.is_alive())
+            assert_busy(False)
             ended = post("verifiedReadProgress", ticket)
             self.assertEqual(ended, {"state": "closed", "result": {"action": "verifiedRead",
                              "isSuccess": False, "reasonCodes": ["verified_read_expired"]}})

@@ -50,6 +50,11 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    permanent delete additionally requires the fixed UI confirmation. The UI never auto-acquires,
    opens bytes, or falls back to the legacy public import path. Provider resource keys, raw refs,
    local paths and content are removed from the browser projection.
+   **Materialize verified artifact** asks Engine to copy the file under its approved output
+   root. The tester checks the returned artifact ID, SHA-256, byte count and integrity verdict.
+   It compares the content with the acquisition receipt when available and refuses a pending
+   acquisition. A manually entered ID stays unbound. A successful copy proves neither application
+   access nor opening. If a reply is lost, check the destination before requesting another copy.
 6. Prepare and explicitly submit browse/acquire graphs using Engine-issued invocation handles.
    When a browse graph returns another page, choose **Prepare next browse page** and then
    **Submit prepared graph**. Each page requires a fresh ticket. Direct browsing and graph
@@ -357,6 +362,11 @@ add no Engine endpoint or compliance event.
   The bridge returns a terminal result once. It forgets an undelivered result when a later command
   can change accounts. A lost terminal reply or unknown ticket leaves closure unconfirmed. A new read
   cannot prove the old one closed.
+- Switching accounts or changing the source discards the previous ticket. If the worker might
+  still be running, choose **Check cleanup**. The local session reports only whether the worker
+  is busy alongside the existing session safeguard. This check does not fetch an earlier result
+  or extend the idle deadline. Wait for the controls to unlock, then choose the next action.
+  A free worker slot leaves the previous operation's outcome unknown. The tester never replays it.
 - Cancellation covers name lookup, TCP connection, TLS negotiation, headers and body transfer.
   Numeric Engine addresses skip lookup. For a hostname the read worker starts an isolated Python
   resolver with only the host and port on its input pipe, then waits for it to exit before freeing

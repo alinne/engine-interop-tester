@@ -342,6 +342,27 @@ async function checkCannotContinue() {
       assert.equal(element('next-page').hidden, true);
       await checkCannotContinue();
       break;
+    case 'materialize-typed':
+    case 'materialize-spoof': {
+      const id = 'manual-id';
+      element('artifact-id').value = id;
+      const ack = {action:'materialize', isSuccess:true, reasonCodes:[], httpStatus:200, artifactId:id,
+        contentSha256:'b'.repeat(64), sizeBytes:'9223372036854775807', materialized:true, openVerified:false};
+      const valid = process.argv[2] === 'materialize-typed';
+      if (!valid) Object.assign(ack, {artifactId:'other', relativeOutputPath:'private'});
+      await click('materialize', ack);
+      assert.equal(result().isSuccess, valid);
+      assert.equal(element('artifact-id').value, id);
+      assert.equal(element('iso-catalog').disabled, true);
+      assert.ok(!element('result').textContent.includes('private'));
+      if (valid) assert.match(element('status').textContent, /9223372036854775807 bytes/);
+      await click('verify', {isSuccess:false, reasonCodes:['fixture']});
+      assert.equal(requests.at(-1).artifactId, id);
+      assert.ok(!requests.at(-1).retainedArtifactId);
+      break;
+    }
+    case 'graph-materialize':
+    case 'graph-materialize-mismatch':
     case 'graph-frame':
     case 'graph-bad-digest':
     case 'graph-bad-size':
@@ -372,6 +393,16 @@ async function checkCannotContinue() {
       assert.equal(result().sourceBinding, 'graphContent');
       assert.equal(element('iso-catalog').disabled, false);
       assert.equal(element('iso-frame').disabled, false);
+      if (process.argv[2].startsWith('graph-materialize')) {
+        const valid = process.argv[2] === 'graph-materialize';
+        await click('materialize', {action:'materialize', isSuccess:true, reasonCodes:[], httpStatus:200,
+          artifactId:id, contentSha256:'b'.repeat(64), sizeBytes:valid ? '13' : '14', materialized:true, openVerified:false});
+        assert.equal(result().isSuccess, valid);
+        assert.equal(element('iso-frame').disabled, !valid);
+        assert.equal(element('iso-catalog').disabled, !valid);
+        assert.equal(element('artifact-id').value, id);
+        break;
+      }
       if (process.argv[2].startsWith('graph-catalog-')) {
         const response = {action:'dicomCatalog', isSuccess:true, reasonCodes:[], reportedMetadataComplete:true,
           inventoryEntryCount:2, memberCount:1, instanceCount:1, studyCount:1, openVerified:false,
@@ -426,7 +457,7 @@ async function checkCannotContinue() {
         process.argv[2] === 'frame-invalid' ? {isSuccess: true, pixels: 'private'} :
         {action: 'dicomFrame', isSuccess: true, reasonCodes: [], sourceBinding: 'publicationRevision',
          frameDeliveryVerified: true, diagnosticOnly: true, openVerified: false, displayVerified: false};
-      replies.push({state: 'closed', result: resultData});
+      if (process.argv[2] !== 'frame-late') replies.push({state: 'closed', result: resultData});
       const pending = element('iso-frame').click();
       if (process.argv[2] === 'frame-late') {
         element('connection').value = 'second';
@@ -441,14 +472,16 @@ async function checkCannotContinue() {
       assert.equal(requestedActions[count], 'dicomFrameBegin');
       assert.deepEqual(requests[count], {connectionId: 'first', retainedArtifactId: 'acquired-id'});
       assert.deepEqual(requests.at(-1), handle);
-      assert.equal(requestedActions.at(-1), 'verifiedReadProgress');
+      const switched = process.argv[2] === 'frame-late';
+      assert.equal(requestedActions.at(-1), switched ? 'verifiedReadCancel' : 'verifiedReadProgress');
       assert.equal(requestedActions.filter(x => x === 'verifiedReadCancel').length, stop ? 1 : 0);
-      assert.equal(element('cancel-read').hidden, true);
+      assert.equal(element('cancel-read').hidden, !switched);
       assert.ok(!element('result').textContent.includes(handle.readId));
       if (process.argv[2] === 'frame-cancel') {
         assert.deepEqual(result().reasonCodes, ['engine_verified_read_cancelled']);
       } else if (process.argv[2] === 'frame-late') {
         assert.equal(element('iso-frame').disabled, true);
+        assert.equal(element('cancel-read').textContent, 'Check cleanup');
         assert.ok(!element('result').textContent.includes('frameDeliveryVerified'));
       } else if (process.argv[2] === 'frame-invalid') {
         assert.equal(result().isSuccess, false);
@@ -527,6 +560,7 @@ async function checkCannotContinue() {
                          "stale-same-account", "graph-submit", "graph-watch-precision", "invalid-json", "http-error", "invalid-token",
                          "overlong-token", "conflicting-token", "missing-token", "terminal-error", "failed-acquire",
                          "catalog", "catalog-late", "catalog-manual", "frame", "frame-late", "frame-invalid", "frame-cancel",
+                         "materialize-typed", "materialize-spoof", "graph-materialize", "graph-materialize-mismatch",
                          "graph-frame", "graph-frame-mismatch", "graph-frame-retry",
                          "graph-bad-digest", "graph-bad-size", "graph-catalog-extra", "graph-catalog-binding",
                          "graph-pages", "graph-reset", "graph-error", "graph-cycle", "graph-edited",
@@ -966,11 +1000,17 @@ function element(id) {
 const ticket = '1'.repeat(32);
 const calls = [];
 const scripts = [];
+const sessions = [{csrf:'test', readBusy:false}];
 const ctx = vm.createContext({
   document: {getElementById: element, querySelectorAll: sel => sel.includes("button") ? [...elements.values()] : []},
   Option: function() {}, URL, AbortSignal, setTimeout, clearTimeout,
   async fetch(url, options) {
-    if (url === '/session') return {ok:true, json:async () => ({csrf:'test'})};
+    if (url === '/session') {
+      assert.equal(options.body, undefined);
+      const reply = sessions.shift();
+      if (reply instanceof Error) throw reply;
+      return {ok:true, json:async () => reply};
+    }
     const {action, payload} = JSON.parse(options.body);
     assert.equal(url, '/action');
     assert.equal(options.headers['X-Drive-CSRF'], 'test');
@@ -1038,6 +1078,8 @@ async function check() {
   await element('verified-read').click();
   assert.equal(element('status').dataset.failed, 'true');
   assert.equal(calls.at(-1), 'verifiedReadCancel');
+  sessions.push({csrf:'test',readBusy:false});
+  await cancel.click();
   // A lost poll can be recovered only through the original ticket.
   calls.length = 0;
   const lost = () => { throw new Error("lost"); };
@@ -1056,9 +1098,11 @@ async function check() {
   assert.match(element('result').textContent, /verified_read_expired/);
   // A lost stop acknowledgement is not authority to issue another stop
   // when someone later asks only to observe the original ticket.
-  scripts.push(start, lost, lost, lost, lost);
+  calls.length = 0;
+  scripts.push(start, lost, lost, lost);
   await element('verified-read').click();
   assert.equal(cancel.textContent, "Check read status");
+  assert.equal(calls.filter(c => c === "verifiedReadCancel").length, 1);
   const beforeStatus = calls.length;
   scripts.push(lost, () => terminal({isSuccess:false,reasonCodes:["verified_read_expired"]}));
   await cancel.click();
@@ -1068,10 +1112,13 @@ async function check() {
   await element('verified-read').click();
   assert.equal(cancel.hidden, false);
   element("artifact-id").input();
-  assert.equal(cancel.hidden, true);
+  assert.equal(cancel.textContent, "Check cleanup");
+  assert.equal(cancel.hidden, false);
   const n = calls.length;
+  sessions.push({csrf:'test', readBusy:false});
   await cancel.click();
   assert.equal(calls.length, n);
+  assert.equal(cancel.hidden, true);
   scripts.push(start, () => {
     element('connection').value='owner-B';
     element('connection').change();
@@ -1081,6 +1128,61 @@ async function check() {
   assert.equal(element('result').textContent, 'No current result.');
   assert.equal(element('read-progress').textContent, '');
   assert.equal(cancel.hidden, true);
+  // Lose the stop reply while switching accounts. Never poll the old ticket
+  // for a terminal result, reissue the stop, or replay the new user's action.
+  element('artifact-id').value = 'previous';
+  calls.length = 0;
+  scripts.push(start, () => {
+    element('connection').value='owner-C';
+    element('connection').change();
+    return {state:'pending', bytesRead:1, totalBytes:42};
+  }, lost);
+  await element('verified-read').click();
+  assert.deepEqual(calls, ['verifiedReadBegin','verifiedReadProgress','verifiedReadCancel']);
+  assert.equal(element('result').textContent, 'No current result.');
+  assert.equal(element('artifact-id').value, '');
+  assert.equal(cancel.textContent, 'Check cleanup');
+  assert.equal(cancel.disabled, false);
+  assert.match(element('read-progress').textContent, /cleanup/i);
+  for (const state of [{csrf:'test',readBusy:true}, new Error('offline'),
+                       {csrf:'other',readBusy:false}, {csrf:'test'}, {csrf:'test',readBusy:0}]) {
+    sessions.push(state);
+    await cancel.click();
+    assert.equal(element('verified-read').disabled, true);
+    assert.equal(cancel.hidden, false);
+    assert.equal(cancel.disabled, false);
+    await ctx.run('connections');
+    assert.equal(calls.length, 3);
+  }
+  sessions.push({csrf:'test', readBusy:false});
+  await cancel.click();
+  assert.equal(calls.length, 3);
+  assert.equal(element('verified-read').disabled, false);
+  assert.equal(cancel.hidden, true);
+  assert.equal(element('read-progress').textContent, '');
+  assert.equal(element('result').textContent, 'No current result.');
+  // A lost begin reply leaves no recoverable ticket. A reload can observe
+  // the busy worker without requesting the previous account's result.
+  element('artifact-id').value = 'fresh';
+  scripts.push(lost);
+  await element('verified-read').click();
+  assert.equal(cancel.textContent, 'Check cleanup');
+  assert.equal(element('verified-read').disabled, true);
+  assert.equal(calls.length, 4);
+  sessions.push({csrf:'test', readBusy:true});
+  const reloaded = vm.createContext({document:ctx.document, Option:ctx.Option, fetch:ctx.fetch, URL, AbortSignal, setTimeout});
+  vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), reloaded);
+  await wait();
+  assert.equal(cancel.hidden, false);
+  assert.equal(cancel.textContent, 'Check cleanup');
+  await reloaded.run('connections');
+  assert.equal(calls.length, 4);
+  sessions.push({csrf:'test', readBusy:false});
+  await cancel.click();
+  assert.equal(element('verified-read').disabled, false);
+  assert.equal(cancel.hidden, true);
+  assert.equal(calls.length, 4);
+  assert.equal(sessions.length, 0);
   assert.equal(scripts.length,0);
 }
 check().catch(error => { console.error(error); process.exitCode = 1; });

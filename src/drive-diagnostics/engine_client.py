@@ -701,6 +701,8 @@ class DriveClient:
             if stopped:
                 return {"action": action, "isSuccess": False, "reasonCodes": [stopped]}
             return result
+        if action == "materialize":
+            return self._materialize(operation, route_body, request_body, payload, epoch)
         chain = None
         if action in {"browse", "graphPrepareBrowse"}:
             # Consume before dispatch. A response failure or lost graph prepare
@@ -786,8 +788,6 @@ class DriveClient:
         elif action in {"release", "delete"} and result.get("isSuccess"):
             if not self._retire_artifact(route_body["__routeArtifactId"], epoch):
                 return {"action": action, "isSuccess": False, "reasonCodes": ["engine_verified_read_source_changed"]}
-        elif action == "materialize" and result.get("isSuccess"):
-            self._remember_artifacts(result, selected_connection)
         elif action in {"graphPrepareBrowse", "graphPrepareAcquire"} and result.get("isSuccess"):
             self._remember_graph_prepare(action, result, body)
             if action == "graphPrepareBrowse" and "browse" in self._graph_bindings:
@@ -1271,6 +1271,8 @@ class DriveClient:
         explicit_artifact_id = payload.get("artifactId") if retained_artifact_id is None else None
         artifact_id = retained_artifact_id or explicit_artifact_id
         if action in {"inspect", "verifiedRead", "verify", "materialize", "release", "delete"}:
+            if "retainedArtifactId" in payload and "artifactId" in payload:
+                raise DriveClientError("artifact_id_invalid")
             if not isinstance(artifact_id, str) or not _valid_opaque_artifact_id(artifact_id):
                 raise DriveClientError("artifact_id_invalid")
             # Explicit artifactId is the reload path and is authorized by the
@@ -2333,26 +2335,57 @@ class DriveClient:
         self._artifact_ids.setdefault(receipt.connection, set()).add(artifact_id)
         return True
 
-    def _remember_artifacts(self, result: Mapping[str, Any], connection_id: str | None) -> None:
-        if not isinstance(connection_id, str):
-            return
-        refs = self._artifact_ids.setdefault(connection_id, set())
-        for key in ("retainedArtifactId", "artifactId"):
-            value = result.get(key)
-            if isinstance(value, str):
-                refs.add(value)
-        for item in result.get("artifacts", []) if isinstance(result.get("artifacts"), list) else []:
-            if isinstance(item, Mapping):
-                value = item.get("retainedArtifactId") or item.get("artifactId")
-                if isinstance(value, str):
-                    refs.add(value)
-        publication = result.get("publication")
-        if isinstance(publication, Mapping):
-            value = publication.get("artifactId")
-            if isinstance(value, Mapping):
-                value = value.get("value")
-            if isinstance(value, str):
-                refs.add(value)
+    def _materialize(self, operation: Mapping[str, str], route: Mapping[str, Any],
+                     body: Mapping[str, Any], supplied: Mapping[str, Any], epoch: int) -> dict[str, Any]:
+        """A server copy acknowledges content. It cannot create a connection or an opening receipt."""
+        artifact = route["__routeArtifactId"]
+
+        def failure(reason: str) -> dict[str, Any]:
+            return {"action": "materialize", "isSuccess": False, "reasonCodes": [reason]}
+
+        with self._read_lock:
+            if epoch != self._binding_epoch:
+                return failure("connection_binding_changed")
+            source = self._source_receipts.get(artifact)
+            if (artifact in self._pending_receipts
+                    or "retainedArtifactId" in supplied and source is None):
+                return failure("engine_verified_read_receipt_required")
+            if source is not None and supplied.get("connectionId") not in (None, "", source.connection):
+                raise DriveClientError("unknown_artifact_reference")
+
+        accepted = False
+        try:
+            reply = self._request(operation["method"], self._path(operation["path"], "materialize", route),
+                                  query={}, body=body, expect_binary=False)
+            with self._read_lock:
+                if (epoch != self._binding_epoch or self._source_receipts.get(artifact) is not source
+                        or artifact in self._pending_receipts):
+                    return failure("engine_verified_read_source_changed")
+                status = reply.get("httpStatus")
+                if type(status) is int and 400 <= status <= 599 and reply.get("isSuccess") is False:
+                    # The transport already removed the ProblemDetails payload.
+                    reasons = _reason_codes(reply.get("reasonCodes"))
+                    reason = reasons[0] if len(reasons) == 1 and reasons[0] in _PUBLIC_HTTP_TRANSPORT_REASON_CODES else "engine_http_error"
+                    return {**failure(reason), "httpStatus": status}
+                # MediaArtifactMaterializeRouteResponse has exactly four
+                # public fields. Neither a path nor a success flag belongs here.
+                digest, size = reply.get("sha256"), reply.get("sizeBytes")
+                if (type(status) is not int or status != 200
+                        or set(reply) != {"httpStatus", "artifactId", "sha256", "sizeBytes", "reasonCode"}
+                        or reply["artifactId"] != artifact or reply["reasonCode"] != "media_artifact_integrity_verified"
+                        or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)
+                        or type(size) is not int or not 0 <= size < 1 << 63):
+                    return failure("engine_response_invalid")
+                if source is not None and (digest.lower() != source.digest or size != source.size):
+                    return failure("engine_verified_read_source_changed")
+                accepted = True
+                return {"action": "materialize", "isSuccess": True, "reasonCodes": [], "httpStatus": status,
+                        "artifactId": artifact, "contentSha256": digest.lower(), "sizeBytes": str(size),
+                        "materialized": True, "openVerified": False}
+        finally:
+            with self._read_lock:
+                if not accepted and source is not None and self._verified_graph_source is source:
+                    self._verified_graph_source = None
 
     @staticmethod
     def _validate_authorization_url(value: Any) -> None:

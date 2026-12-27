@@ -1489,6 +1489,94 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         self.assertEqual("/engine/v1/media/artifacts/artifact-1:verify", request.call_args.args[1])
         self.assertEqual({"purpose": "diagnostic"}, request.call_args.kwargs["body"])
 
+    def test_materialize_requires_engine_acknowledgement_and_never_promotes_a_typed_id(self):
+        client = self._catalog_client()
+        payload = {"artifactId": "artifact-1", "purpose": "diagnostic", "relativeOutputPath": "output/synthetic.iso"}
+        reply = {"httpStatus": 200, "artifactId": "artifact-1", "sha256": "A" * 64,
+                 "sizeBytes": (1 << 63) - 1, "reasonCode": "media_artifact_integrity_verified"}
+        with mock.patch.object(client, "_request", return_value=reply):
+            result = client.execute("materialize", payload)
+        self.assertTrue(result["isSuccess"])
+        self.assertEqual(str((1 << 63) - 1), result["sizeBytes"])
+        self.assertEqual("a" * 64, result["contentSha256"])
+        self.assertFalse(result["openVerified"])
+        self.assertFalse(client._artifact_ids or client._source_receipts or client._verified_graph_source)
+
+    def test_materialize_rejects_ambiguous_success_and_private_fields(self):
+        client = self._catalog_client()
+        payload = {"artifactId": "artifact-1", "purpose": "diagnostic", "relativeOutputPath": "output/synthetic.iso"}
+        reply = {"httpStatus": 200, "artifactId": "artifact-1", "sha256": "a" * 64,
+                 "sizeBytes": 13, "reasonCode": "media_artifact_integrity_verified"}
+        bad = [{"isSuccess": True}, {"httpStatus": 200, "isSuccess": True, "artifactId": "artifact-2"}]
+        bad.extend({**reply, **fields} for fields in (
+            {"artifactId": "artifact-2"}, {"artifactId": {"value": "artifact-1"}},
+            {"httpStatus": 202}, {"httpStatus": 200.0}, {"httpStatus": 403, "isSuccess": True},
+            {"isSuccess": False}, {"reasonCode": "media_artifact_integrity_mismatch"},
+            {"sha256": "x" * 64}, {"sha256": None}, {"sizeBytes": False}, {"sizeBytes": -1},
+            {"sizeBytes": 13.0}, {"sizeBytes": 1 << 63}, {"relativeOutputPath": "private"},
+            {"retainedArtifactId": "artifact-2", "isSuccess": True}, {"items": [{"name": "private"}]},
+        ))
+        for index, response in enumerate(bad):
+            with self.subTest(case=index), mock.patch.object(client, "_request", return_value=response):
+                result = client.execute("materialize", payload)
+                self.assertFalse(result["isSuccess"])
+                self.assertEqual(["engine_response_invalid"], result["reasonCodes"])
+                self.assertFalse(set(result) - {"action", "isSuccess", "reasonCodes", "httpStatus"})
+
+    def test_materialize_pending_graph_cannot_dispatch_by_either_reference(self):
+        client = self._catalog_client()
+        client._connection_ids = {"conn-1"}
+        client._artifact_ids = {"conn-1": {"artifact-1"}}
+        client._pending_receipts["artifact-1"] = ("conn-1", "a" * 64)
+        for key in ("artifactId", "retainedArtifactId"):
+            with self.subTest(key=key), mock.patch.object(client, "_request") as request:
+                result = client.execute("materialize", {key: "artifact-1", "connectionId": "conn-1",
+                    "purpose": "diagnostic", "relativeOutputPath": "output/synthetic.iso"})
+                request.assert_not_called()
+                self.assertFalse(result["isSuccess"])
+                self.assertEqual(["engine_verified_read_receipt_required"], result["reasonCodes"])
+
+    def test_materialize_refuses_conflicting_targets_before_sending(self):
+        client = self._catalog_client()
+        client._connection_ids = {"conn-1", "conn-2"}
+        client._bind_source("artifact-1", module._SourceReceipt("conn-1", "a" * 64, 13, 5))
+        for target, reason in (
+            ({**self._catalog_target(), "artifactId": "artifact-2"}, "artifact_id_invalid"),
+            ({"connectionId": "conn-2", "artifactId": "artifact-1"}, "unknown_artifact_reference"),
+        ):
+            with self.subTest(reason=reason), mock.patch.object(client, "_request") as request:
+                with self.assertRaisesRegex(DriveClientError, reason):
+                    client.execute("materialize", {**target, "purpose": "diagnostic", "relativeOutputPath": "test.iso"})
+                request.assert_not_called()
+
+    def test_materialize_graph_pin_survives_and_rejects_length_and_late_replies(self):
+        for mode in ("match", "length", "refresh", "retired"):
+            client = self._catalog_client()
+            client._connection_ids = {"conn-1"}
+            source = module._SourceReceipt("conn-1", "a" * 64, 13, 5)
+            client._bind_source("artifact-1", source)
+            client._verified_graph_source = source
+            def reply(*args, **kwargs):
+                if mode == "refresh":
+                    client._clear_connection_bindings()
+                    client._connection_ids = {"conn-1"}
+                elif mode == "retired":
+                    client._retire_artifact("artifact-1", client._binding_epoch)
+                return {"httpStatus": 200, "artifactId": "artifact-1", "sha256": "a" * 64,
+                        "sizeBytes": 14 if mode == "length" else 13, "reasonCode": "media_artifact_integrity_verified"}
+            with self.subTest(mode=mode), mock.patch.object(client, "_request", side_effect=reply):
+                result = client.execute("materialize", {**self._catalog_target(), "purpose": "diagnostic",
+                                                       "relativeOutputPath": "output/synthetic.iso"})
+                self.assertIs(result["isSuccess"], mode == "match")
+                if mode == "match":
+                    self.assertIs(source, client._verified_graph_source)
+                else:
+                    self.assertTrue(result["reasonCodes"])
+                    self.assertNotIn("artifactId", result)
+                    self.assertIsNone(client._verified_graph_source)
+                if mode in ("refresh", "retired"):
+                    self.assertFalse(client._source_receipts)
+
     def test_verify_projects_published_consumer_result_instead_of_optimistic_success(self):
         self.client._artifact_ids = {"conn-1": {"artifact-1"}}
         response = {
