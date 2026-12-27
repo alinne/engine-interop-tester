@@ -32,40 +32,178 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
 2. Start Engine-owned authorization, follow the validated Google consent link, return here and check
    the Engine-owned callback result. A fixed loopback return relays the callback to Engine;
    this app performs no provider token exchange.
-3. Load the owner's operational Google Drive connections. A callback's connected record alone is not
-   treated as proof that the operational connection registry is ready.
+3. Choose **Check sign-in result** in the tab where sign-in started. The tester checks the current
+   authorization attempt and owner, then loads a fresh list of operational Drive connections.
+   **Just signed in** marks the one matching ID when Engine reports it ready with configured
+   Google OAuth credentials. If the match is missing or ambiguous, the selection stays blank.
+   Check the result again once Engine is ready. **Refresh connections** loads saved choices
+   without selecting one. Only ready connections for the exact configured owner appear.
+   The tester keeps the consent URL and OAuth state out of the diagnostic panel.
+   To change accounts, finish any pending read or status check and choose **Sign out of tester**.
+   This clears the current tab and the loopback tester’s shared account bindings, including
+   the consent attempt and any unread result. Close other tester tabs first because they can
+   still display earlier results. If confirmation is lost, retry sign-out before continuing.
+   Google stays signed in. Engine keeps its credentials, saved connections, retained files
+   and running jobs. Use **Sign in with Google** to choose the next account, then check the
+   result and browse again. **Revoke selected connection** remains a separate provider action.
 4. Select a connection and browse My Drive, Shared with me, Shared drives, or a selected shared-drive
    folder through the optional canonical browse projection. Continuation cursors are sent back only
-   with the same connection and view. The legacy folder/file routes remain available for comparison.
+   with the same connection, location, page size and browse mode. The tester rejects repeated
+   cursors and tracks at most 128 distinct continuation tokens per listing. Refreshing the
+   connections clears the page and ticket bindings, even if you select the same account again.
+   Direct browsing and graph preparation accept a folder or shared drive only after a
+   successful browse for that connection returned the matching handle and location type.
+   Each folder or shared drive in the page must have a `collectionId` and an explicit
+   `kind` of `folder` or `shared_drive`. One malformed row invalidates the page and its
+   cursor. A legacy folder list alone cannot supply a browse handle. Engine checks
+   that the selection is still valid and that the account still has access.
+   **Back one level** opens the first page of the previous location with a fresh
+   metadata request, including after a graph browse. It follows the route you took
+   through shortcuts. It never replays a graph or a page cursor. Submit any prepared
+   graph first. The tab remembers up to 128 locations and shows an ellipsis when
+   earlier entries fall off. **Browse selected view** returns to the root. Changing
+   accounts or views clears the path, as does a refusal from Engine. If a network
+   interruption prevents the return, choose **Back one level** again to retry.
+   Switching connections, refreshing the list, starting or checking sign-in, and successful
+   revocation also reset the file name, subject IDs, purposes, retention settings, output path,
+   and action keys to their page defaults. Byte and time limits stay as entered. Browsing a
+   different location on the same connection keeps the publication draft.
+   The legacy folder/file routes remain available for comparison. Each folder list keeps
+   the connection that requested it, even when two replies arrive out of order. The tester
+   rejects incomplete search results and conflicting page identities before saving file
+   choices or continuation tokens.
+   A late reply after an account refresh cannot add or remove references in the new session,
+   even when the same connection ID appears again. If an acquisition or revocation was in
+   progress, check its outcome in Engine before retrying. Discarding the reply locally
+   does not undo the operation.
+   A partial HTTP response cannot confirm consent, supply a page, or prove acquisition.
+   The tester rejects range replies, ambiguous framing and responses shorter than their
+   declared length, even if the received text looks complete. If the consent callback
+   was interrupted, check sign-in status before starting a new attempt.
 5. Select one ISO/DICOM candidate and explicitly acquire it through the retained-source operation,
    then inspect, verify, materialize, tombstone, or permanently delete the returned opaque artifact
    reference when those optional routes are projected. After a reload, the retained-artifact ID
    field can be used to request the same lifecycle operations; the client validates the opaque ID
    before constructing a route, and Engine checks access against the authenticated owner scope.
-   The selected Drive connection is the browse/acquisition context, not a retained-artifact
-   authorization binding. Tombstone and delete require an explicit purpose and idempotency key;
+   Engine authorizes access. While a receipt is in memory, the tester also checks that
+   the selected connection matches the one that acquired the file. Re-entering the ID
+   cannot bypass that check.
+
+   **Inspect** compares the published size, SHA-256 and any known revision with the
+   receipt. **Verify** asks Engine to check integrity. Engine's acknowledgement omits
+   revision and content identity, so for a known receipt the tester also inspects the
+   source before and after that request. All three calls share one deadline and use
+   the same purpose. The two observations must match each other and the receipt.
+   These checks cannot establish an atomic read or open a file. Without a receipt,
+   Verify describes only the current Engine artifact. A pending graph must return
+   its retained handle before Verify can run. After a failed check, run **Verified
+   read** again before requesting an ISO catalog or frame.
+
+   Tombstone and delete require an explicit purpose and idempotency key;
    permanent delete additionally requires the fixed UI confirmation. The UI never auto-acquires,
    opens bytes, or falls back to the legacy public import path. Provider resource keys, raw refs,
    local paths and content are removed from the browser projection.
+   A direct acquisition can take the selected transfer time plus a short wait for the receipt.
+   **Cancel download request** closes the connection to Engine. This can interrupt the download,
+   but Engine may still publish the artifact. If the result
+   is uncertain, choose **Check wait status** when available and inspect the original artifact
+   in Engine before retrying. The acquisition graph offers a separate Engine cancellation operation.
+   **Materialize verified artifact** asks Engine to copy the file under its approved output
+   root. The tester checks the returned artifact ID, SHA-256, byte count and integrity verdict.
+   It compares the content with the acquisition receipt when available and refuses a pending
+   acquisition. A manually entered ID stays unbound. A successful copy proves neither application
+   access nor opening. If a reply is lost, check the destination before requesting another copy.
 6. Prepare and explicitly submit browse/acquire graphs using Engine-issued invocation handles.
-   Reconcile status, watch from an Engine cursor, request cancellation with an idempotency key, and
-   recover the opaque retained artifact descriptor from durable job status. After a reload, status
-   and watch accept only the explicitly entered scope and invocation handle; watch cursors are
-   scope-bound, bounded, and held only in process memory. A retry requires status reconciliation
-   and a fresh prepare; the tester never automatically resubmits an uncertain import. Sanitized
+   When a browse graph returns another page, choose **Prepare next browse page** and then
+   **Submit prepared graph**. Each page requires a fresh ticket. Direct browsing and graph
+   observation use separate cursors. Keep the displayed graph kind, scope and invocation
+   unchanged when submitting a prepared ticket. For acquisition, the selected file, artifact
+   ID, transfer limits and publication settings must still match. A second prepare leaves
+   the original ticket available. To discard an unsubmitted selection, refresh connections.
+   Refreshing does not cancel a running Engine job.
+   While an acquisition graph runs, enter a cancel idempotency key and choose **Request graph
+   cancellation**. The tester sends one request for the original connection, scope and invocation.
+   The browser waits up to five seconds for the acknowledgement. A timeout leaves the outcome
+   unknown. Even an acknowledgement only confirms the request. Use **Reconcile graph status**
+   or **Watch from cursor** to check the job before attempting another cancellation or using
+   the result. A late submission reply cannot make an acquisition available after a cancel request.
+   Recover the opaque retained artifact descriptor from durable job status. After a reload, status
+   and watch require the saved scope and invocation handle. A recovered handle permits
+   observation only, even with a connection selected. It cannot submit or cancel a job.
+   Watch uses the last position saved in the local tester. If the browser cannot represent
+   a job sequence exactly, the cursor field stays blank. Leave it blank and choose **Watch from cursor**.
+   After restarting the tester, use **Reconcile graph status** to recover the current position. A changed
+   starting cursor, root job, graph fingerprint or job identity cannot settle the import.
+   A retry requires status reconciliation and a fresh prepare. The tester never automatically
+   resubmits an uncertain import. Sanitized
    transport failures remain failures even when a host returns HTTP 200 with an unsuccessful
    semantic result. A successful response with a mismatched invocation or connection binding is
    rejected and cannot restore a retained artifact; an HTTP failure without an invocation binding
    preserves the original Engine reason instead of being rewritten as a local binding mismatch.
 7. Revoke a selected connection only after an explicit confirmation.
 
-The pinned committed Engine contract projects 23 operations, including graph prepare, submit,
-status, watch, cancel and retained-artifact access. Refresh the projection only from the reviewed
+The pinned Engine contract projects 25 operations, including graph prepare, submit, status,
+watch, cancel, retained-artifact access and the DICOM catalog and frame routes. The tester offers separate checks for ISO metadata counts and a single published frame.
+Refresh the projection only from the reviewed
 committed Engine source and keep its source commit and hashes together. An unavailable host
 capability remains `capability_unavailable`;
 projected routes do not prove runtime qualification. Verified reads are consumed server-side with
 bounded streaming and return only a byte count and SHA-256 hash. The diagnostic never renders medical content or
 implements ISO/DICOM parsing; those remain consumer application responsibilities.
+
+## Verify first ISO frame
+
+Use an authorized synthetic ISO over pinned HTTPS. The Engine broker chooses the
+`production` purpose for both medical routes. These requests accept no purpose override.
+The tester leaves it out of the publication defaults. Include it in the allowed purposes
+only when authorized. Keep `drive-diagnostics.inspect` for the separate source checks.
+
+Acquire directly for a publication revision, or prepare and submit the acquisition
+graph. For the graph, use Status or Watch to obtain the terminal content hash and byte
+count, then run **Verified read** on that retained item in the same connection. The
+tester compares both values with the full stream and checks the observed revision
+before and after reading. A successful result remains `graphContent`. The acquisition
+revision is unknown. A typed ID, a pending graph or inspection alone cannot enable
+these checks. After a failed check or cancelled read, verify the bytes again. After
+an account reset, start a fresh acquisition.
+
+The tester uses the selected Drive file's name and MIME type to guide the ISO
+controls. For a graph it remembers the hint for the submitted connection,
+invocation and artifact, even if you select another row before Status or Watch
+returns. A standalone DICOM can use **Verified read** to check its bytes.
+The tester cannot open a standalone DICOM yet.
+
+If the type is unclear, **I acquired an ISO** enables the two ISO checks only
+for the current bound source. This button sends no request. Neither the file
+name nor your confirmation proves the format. Engine validates the image when
+you request metadata or a frame. Changing the file or editing the artifact ID
+clears the binding. Typing the original ID back in cannot restore it.
+
+**Inspect ISO metadata** returns counts only. **Verify first ISO frame** starts a fresh
+catalog check and requests one frame through the projected Engine route. The broker must
+include the verified DICOM frame feature and the caller must have catalog and frame read
+access. The tester uses the configured Engine credential and never asks the browser for a
+member path, a hash, a generation or a revision. A denied request ends the check.
+
+The first verified DICOM instance in UTF-8 path order must be a Secondary Capture candidate
+with explicit VR little endian transfer syntax. A reported frame count other than one
+stops the check. If the count is absent, Engine decides whether it can deliver a single
+frame. There is no fallback to another member. The tester rechecks publication identity
+before the catalog, between requests and after delivery. The response must match the
+tenant, source, selected member, UIDs and fresh generation. The client checks the Gray8
+layout, canonical base64, byte count and SHA-256 under the 12 MiB wire and 8 MiB pixel
+limits. Both checks share the client's single read slot. Each action has one deadline of
+at most 30 seconds. Use **Cancel read** to stop a pending frame check. The browser
+uses a local ticket for progress, cancellation and recovery. The bridge reports closure
+only after the reader exits. Programmatic callers can pass the same read control.
+
+The browser gets a verdict only. The tester never writes the frame to disk or presents it.
+The in-memory check drops sample buffers after use. Python cannot guarantee secure erasure.
+A successful check confirms delivery of this frame only. Opening a standalone DICOM file,
+opening the selected original through an app session, and displaying an image each require
+separate evidence. Engine remains responsible for authorization, audit and decoding.
+Run the synthetic checks with
+`python3 -B -m unittest discover -s tests/drive-diagnostics -p 'test_frame_check.py'`.
 
 ## Catalog handoff boundary
 
@@ -178,6 +316,66 @@ Synthetic HTTP tests prove the harness only. They do not qualify Engine's provid
 Google account. Live proof still requires configured Google OAuth consent and personal/shared test
 locations, synthetic provider failure/recovery tests in Engine, and successful ISO/DICOM opening.
 
+## Prepare the eight Catalog workflows
+
+The project key is `engine-interop-tester`. The reviewed inputs in
+[`tests/drive-diagnostics/workflows`](../tests/drive-diagnostics/workflows) cover the seven
+schema-v1 node types in Engine PR #2035 at `d61717803d894956f5f61259d9e48f639fd4a0cc`
+and one two-node flow. A person chooses the item after Browse. The acquisition request
+comes from the authenticated selection boundary. The only graph edge connects
+`acquire.retained` to `verify.handle`. Standalone Verify accepts exactly one of
+`request` and `handle`, exercised by two separate imports. Keep the project declaration
+and raw inputs in tests until Engine has exported and reimported the portable files.
+
+Use the installed `linnaeus-node-workflow` skill in PowerShell 7.6 from the tester root.
+Obtain `$engineCommit`, `$assembly` and `$assemblySha256` from a trusted Engine build
+receipt for the reviewed registry with its matching dependencies. Recheck the schemas
+if the Engine commit changes. Set `$catalog` to a fresh approved staging directory with
+an empty `flows` directory. Set `$reports` to a separate, empty evidence directory.
+Use physical paths. The authoring tool verifies the assembly version and digest.
+
+```powershell
+$author = "$HOME/.codex/skills/linnaeus-node-workflow/scripts/author-graph.ps1"
+$fixtures = "tests/drive-diagnostics/workflows"
+$raw = "$fixtures/raw-drafts"
+$pins = @('-EngineCommit', $engineCommit, '-EngineGraphsAssembly', $assembly,
+          '-EngineGraphsSha256', $assemblySha256, '-Registry', 'built-in', '-RequireBoundInputs')
+$check = @('-I', '-B', 'tests/drive-diagnostics/check_workflow_reports.py', '--catalog', $catalog,
+           '--reports', $reports, '--engine-commit', $engineCommit,
+           '--engine-graphs-sha256', $assemblySha256)
+$project = Get-Content -Raw -LiteralPath "$fixtures/project.draft.json" | ConvertFrom-Json
+foreach ($flow in $project.flows.id) {
+    $inputs = "$raw/$flow.external-inputs.json"
+    $portable = "$catalog/flows/$flow.graphspec.json"
+    pwsh -NoProfile -File $author @pins -Origin authored -Graph "$raw/$flow.raw.graphspec.json" `
+        -ExternalInputs $inputs -Output $portable > "$reports/$flow.author.json"
+    if ($LASTEXITCODE -ne 0) { throw "Export failed for $flow" }
+    pwsh -NoProfile -File $author @pins -Origin import -Graph $portable `
+        -ExternalInputs $inputs > "$reports/$flow.import.json"
+    if ($LASTEXITCODE -ne 0) { throw "Import failed for $flow" }
+    if ($flow -eq 'retained-media-verify') {
+        pwsh -NoProfile -File $author @pins -Origin import -Graph $portable `
+            -ExternalInputs "$raw/$flow.handle-alternative.external-inputs.json" `
+            > "$reports/$flow.handle.import.json"
+        if ($LASTEXITCODE -ne 0) { throw "Verify handle import failed" }
+    }
+    python3 @check --flow $flow
+    if ($LASTEXITCODE -ne 0) { throw "Report mismatch for $flow" }
+}
+[IO.File]::Copy((Resolve-Path "$fixtures/project.draft.json").Path, "$catalog/project.json", $false)
+python3 @check
+if ($LASTEXITCODE -ne 0) { throw "Project or registry mismatch" }
+```
+
+Preserve the original report bytes and build receipt. The checker compares graph content,
+input and portable file digests, bindings, node rows and the shared registry projection.
+It cannot authenticate reports or establish Engine's canonical hashes independently.
+An individual flow check omits the project check. After the full set passes, review and
+commit only `catalog/project.json` and the eight unmodified `catalog/flows/<id>.graphspec.json`
+files from staging. Keep evidence outside the repo. An import proves wiring only.
+Runtime registration, provider fixtures, real execution and live Catalog readback each
+need separate receipts. These commands perform no acquisition, tombstone or deletion.
+
 ## Ownership and retention
 
 External Connections owns this consumer-only source slice and its isolated Engine readiness candidate
@@ -192,12 +390,17 @@ Source recovery is the named committed Git branch, not a disposable output direc
 
 ## Execution boundary
 
-This is a single-user local diagnostic, not an unattended production service. Python owns only
-presentation and bounded HTTP orchestration; it implements no media or performance-sensitive Engine
-path. Clock authority, scheduling and provider budgets remain Engine-owned; this client makes no LAN
-clock or WAN synchronization claim. GPU and NPU execution are not applicable. Each click makes at
-most one synchronous Engine request. JSON responses have a 10-second network timeout and a 1 MiB
-response ceiling. Verified binary reads require a declared length of at most 64 GiB, stream in
+This single-user local diagnostic handles presentation and bounded HTTP requests. Engine owns
+media processing, clock authority, scheduling and provider budgets. GPU and NPU execution are
+not applicable. The loopback bridge admits up to six sockets, each with five seconds to deliver
+one request. It serializes commands except for a matching cancellation during an acquisition
+graph submission. Both handlers must finish before a different command can run. Stopping the
+bridge interrupts local waits and joins the handlers. Check Engine separately for the job outcome.
+
+Ordinary JSON requests have a ten-second total deadline and a 1 MiB response ceiling. An inline
+graph acquisition can also use its declared transfer budget while waiting for response headers.
+Once headers arrive, the response body has at most ten seconds within that total deadline.
+Verified binary reads require a declared length of at most 64 GiB, stream in
 64 KiB chunks, and have a cooperative ten-minute total deadline. Short and overlong responses fail;
 bytes are hashed and discarded rather than accumulated. There are no background polls or automatic
 retries. The diagnostic never stores file bytes and has
@@ -278,3 +481,60 @@ It proves live retained download and complete consumer read; it does not establi
 qualification, ISO/DICOM parsing, or Vault integration. The run also exposed missing local retention
 policy configuration, a missing publication `storage` purpose, and consumer graph/verification
 projection issues, which must remain distinct from provider-download failures.
+
+## Local verified-read controls
+
+The [diagnostic action schema](../schemas/json/drive-diagnostics-action.v1.schema.json) covers the
+loopback UI. The existing Engine verified-read route still owns the byte stream. The local controls
+add no Engine endpoint or compliance event.
+
+- `acquireBegin` submits one direct acquisition. The bridge checks that the byte limit fits
+  an exact browser integer. The validated transfer budget is 1 to 3,600 seconds. The bridge
+  allows the transfer budget plus its control timeout for headers and bounds the reply body
+  separately within the remaining deadline. Engine supplies no live download count on this
+  route, so both counters remain zero and the browser shows **Waiting for Engine**.
+  A successful receipt exposes the matching artifact ID, SHA-256 and byte count. The exact
+  publication revision stays in the bridge. A lost poll can only repeat a status check.
+  **Check wait status** uses the original local ticket. Changing the selection or settings
+  discards recovery. If the terminal reply was lost, use **Check cleanup** to check the worker
+  and inspect the original artifact in Engine. The tester never resubmits the acquisition.
+- `verifiedReadBegin` takes a connection and one retained reference. After a reload, an explicitly
+  entered artifact ID can use an empty connection field. Its inspection alone cannot establish
+  which acquisition produced it.
+- `dicomFrameBegin` requires the original connection and a freshly acquired retained reference.
+  Progress counts frame response bytes only. A full count still requires a matching frame and
+  final source check.
+- The browser polls `verifiedReadProgress` with the short-lived read ID. Only that ID is accepted
+  for progress and cancellation. Keep it in memory. The reply shapes are in `$defs/readReply`.
+- `verifiedReadCancel` returns `stopping`. Wait for a `closed` result before treating a read as
+  finished. If a progress reply is lost, check the same read again before starting another action.
+  **Check read status** only polls the existing ticket, even if a stop acknowledgement was lost.
+  While the result is uncertain, other commands wait. A click on Browse, Open folder or Submit
+  leaves the original page location and prepared graph intact. After checking the result,
+  choose the next action again. The tester never queues those clicks for later.
+  The bridge returns a terminal result once. It forgets an undelivered result when a later command
+  can change accounts. A lost terminal reply or unknown ticket leaves closure unconfirmed. A new read
+  cannot prove the old one closed.
+- Switching accounts or changing the source discards the previous ticket. If the worker might
+  still be running, choose **Check cleanup**. The local session reports only whether the worker
+  is busy alongside the existing session safeguard. This check does not fetch an earlier result
+  or extend the idle deadline. Wait for the controls to unlock, then choose the next action.
+  A free worker slot leaves the previous operation's outcome unknown. The tester never replays it.
+- Cancellation covers name lookup, TCP connection, TLS negotiation, headers and body transfer.
+  Numeric Engine addresses skip lookup. For a hostname the read worker starts an isolated Python
+  resolver with only the host and port on its input pipe, then waits for it to exit before freeing
+  the read slot. All candidate addresses share the connection timeout. Certificate and hostname
+  validation and the configured pin still precede any authenticated request. The tester uses
+  CPython's per-connection `http.client` hook `_create_connection`. Controlled reads fail
+  before dialing if that hook is unavailable. Run the transport suite on interpreter upgrades.
+- After Engine confirms a tombstone or deletion for this artifact, the tester forgets its retained
+  binding and any matching pending acquisition. A tombstone leaves the ID visible for explicit
+  deletion. A successful deletion clears the matching field. A failed or mismatched reply does
+  not authorize a change to the binding.
+- A verified read checks the binding, byte count and hash. Revisions cross the browser boundary as
+  positive decimal text from 1 through 9223372036854775807. ISO or DICOM opening needs its own
+  reader result. A DICOM catalog describes metadata.
+
+The schema covers message shapes. The bridge checks byte budgets, ticket ownership and lifetime.
+The browser checks source correspondence, revision range and progress across replies. The diagnostic
+verification script runs the request and reply fixtures alongside the server and browser tests.

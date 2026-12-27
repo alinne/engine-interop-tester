@@ -1,0 +1,144 @@
+"""Compare selected author-graph.ps1 results with the reviewed Drive inputs.
+
+Read-only consumer check. Only Engine can export a portable graph, resolve its
+schema or validate executable wiring. Reports must come from trusted runs.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+
+FIXTURES = Path(__file__).resolve().parent / "workflows"
+RAW = FIXTURES / "raw-drafts"
+VERIFY = "retained-media-verify"
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def match(actual, expected, field):
+    # Python equality alone accepts 1 for true and 1.0 for schema version 1.
+    require(json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True), field)
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs), "duplicate property")
+    return obj
+
+
+def invalid_number(_):
+    raise ValueError("unexpected number")
+
+
+def read(path, limit=1_048_576):
+    path = path.absolute()
+    for part in [*reversed(path.parents), path]:
+        info = part.lstat()
+        require(not stat.S_ISLNK(info.st_mode) and
+                not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                "linked input")
+    require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= limit, "input bounds")
+    with path.open("rb") as stream:
+        require(os.path.samestat(info, os.fstat(stream.fileno())), "file changed")
+        data = stream.read(limit + 1)
+    require(len(data) == info.st_size, "input size")
+    value = json.loads(data.decode("utf-8"), object_pairs_hook=unique,
+                       parse_constant=invalid_number, parse_float=invalid_number)
+    return value, hashlib.sha256(data).hexdigest()
+
+
+def pin(value, length=64):
+    require(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{%d}" % length, value), "digest")
+    return value
+
+
+def check_flow(args, flow):
+    draft, source_hash = read(RAW / f"{flow}.raw.graphspec.json")
+    portable, digest = read(args.catalog / "flows" / f"{flow}.graphspec.json", 8_388_608)
+    require(set(portable) == {"documentSchema", "graphSha256", "graph", "reproducibility"} and
+            portable["documentSchema"] == "linnaeus.graphspec.portable.v1", "portable document")
+    match(portable["graph"], draft, "authored graph")
+    manifest = portable["reproducibility"]
+    graph_hash = pin(portable["graphSha256"])
+    projection = pin(manifest["nodeSchemaProjectionSha256"])
+    # These reviewed flows use no models, seed overrides or determinism exceptions.
+    # Engine owns the canonical graph and manifest hash algorithms.
+    match(manifest, dict(schemaId="linnaeus.graphspec.reproducibility.v1",
+                         graphSchemaVersion=draft["schemaVersion"], graphSha256=graph_hash,
+                         nodeSchemaAuthorityId="linnaeus.node-type-schema.native.v1",
+                         nodeSchemaProjectionSha256=projection, modelArtifacts=[], seeds={},
+                         deterministicLimits=[], manifestSha256=pin(manifest["manifestSha256"])), "manifest")
+
+    nodes = [dict(nodeId=node["nodeId"], nodeTypeId=node["nodeTypeId"], schemaVersion=1,
+                  requiredCapabilities=[node["nodeTypeId"]]) for node in draft["nodes"]]
+    edges = [dict(edgeId=edge["edgeId"], fromNodeId=edge["source"]["nodeId"],
+                  fromPortId=edge["source"]["portId"], toNodeId=edge["target"]["nodeId"],
+                  toPortId=edge["target"]["portId"]) for edge in draft["edges"]]
+    expected = dict(format="linnaeus.workflow-author-result.v1", engineCommit=args.engine_commit,
+                    engineGraphsSha256=args.engine_graphs_sha256, registry="built-in",
+                    graphId=draft["graphId"], graphSha256=graph_hash, portableSha256=digest,
+                    schemaProjectionSha256=projection, nodeCount=len(nodes), nodes=nodes,
+                    handoffCount=len(edges), handoffs=edges, bindingIssues=[], allowedModelIds=[],
+                    requiredInputsValid=True, reviewOnly=False, completedDraftContainers=0,
+                    runtimeQualification="not-run")
+    steps = ["author", "import"]
+    if flow == VERIFY:
+        steps.append("handle.import")
+    for step in steps:
+        author = step == "author"
+        alternate = step == "handle.import"
+        variant = ".handle-alternative" if alternate else ""
+        inputs, _ = read(RAW / f"{flow}{variant}.external-inputs.json", 65536)
+        # The combined flow binds Verify.handle on its edge. Standalone
+        # Verify exercises each alternative in its own import of identical bytes.
+        port = "handle" if alternate else "request"
+        instance = nodes[0]["nodeId"]
+        match(inputs, [{"nodeId": instance, "portId": port}], "input fixture")
+        report, _ = read(args.reports / f"{flow}.{step}.json")
+        fields = dict(expected, origin="authored" if author else "import", outputWritten=author,
+                      inputSha256=source_hash if author else digest,
+                      externalInputs=[dict(NodeId=instance, PortId=port)])
+        for key, value in fields.items():
+            match(report[key], value, key)
+    return digest, projection
+
+
+def check(args):
+    pin(args.engine_commit, 40)
+    pin(args.engine_graphs_sha256)
+    project, _ = read(FIXTURES / "project.draft.json")
+    flows = [row["id"] for row in project["flows"]]
+    require(len(set(flows)) == len(flows) == 8 and
+            all(re.fullmatch("[a-z0-9-]+", name) for name in flows), "fixture inventory")
+    if args.flow is not None:
+        require(args.flow in flows, "unknown flow")
+        flows = [args.flow]
+    else:
+        match(read(args.catalog / "project.json")[0], project, "project declaration")
+    results = {flow: check_flow(args, flow) for flow in flows}
+    require(len({projection for _, projection in results.values()}) == 1, "mixed registry projections")
+    for flow, (digest, _) in results.items():
+        print(flow, digest)
+    print(f"Checked report correspondence for {len(flows)} flow(s). Runtime not verified.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--catalog", required=True, type=Path)
+    parser.add_argument("--reports", required=True, type=Path)
+    parser.add_argument("--engine-commit", required=True)
+    parser.add_argument("--engine-graphs-sha256", required=True)
+    parser.add_argument("--flow", help="Check one flow before assembling the project declaration")
+    try:
+        check(parser.parse_args())
+    except (ValueError, OSError, KeyError, TypeError, RecursionError):
+        # Report contents and local paths are outside the diagnostic output contract.
+        sys.exit("REFUSED: Check the reviewed flow, exact pins, portable file and author/import reports.")

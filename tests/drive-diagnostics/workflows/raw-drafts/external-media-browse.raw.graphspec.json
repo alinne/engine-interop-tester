@@ -1,0 +1,31 @@
+{
+  "graphId": "graph.external-media.browse.v1",
+  "templateId": "external.media.browse",
+  "templateName": "External Media Browse",
+  "schemaVersion": 1,
+  "nodes": [
+    {
+      "nodeId": "browse",
+      "nodeTypeId": "external.media.browse",
+      "config": {
+        "contractVersion": "external-media-node.v1",
+        "resourceProfile": "external-media-browse",
+        "resourceDisposition": {
+          "cpu": "required",
+          "gpu": "not_applicable",
+          "npu": "not_applicable"
+        },
+        "latencyInstrumentation": "required",
+        "effectPolicy": "read-only"
+      },
+      "bindings": [],
+      "extensions": {}
+    }
+  ],
+  "edges": [],
+  "extensions": {
+    "featureFamily": "external_media",
+    "providerNeutral": true,
+    "executionMode": "browse"
+  }
+}

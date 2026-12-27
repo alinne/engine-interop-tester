@@ -1,0 +1,32 @@
+{
+  "graphId": "graph.external-media.acquire-retained.v1",
+  "templateId": "external.media.acquire_retained",
+  "templateName": "Acquire Retained External Media",
+  "schemaVersion": 1,
+  "nodes": [
+    {
+      "nodeId": "acquire",
+      "nodeTypeId": "external.media.acquire.retained",
+      "config": {
+        "contractVersion": "external-media-node.v1",
+        "resourceProfile": "external-media-retained-acquire",
+        "resourceDisposition": {
+          "cpu": "required",
+          "gpu": "not_applicable",
+          "npu": "not_applicable"
+        },
+        "latencyInstrumentation": "required",
+        "effectPolicy": "artifact-write"
+      },
+      "bindings": [],
+      "extensions": {}
+    }
+  ],
+  "edges": [],
+  "extensions": {
+    "featureFamily": "external_media",
+    "providerNeutral": true,
+    "executionMode": "acquire_retained",
+    "selectionAuthority": "authenticated_external_media_acquisition_control"
+  }
+}

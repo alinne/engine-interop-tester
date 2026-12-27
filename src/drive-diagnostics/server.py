@@ -1,17 +1,23 @@
 """Loopback-only presentation bridge; Engine remains the connection authority."""
+from contextlib import contextmanager
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import re
 import secrets
+import socket
+from socketserver import ThreadingMixIn
+import threading
+import time
 from urllib.parse import urlsplit, parse_qs
 
 WEB = Path(__file__).with_name("web")
 ACTIONS = frozenset((
-    "readiness", "start", "status", "connections", "collections", "assets",
-    "browse", "acquire", "inspect", "verifiedRead", "verify", "materialize",
+    "readiness", "start", "status", "clearLocalSession", "connections", "collections", "assets",
+    "browse", "acquire", "inspect", "verifiedRead", "verify", "materialize", "dicomCatalog", "dicomFrame",
     "release", "delete", "revoke", "graph",
+    "acquireBegin", "verifiedReadBegin", "dicomFrameBegin", "verifiedReadProgress", "verifiedReadCancel",
     "graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse", "graphSubmitAcquire",
     "graphStatus", "graphWatch", "graphCancel",
 ))
@@ -81,6 +87,138 @@ def _valid_payload(payload):
     return True
 
 
+_READ_QUERY = frozenset(("verifiedReadProgress", "verifiedReadCancel"))
+
+
+class _Read:
+    """The HTTP loop owns the ticket. Only this worker may call the client during a read."""
+
+    def __init__(self, client, payload, action):
+        self.action = action
+        self.ticket = secrets.token_hex(16)
+        self.last_seen = time.monotonic()
+        self.expired = False
+        self.control = client.new_read_control()
+        self.result = {"action": action, "isSuccess": False, "reasonCodes": ["diagnostic_request_failed"]}
+        self.worker = threading.Thread(target=self._run, args=(client, payload), daemon=False)
+
+    def _run(self, client, payload):
+        try:
+            if self.action == "acquire":
+                self.result = client.acquire_for_ticket(payload, self.control)
+            else:
+                self.result = client.execute(self.action, payload, read_control=self.control)
+        except Exception:
+            # Never include provider, transport or credential details in a worker failure.
+            pass
+
+    def joined(self, seconds=0):
+        self.worker.join(seconds)
+        return not self.worker.is_alive()
+
+
+class _LoopbackServer(ThreadingMixIn, HTTPServer):
+    # Bound even unauthenticated sockets. Only a ticket-matched cancellation
+    # may reach the client alongside an inline acquisition.
+    current_read = None
+    input_seconds = 5
+    read_idle_seconds = 15
+    expired_ticket = None
+    active = None
+    cancelling = False
+    closing = False
+
+    def __init__(self, address, handler, client):
+        self._slots = threading.BoundedSemaphore(6)
+        self._gate = threading.Lock()
+        self._client = client
+        super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    @contextmanager
+    def dispatch(self, action):
+        with self._gate:
+            if self.closing or self.cancelling:
+                slot = None
+            elif self.active is None:
+                self.active = action
+                slot = "primary"
+            elif self.active == "graphSubmitAcquire" and action == "graphCancel":
+                self.cancelling = True
+                slot = "cancel"
+            else:
+                slot = None
+        try:
+            yield slot
+        finally:
+            with self._gate:
+                if slot == "primary":
+                    self.active = None
+                elif slot == "cancel":
+                    self.cancelling = False
+
+    def service_actions(self):
+        with self._gate:
+            if self.active is None and not self.cancelling and not self.closing:
+                self.expire_read()
+
+    def expire_read(self):
+        read = self.current_read
+        now = time.monotonic()
+        if self.expired_ticket and now >= self.expired_ticket[1]:
+            self.expired_ticket = None
+        if read and (read.expired or now - read.last_seen >= self.read_idle_seconds):
+            read.expired = True
+            read.control.cancel()
+            if read.joined():
+                # Keep only a short-lived confirmation. Expired reads can never
+                # recover a previous account's metadata or a successful result.
+                self.expired_ticket = (read.ticket, now + 30, read.action)
+                self.current_read = None
+
+    def can_dispatch(self):
+        read = self.current_read
+        if read and not read.joined():
+            return False
+        # A later command may change accounts. Forget any undelivered result.
+        self.current_read = None
+        self.expired_ticket = None
+        return True
+
+    def server_close(self):
+        with self._gate:
+            self.closing = True
+        if hasattr(self._client, "stop_transports"):
+            self._client.stop_transports()
+        read = self.current_read
+        if read is not None:
+            read.control.cancel()
+        # ThreadingMixIn joins both original request handlers before we
+        # inspect a possibly just-started read or release its ticket.
+        super().server_close()
+        self.expired_ticket = None
+        if self.current_read:
+            self.current_read.control.cancel()
+            if not self.current_read.joined(5):
+                raise RuntimeError("verified_read_shutdown_unconfirmed")
+            self.current_read = None
+
+
 def make_server(client, port=8765):
     cookie = secrets.token_urlsafe(32)
     csrf = secrets.token_urlsafe(32)
@@ -89,6 +227,22 @@ def make_server(client, port=8765):
         def setup(self):
             super().setup()
             self.connection.settimeout(5)
+
+        def handle(self):
+            # A per-read timeout alone cannot stop a trickle of request
+            # headers. Allow one bounded request per socket, including its body.
+            def stop_input():
+                try:
+                    self.connection.shutdown(socket.SHUT_RD)
+                except OSError:
+                    pass
+            timer = self.input_deadline = threading.Timer(self.server.input_seconds, stop_input)
+            timer.start()
+            try:
+                super().handle()
+            finally:
+                timer.cancel()
+                timer.join()
 
         def log_message(self, *args):
             # Provider state, file names and account identifiers never enter access logs.
@@ -125,18 +279,27 @@ def make_server(client, port=8765):
                 return False
 
         def do_GET(self):
+            self.input_deadline.cancel()
             if not self.host_allowed():
                 return self.reject()
             # Only the fixed OAuth return accepts a cross-site navigation.
             # Its Engine-issued state replaces the Strict cookie here only.
             if urlsplit(self.path).path == "/oauth/callback/google-drive":
-                return self.oauth_callback()
+                with self.server.dispatch("callback") as slot:
+                    if not slot:
+                        return self.reject(409, "diagnostic_request_busy")
+                    return self.oauth_callback()
             if self.headers.get("Sec-Fetch-Site") == "cross-site":
                 return self.reject()
             if self.path == "/session":
                 if not self.has_cookie():
                     return self.reject()
-                return self.send_body(200, {"csrf": csrf})
+                # An account switch can strand an old ticket. Observe only
+                # worker lifetime, without renewing it or consuming its result.
+                with self.server._gate:
+                    read = self.server.current_read
+                    busy = self.server.active is not None or self.server.cancelling or (read is not None and not read.joined())
+                return self.send_body(200, {"csrf": csrf, "readBusy": busy})
             assets = {"/": ("index.html", "text/html; charset=utf-8"),
                       "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                       "/style.css": ("style.css", "text/css; charset=utf-8")}
@@ -160,6 +323,8 @@ def make_server(client, port=8765):
                 if "iss" in parsed and parsed["iss"] != ["https://accounts.google.com"]:
                     return self.reject(400)
                 query = {key: values[0] for key, values in parsed.items() if key in {"state", "code", "error"}}
+                if not self.server.can_dispatch():
+                    return self.reject(409, "engine_read_in_progress")
                 result = client.complete_callback(query)
                 success = result.get("isSuccess") is True
             except Exception:
@@ -167,6 +332,54 @@ def make_server(client, port=8765):
             text = (b"Google sign-in returned successfully. You can return to the test app and check status.\n"
                     if success else b"Google sign-in did not complete. Return to the test app and start a new sign-in attempt.\n")
             self.send_body(200 if success else 400, text, "text/plain; charset=utf-8")
+
+        def read_query(self, action, payload):
+            if (not isinstance(payload, dict) or set(payload) != {"readId"}
+                    or not isinstance(payload["readId"], str)
+                    or not re.fullmatch(r"[0-9a-f]{32}", payload["readId"])):
+                return self.reject(400)
+            self.server.expire_read()
+            read = self.server.current_read
+            expired = self.server.expired_ticket
+            if expired and secrets.compare_digest(expired[0], payload["readId"]):
+                if action == "verifiedReadCancel":
+                    return self.send_body(200, {"state": "stopping"})
+                self.server.expired_ticket = None
+                return self.send_body(200, {"state": "closed", "result": {"action": expired[2],
+                                     "isSuccess": False, "reasonCodes": ["verified_read_expired"]}})
+            if read is None or not secrets.compare_digest(read.ticket, payload["readId"]):
+                return self.reject(404, "verified_read_unknown")
+            if read.expired:
+                return self.send_body(200, {"state": "stopping"})
+            read.last_seen = time.monotonic()
+            if action == "verifiedReadCancel":
+                read.control.cancel()
+                # A stop request is not a receipt for completed cleanup.
+                return self.send_body(200, {"state": "stopping"})
+            if read.joined():
+                self.server.current_read = None
+                return self.send_body(200, {"state": "closed", "result": read.result})
+            count, total = read.control.progress
+            return self.send_body(200, {"state": "pending", "bytesRead": count, "totalBytes": total})
+
+        def begin_read(self, payload, action):
+            # Direct acquisition uses the same validated selection and publication
+            # builder as synchronous acquire. Reader-only fields do not apply.
+            if action != "acquire" and (set(payload) - {"connectionId", "retainedArtifactId", "artifactId", "purpose"}
+                    or ("retainedArtifactId" in payload and not payload.get("connectionId", "").strip())
+                    or ("artifactId" in payload and "connectionId" not in payload)
+                    or ("purpose" in payload and (not payload["purpose"].strip() or len(payload["purpose"]) > 128))):
+                return self.reject(400)
+            if not hasattr(client, "new_read_control"):
+                return self.reject(503, "diagnostic_configuration_required")
+            read = _Read(client, payload, action)
+            self.server.current_read = read
+            try:
+                read.worker.start()
+            except RuntimeError:
+                self.server.current_read = None
+                return self.reject(503, "diagnostic_request_failed")
+            return self.send_body(200, {"state": "pending", "readId": read.ticket})
 
         def do_POST(self):
             expected_origin = f"http://127.0.0.1:{self.server.server_port}"
@@ -185,20 +398,37 @@ def make_server(client, port=8765):
             if self.headers.get_content_type() != "application/json":
                 return self.reject(415)
             try:
-                request = json.loads(self.rfile.read(length))
+                raw = self.rfile.read(length)
+                self.input_deadline.cancel()
+                if len(raw) != length:
+                    return self.reject(400)
+                request = json.loads(raw)
                 if (not isinstance(request, dict) or set(request) - {"action", "payload"}
                         or not isinstance(request.get("action"), str) or request["action"] not in ACTIONS):
                     return self.reject(400, "diagnostic_action_not_allowed")
                 payload = request.get("payload", {})
+                if request["action"] in _READ_QUERY:
+                    with self.server.dispatch(request["action"]) as slot:
+                        if not slot:
+                            return self.reject(409, "diagnostic_request_busy")
+                        return self.read_query(request["action"], payload)
                 if not _valid_payload(payload):
                     return self.reject(400)
                 # Browse is metadata-only, and acquisition is always an
                 # explicit selected-asset action.  The bridge never starts an
                 # acquisition from a list response or a missing selection.
                 action = request["action"]
-                if action == "acquire" and not (payload.get("selectionRef") or payload.get("opaqueSelectionRef") or payload.get("assetId")):
+                if action == "clearLocalSession" and payload:
+                    return self.reject(400)
+                if action in {"acquire", "acquireBegin"} and not (payload.get("selectionRef") or payload.get("opaqueSelectionRef") or payload.get("assetId")):
                     return self.reject(400, "asset_selection_required")
-                if action in {"inspect", "verifiedRead", "verify", "materialize", "release", "delete"}:
+                if action in {"dicomCatalog", "dicomFrame", "dicomFrameBegin"}:
+                    if (set(payload) != {"connectionId", "retainedArtifactId"}
+                            or not isinstance(payload["connectionId"], str) or not payload["connectionId"].strip()
+                            or not isinstance(payload["retainedArtifactId"], str)
+                            or not _OPAQUE_ARTIFACT_ID.fullmatch(payload["retainedArtifactId"])):
+                        return self.reject(400)
+                if action in {"inspect", "verifiedRead", "verifiedReadBegin", "verify", "materialize", "release", "delete"}:
                     references = [payload.get(key) for key in ("retainedArtifactId", "artifactId") if key in payload]
                     if len(references) != 1 or not isinstance(references[0], str) or not _OPAQUE_ARTIFACT_ID.fullmatch(references[0]):
                         return self.reject(400, "retained_artifact_id_required")
@@ -216,7 +446,23 @@ def make_server(client, port=8765):
             except (ValueError, TimeoutError):
                 return self.reject(400)
             try:
-                result = client.execute(request["action"], payload)
+                with self.server.dispatch(action) as slot:
+                    if not slot:
+                        return self.reject(409, "diagnostic_request_busy")
+                    if slot == "cancel":
+                        result = client.execute(action, payload, during_submit=True)
+                    else:
+                        if not self.server.can_dispatch():
+                            return self.reject(409, "engine_read_in_progress")
+                        if action in {"acquireBegin", "verifiedReadBegin", "dicomFrameBegin"}:
+                            return self.begin_read(payload, action.removesuffix("Begin"))
+                        if action == "clearLocalSession":
+                            # can_dispatch has joined the worker and retired its one-shot result.
+                            # This local action must never resolve an Engine operation.
+                            client.clear_local_session()
+                            result = {"action": action, "isSuccess": True, "reasonCodes": []}
+                        else:
+                            result = client.execute(action, payload)
             except ValueError as error:
                 # DriveClientError is a sanitized, UI-safe validation reason.
                 # Preserve it so the browser can correct the request, while
@@ -229,7 +475,7 @@ def make_server(client, port=8765):
                 result = {"isSuccess": False, "reasonCodes": ["diagnostic_request_failed"]}
             self.send_body(200, result)
 
-    return HTTPServer(("127.0.0.1", port), Handler)
+    return _LoopbackServer(("127.0.0.1", port), Handler, client)
 
 
 if __name__ == "__main__":

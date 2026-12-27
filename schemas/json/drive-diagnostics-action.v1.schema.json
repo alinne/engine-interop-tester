@@ -6,15 +6,350 @@
   "additionalProperties": false,
   "required": ["action"],
   "properties": {
-    "action": {"enum": ["readiness", "start", "status", "connections", "collections", "assets", "acquire"]},
+    "action": {
+      "enum": [
+        "readiness",
+        "start",
+        "status",
+        "clearLocalSession",
+        "connections",
+        "collections",
+        "assets",
+        "browse",
+        "acquire",
+        "acquireBegin",
+        "inspect",
+        "verifiedRead",
+        "verify",
+        "materialize",
+        "dicomCatalog",
+        "dicomFrame",
+        "dicomFrameBegin",
+        "release",
+        "delete",
+        "revoke",
+        "graph",
+        "verifiedReadBegin",
+        "verifiedReadProgress",
+        "verifiedReadCancel",
+        "graphPrepareBrowse",
+        "graphPrepareAcquire",
+        "graphSubmitBrowse",
+        "graphSubmitAcquire",
+        "graphStatus",
+        "graphWatch",
+        "graphCancel"
+      ]
+    },
+    "payload": {"type": "object"}
+  },
+  "description": "Local request shapes. Read-control reply envelopes are defined separately in $defs/readReply. For integers beyond JavaScript precision, use decimal text. The bridge enforces byte limits and request ownership. The browser checks source identity, signed revision range and progress across replies.",
+  "allOf": [
+    {
+      "if": {"properties": {"action": {"const": "clearLocalSession"}}},
+      "then": {"properties": {"payload": {"maxProperties": 0}}}
+    },
+    {
+      "if": {"properties": {"action": {"enum": ["verifiedReadProgress", "verifiedReadCancel"]}}},
+      "then": {"required": ["payload"], "properties": {"payload": {"$ref": "#/$defs/readQuery"}}},
+      "else": {"properties": {"payload": {"$ref": "#/$defs/payload"}}}
+    },
+    {
+      "if": {"properties": {"action": {"enum": ["verifiedReadBegin"]}}},
+      "then": {"required": ["payload"], "properties": {"payload": {"$ref": "#/$defs/begin"}}}
+    },
+    {
+      "if": {"properties": {"action": {"enum": ["dicomCatalog", "dicomFrame", "dicomFrameBegin"]}}},
+      "then": {
+        "required": ["payload"],
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"connectionId": {"$ref": "#/$defs/nonblank"}, "retainedArtifactId": {"$ref": "#/$defs/opaqueId"}},
+            "required": ["connectionId", "retainedArtifactId"]
+          }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"action": {"enum": ["acquire", "acquireBegin"]}}},
+      "then": {
+        "required": ["payload"],
+        "properties": {
+          "payload": {
+            "anyOf": [
+              {"required": ["selectionRef"], "properties": {"selectionRef": {"$ref": "#/$defs/nonempty"}}},
+              {
+                "required": ["opaqueSelectionRef"],
+                "properties": {"opaqueSelectionRef": {"$ref": "#/$defs/nonempty"}}
+              },
+              {"required": ["assetId"], "properties": {"assetId": {"$ref": "#/$defs/nonempty"}}}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "action": {
+            "enum": ["inspect", "verifiedRead", "verifiedReadBegin", "verify", "materialize", "release", "delete"]
+          }
+        }
+      },
+      "then": {"required": ["payload"], "properties": {"payload": {"$ref": "#/$defs/retained"}}}
+    },
+    {
+      "if": {"properties": {"action": {"enum": ["delete"]}}},
+      "then": {
+        "required": ["payload"],
+        "properties": {
+          "payload": {
+            "required": ["purpose", "idempotencyKey"],
+            "properties": {"purpose": {"$ref": "#/$defs/nonempty"}, "idempotencyKey": {"$ref": "#/$defs/nonempty"}}
+          }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"action": {"const": "browse"}}},
+      "then": {
+        "properties": {
+          "payload": {
+            "properties": {
+              "locationKind": {"enum": ["my_drive_root", "shared_with_me", "shared_drives", "shared_drive", "folder"]}
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "text": {"type": "string", "maxLength": 4096},
+    "nonempty": {"type": "string", "maxLength": 4096, "minLength": 1},
+    "nonblank": {"type": "string", "maxLength": 4096, "minLength": 1, "pattern": "\\S"},
+    "opaqueId": {"type": "string", "maxLength": 160, "minLength": 1, "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*(?![\\s\\S])"},
+    "readId": {"type": "string", "maxLength": 32, "minLength": 32, "pattern": "^[0-9a-f]{32}$"},
+    "numberInput": {
+      "oneOf": [
+        {"type": "string", "maxLength": 32},
+        {"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991}
+      ]
+    },
+    "items": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 128, "minLength": 1}},
+    "publication": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "fileName": {"$ref": "#/$defs/nonempty"},
+        "role": {"$ref": "#/$defs/nonempty"},
+        "kind": {"$ref": "#/$defs/nonempty"},
+        "classification": {"$ref": "#/$defs/nonempty"},
+        "subjectIds": {"$ref": "#/$defs/items"},
+        "allowedPurposes": {"$ref": "#/$defs/items"},
+        "consentRequiredPurposes": {"$ref": "#/$defs/items"},
+        "retentionPolicyId": {"type": "string", "maxLength": 256, "minLength": 1},
+        "retentionClass": {"$ref": "#/$defs/nonempty"},
+        "idempotencyKey": {"$ref": "#/$defs/nonempty"},
+        "sessionId": {"$ref": "#/$defs/nonempty"},
+        "correlationId": {"$ref": "#/$defs/nonempty"},
+        "traceparent": {"$ref": "#/$defs/nonempty"}
+      }
+    },
     "payload": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "connectionId": {"type": "string", "maxLength": 4096},
-        "collectionRef": {"type": "string", "maxLength": 4096},
-        "assetId": {"type": "string", "maxLength": 4096}
+        "connectionId": {"$ref": "#/$defs/text"},
+        "collectionRef": {"$ref": "#/$defs/text"},
+        "assetId": {"$ref": "#/$defs/text"},
+        "selectionRef": {"$ref": "#/$defs/text"},
+        "opaqueSelectionRef": {"$ref": "#/$defs/text"},
+        "continuationToken": {"$ref": "#/$defs/text"},
+        "view": {"$ref": "#/$defs/text"},
+        "locationKind": {"$ref": "#/$defs/text"},
+        "locationRef": {"$ref": "#/$defs/text"},
+        "driveId": {"$ref": "#/$defs/text"},
+        "pageSize": {"$ref": "#/$defs/numberInput"},
+        "maximumBytes": {"$ref": "#/$defs/numberInput"},
+        "maximumDurationSeconds": {"$ref": "#/$defs/numberInput"},
+        "publication": {"$ref": "#/$defs/publication"},
+        "retainedArtifactId": {"$ref": "#/$defs/text"},
+        "artifactId": {"$ref": "#/$defs/text"},
+        "operationRef": {"$ref": "#/$defs/text"},
+        "graphInvocationRef": {"$ref": "#/$defs/text"},
+        "purpose": {"$ref": "#/$defs/text"},
+        "relativeOutputPath": {"$ref": "#/$defs/text"},
+        "idempotencyKey": {"$ref": "#/$defs/text"},
+        "sessionId": {"$ref": "#/$defs/text"},
+        "correlationId": {"$ref": "#/$defs/text"},
+        "traceparent": {"$ref": "#/$defs/text"},
+        "graphKind": {"enum": ["browse", "acquire"]},
+        "graphScopeId": {
+          "type": "string",
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*(?![\\s\\S])"
+        },
+        "graphCursor": {"type": "object"},
+        "explicitRetry": {"type": "boolean"}
       }
+    },
+    "readQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"readId": {"$ref": "#/$defs/readId"}},
+      "required": ["readId"]
+    },
+    "retained": {
+      "oneOf": [
+        {"required": ["retainedArtifactId"], "properties": {"retainedArtifactId": {"$ref": "#/$defs/opaqueId"}}},
+        {"required": ["artifactId"], "properties": {"artifactId": {"$ref": "#/$defs/opaqueId"}}}
+      ]
+    },
+    "begin": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "connectionId": {"$ref": "#/$defs/text"},
+        "retainedArtifactId": {"$ref": "#/$defs/opaqueId"},
+        "artifactId": {"$ref": "#/$defs/opaqueId"},
+        "purpose": {"type": "string", "maxLength": 128, "minLength": 1, "pattern": "\\S"}
+      },
+      "required": ["connectionId"],
+      "if": {"required": ["retainedArtifactId"]},
+      "then": {"required": ["connectionId"], "properties": {"connectionId": {"$ref": "#/$defs/nonblank"}}}
+    },
+    "count": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+    "readFailed": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": {"enum": ["acquire", "verifiedRead", "dicomFrame"]},
+        "isSuccess": {"const": false},
+        "reasonCodes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"type": "string", "maxLength": 128, "minLength": 1, "pattern": "^[a-z0-9_:-]+(?![\\s\\S])"}
+        }
+      },
+      "required": ["action", "isSuccess", "reasonCodes"]
+    },
+    "acquireSucceeded": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "isSuccess", "reasonCodes", "retainedArtifactId", "byteSize", "contentSha256"],
+      "properties": {
+        "action": {"const": "acquire"},
+        "isSuccess": {"const": true},
+        "reasonCodes": {"const": []},
+        "retainedArtifactId": {"$ref": "#/$defs/opaqueId"},
+        "byteSize": {"$ref": "#/$defs/count"},
+        "contentSha256": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "frameSucceeded": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "isSuccess", "reasonCodes", "diagnosticOnly", "openVerified",
+                   "sourceBinding", "frameDeliveryVerified", "displayVerified"],
+      "properties": {
+        "action": {"const": "dicomFrame"},
+        "isSuccess": {"const": true},
+        "reasonCodes": {"const": []},
+        "diagnosticOnly": {"const": true},
+        "openVerified": {"const": false},
+        "sourceBinding": {"enum": ["publicationRevision", "graphContent"]},
+        "frameDeliveryVerified": {"const": true},
+        "displayVerified": {"const": false}
+      }
+    },
+    "readSucceeded": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": {"const": "verifiedRead"},
+        "isSuccess": {"const": true},
+        "reasonCodes": {"const": []},
+        "diagnosticOnly": {"const": true},
+        "openVerified": {"const": false},
+        "acquisitionRevisionVerified": {"type": "boolean"},
+        "sourceBinding": {"enum": ["publicationRevision", "graphContent", "inspectionOnly"]},
+        "revision": {
+          "description": "Positive signed 64-bit decimal text, at most 9223372036854775807. Each 19-digit alternative fixes the equal prefix and bounds the next digit.",
+          "type": "string", "minLength": 1, "maxLength": 19,
+          "pattern": "^(?:[1-9][0-9]{0,17}|[1-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-7])(?![\\s\\S])"
+        },
+        "contentSha256": {"type": "string", "maxLength": 64, "minLength": 64, "pattern": "^[0-9a-f]{64}$"},
+        "verifiedBytesRead": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "artifactId": {"$ref": "#/$defs/opaqueId"}
+      },
+      "required": [
+        "action",
+        "isSuccess",
+        "reasonCodes",
+        "diagnosticOnly",
+        "openVerified",
+        "acquisitionRevisionVerified",
+        "sourceBinding",
+        "revision",
+        "contentSha256",
+        "verifiedBytesRead"
+      ],
+      "allOf": [
+        {
+          "if": {"required": ["sourceBinding"], "properties": {"sourceBinding": {"const": "inspectionOnly"}}},
+          "then": {"not": {"required": ["artifactId"]}},
+          "else": {"required": ["artifactId"]}
+        },
+        {
+          "if": {"required": ["sourceBinding"], "properties": {"sourceBinding": {"const": "publicationRevision"}}},
+          "then": {
+            "required": ["acquisitionRevisionVerified"],
+            "properties": {"acquisitionRevisionVerified": {"const": true}}
+          },
+          "else": {
+            "required": ["acquisitionRevisionVerified"],
+            "properties": {"acquisitionRevisionVerified": {"const": false}}
+          }
+        }
+      ]
+    },
+    "readReply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"state": {"const": "pending"}, "readId": {"$ref": "#/$defs/readId"}},
+          "required": ["state", "readId"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "state": {"const": "pending"},
+            "bytesRead": {"$ref": "#/$defs/count"},
+            "totalBytes": {"$ref": "#/$defs/count"}
+          },
+          "required": ["state", "bytesRead", "totalBytes"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"state": {"const": "stopping"}},
+          "required": ["state"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "state": {"const": "closed"},
+            "result": {"oneOf": [{"$ref": "#/$defs/readFailed"}, {"$ref": "#/$defs/readSucceeded"}, {"$ref": "#/$defs/frameSucceeded"}, {"$ref": "#/$defs/acquireSucceeded"}]}
+          },
+          "required": ["state", "result"]
+        }
+      ]
     }
   }
 }

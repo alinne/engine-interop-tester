@@ -27,18 +27,22 @@
 </div>
 <a id="consent" target="_blank" rel="noopener noreferrer" hidden>Continue to Google ↗</a>
 <button data-action="status">Check sign-in result</button>
-<p class="hint">The callback goes to Engine. Return here after consent.</p>
+<p class="hint">After consent, return to this tab and choose <strong>Check sign-in result</strong>.</p>
 </section>
 <section>
 <span class="number">02</span>
 <h2>Choose a connection</h2>
-<p>Only Google Drive connections in the configured Engine owner scope appear here.</p>
+<p>Checking your sign-in selects the matching connection when it’s ready. Refresh to choose a saved connection.</p>
+<div class="buttons">
 <button data-action="connections">Refresh connections</button>
+<button id="clear-local-session" disabled>Sign out of tester</button>
+</div>
+<p class="hint">Clears this tab and the tester’s saved selections. Google stays signed in. Engine keeps your connections and files.</p>
 <label for="connection">Engine connection</label>
 <select id="connection">
 <option value="">Load connections first</option>
 </select>
-<p class="hint">Changing the connection clears the current folder and file selection.</p>
+<p class="hint" id="connection-hint" role="status">Changing the connection clears the current folder and file selection.</p>
 </section>
 </div>
 <section class="browser">
@@ -59,11 +63,13 @@
 </div>
 <p class="hint">Browse is metadata-only. The location and continuation cursor stay bound to the selected Engine connection; provider IDs and resource keys remain inside Engine.</p>
 <p class="hint">Any provider-downloadable binary file can be selected for retained acquisition. Google Workspace-native files (Docs, Sheets, Slides, and similar) are shown but remain unavailable because they are not opaque binary downloads. Files without a capability signal are checked by Engine during acquisition.</p>
+<div id="folder-path" class="artifact-status" role="status" dir="auto" hidden></div>
 <label for="folder">Folder returned by Engine</label>
 <select id="folder">
 <option value="">Choose a connection first</option>
 </select>
 <button id="open-folder">Open selected folder</button>
+<button id="folder-back" hidden>Back one level</button>
 <button id="next-page" hidden>Load next page</button>
 <div id="pagination" class="notice" hidden>Engine returned a continuation cursor. Continue only within this connection and view.</div>
 <div class="table-scroll">
@@ -109,7 +115,8 @@
 <label for="publication-subject-ids">Subject IDs (comma-separated, optional)</label>
 <input id="publication-subject-ids" placeholder="">
 <label for="publication-allowed-purposes">Allowed purposes</label>
-<input id="publication-allowed-purposes" value="storage,vault-diagnostics.inspect">
+<input id="publication-allowed-purposes" value="storage,drive-diagnostics.inspect">
+<small>Engine also requires the production purpose for ISO checks. Include it only when authorized for this file.</small>
 <label for="publication-consent-purposes">Consent-required purposes (optional)</label>
 <input id="publication-consent-purposes" placeholder="">
 <label for="publication-retention-policy">Retention policy ID</label>
@@ -124,8 +131,20 @@
 <button id="inspect">Inspect retained artifact</button>
 <button id="verify">Verify retained artifact</button>
 <button id="verified-read">Verified read (discard bytes)</button>
+<button id="cancel-read" hidden>Cancel read</button>
+<output id="read-progress" aria-live="polite"></output>
+<small>Cancel download request closes the connection and may interrupt the download.
+Engine may still finish. Check the artifact in Engine before retrying.</small>
+<small id="iso-hint" role="status" aria-live="polite"></small>
+<button type="button" id="confirm-iso" hidden disabled>I acquired an ISO</button>
+<button id="iso-catalog" aria-describedby="iso-hint" disabled>Inspect ISO metadata</button>
+<button id="iso-frame" aria-describedby="iso-hint" disabled>Verify first ISO frame</button>
+<small>Use pinned HTTPS. Acquire directly or complete the acquisition graph and run Verified read in this session.
+Metadata shows counts only.
+Frame verification asks Engine for the first DICOM member in path order. The tester checks and discards
+one frame without displaying it. An unsupported first member stops the check.</small>
 <label for="access-purpose">Access purpose</label>
-<input id="access-purpose" value="vault-diagnostics.inspect" maxlength="128">
+<input id="access-purpose" value="drive-diagnostics.inspect" maxlength="128">
 <button id="materialize">Materialize verified artifact</button>
 <label for="relative-output-path">Relative output path (Engine-approved root)</label>
 <input id="relative-output-path" placeholder="diagnostics/study.dcm" maxlength="4096">
@@ -148,10 +167,12 @@
 <p>Prepare and submit a canonical Engine graph, then reconcile durable status before any new attempt. There is no automatic retry.</p>
 <div class="buttons">
 <button id="graph-prepare-browse">Prepare browse graph</button>
+<button id="graph-next-page" hidden>Prepare next browse page</button>
 <button id="graph-prepare-acquire">Prepare acquire graph</button>
 <button id="graph-submit">Submit prepared graph</button>
 <button id="graph-status">Reconcile graph status</button>
 </div>
+<p class="hint">Choose a view or a folder before preparing a browse graph. When more files are available, prepare the next page here and submit it separately. The watch cursor tracks the job only.</p>
 <label for="graph-kind">Prepared graph</label>
 <select id="graph-kind"><option value="browse">Browse</option><option value="acquire">Acquire</option></select>
 <label for="graph-scope-id">Graph scope ID (optional recovery handle)</label>
@@ -164,6 +185,7 @@
 <label for="graph-cancel-idempotency">Cancel idempotency key</label>
 <input id="graph-cancel-idempotency" maxlength="128" placeholder="drive-diagnostics-cancel-001">
 <button id="graph-cancel">Request graph cancellation</button>
+<p id="graph-cancel-status" class="hint" role="status" aria-live="polite"></p>
 <p class="hint">After a reload, enter the scope and invocation returned by Engine to inspect status or watch. The app never resubmits a recovered graph. Cancellation is an intent-only request. Engine owns the durable graph control plan. A failed or uncertain submit is reconciled with status; after a terminal result, prepare a fresh graph before explicitly submitting again.</p>
 </section>
 <section>

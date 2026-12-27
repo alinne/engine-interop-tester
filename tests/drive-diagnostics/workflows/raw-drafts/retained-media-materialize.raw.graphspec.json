@@ -1,0 +1,32 @@
+{
+  "graphId": "graph.external-media.retained.materialize.v1",
+  "templateId": "external.media.retained.materialize",
+  "templateName": "Retained Media materialize",
+  "schemaVersion": 1,
+  "nodes": [
+    {
+      "nodeId": "materialize",
+      "nodeTypeId": "external.media.retained.materialize",
+      "config": {
+        "contractVersion": "retained-media-node.v1",
+        "resourceProfile": "retained-media-materialize",
+        "resourceDisposition": {
+          "cpu": "required",
+          "gpu": "not_applicable",
+          "npu": "not_applicable"
+        },
+        "latencyInstrumentation": "required",
+        "effectPolicy": "artifact-write"
+      },
+      "bindings": [],
+      "extensions": {}
+    }
+  ],
+  "edges": [],
+  "extensions": {
+    "featureFamily": "retained_media",
+    "providerNeutral": true,
+    "executionMode": "materialize",
+    "selectionAuthority": "authenticated_media_artifact_lifecycle_service"
+  }
+}
