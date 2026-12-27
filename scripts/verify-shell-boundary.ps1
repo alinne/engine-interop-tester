@@ -62,6 +62,18 @@ if ($bindings.sourceCommit -notmatch '^[a-f0-9]{40}$' -or @($bindings.operations
     throw 'Drive route projection provenance is invalid.'
 }
 foreach ($entry in $bindings.operations.PSObject.Properties) {
+    # Only the stable, read-only identity projection can bind a medical read.
+    # Check the reserved name and ID before the general cloud-path allowance.
+    $op = $entry.Value
+    if ($entry.Name -eq 'whoAmI' -or $op.operationId -eq 'auth.whoami') {
+        if ($entry.Name -cne 'whoAmI' -or $op.operationId -isnot [string] -or $op.operationId -cne 'auth.whoami' -or
+            $op.visibility -isnot [string] -or $op.visibility -cne 'stable' -or
+            $op.method -isnot [string] -or $op.method -cne 'GET' -or
+            $op.path -isnot [string] -or $op.path -cne '/v1/auth/whoami') {
+            throw 'Drive projection has an invalid identity read.'
+        }
+        continue
+    }
     $capabilityRoute = $entry.Value.path -match '^/engine/v1/(cloud/|media/artifacts/)'
     # The diagnostic consumer uses only the Engine-owned external-media launch
     # surface and canonical graph observation/control for its bound invocation.
