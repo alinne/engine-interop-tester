@@ -12,9 +12,9 @@ from urllib.parse import urlsplit, parse_qs
 WEB = Path(__file__).with_name("web")
 ACTIONS = frozenset((
     "readiness", "start", "status", "connections", "collections", "assets",
-    "browse", "acquire", "inspect", "verifiedRead", "verify", "materialize", "dicomCatalog",
+    "browse", "acquire", "inspect", "verifiedRead", "verify", "materialize", "dicomCatalog", "dicomFrame",
     "release", "delete", "revoke", "graph",
-    "verifiedReadBegin", "verifiedReadProgress", "verifiedReadCancel",
+    "verifiedReadBegin", "dicomFrameBegin", "verifiedReadProgress", "verifiedReadCancel",
     "graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse", "graphSubmitAcquire",
     "graphStatus", "graphWatch", "graphCancel",
 ))
@@ -90,17 +90,18 @@ _READ_QUERY = frozenset(("verifiedReadProgress", "verifiedReadCancel"))
 class _Read:
     """The HTTP loop owns the ticket. Only this worker may call the client during a read."""
 
-    def __init__(self, client, payload):
+    def __init__(self, client, payload, action):
+        self.action = action
         self.ticket = secrets.token_hex(16)
         self.last_seen = time.monotonic()
         self.expired = False
         self.control = client.new_read_control()
-        self.result = {"action": "verifiedRead", "isSuccess": False, "reasonCodes": ["diagnostic_request_failed"]}
+        self.result = {"action": action, "isSuccess": False, "reasonCodes": ["diagnostic_request_failed"]}
         self.worker = threading.Thread(target=self._run, args=(client, payload), daemon=False)
 
     def _run(self, client, payload):
         try:
-            self.result = client.execute("verifiedRead", payload, read_control=self.control)
+            self.result = client.execute(self.action, payload, read_control=self.control)
         except Exception:
             # Never include provider, transport or credential details in a worker failure.
             pass
@@ -128,7 +129,7 @@ class _LoopbackServer(HTTPServer):
             if read.joined():
                 # Keep only a short-lived confirmation. Expired reads can never
                 # recover a previous account's metadata or a successful result.
-                self.expired_ticket = (read.ticket, now + 30)
+                self.expired_ticket = (read.ticket, now + 30, read.action)
                 self.current_read = None
 
     def can_dispatch(self):
@@ -253,7 +254,7 @@ def make_server(client, port=8765):
                 if action == "verifiedReadCancel":
                     return self.send_body(200, {"state": "stopping"})
                 self.server.expired_ticket = None
-                return self.send_body(200, {"state": "closed", "result": {"action": "verifiedRead",
+                return self.send_body(200, {"state": "closed", "result": {"action": expired[2],
                                      "isSuccess": False, "reasonCodes": ["verified_read_expired"]}})
             if read is None or not secrets.compare_digest(read.ticket, payload["readId"]):
                 return self.reject(404, "verified_read_unknown")
@@ -270,7 +271,7 @@ def make_server(client, port=8765):
             count, total = read.control.progress
             return self.send_body(200, {"state": "pending", "bytesRead": count, "totalBytes": total})
 
-        def begin_read(self, payload):
+        def begin_read(self, payload, action):
             if (set(payload) - {"connectionId", "retainedArtifactId", "artifactId", "purpose"}
                     or ("retainedArtifactId" in payload and not payload.get("connectionId", "").strip())
                     or ("artifactId" in payload and "connectionId" not in payload)
@@ -278,7 +279,7 @@ def make_server(client, port=8765):
                 return self.reject(400)
             if not hasattr(client, "new_read_control"):
                 return self.reject(503, "diagnostic_configuration_required")
-            read = _Read(client, payload)
+            read = _Read(client, payload, action)
             self.server.current_read = read
             try:
                 read.worker.start()
@@ -319,7 +320,7 @@ def make_server(client, port=8765):
                 action = request["action"]
                 if action == "acquire" and not (payload.get("selectionRef") or payload.get("opaqueSelectionRef") or payload.get("assetId")):
                     return self.reject(400, "asset_selection_required")
-                if action == "dicomCatalog":
+                if action in {"dicomCatalog", "dicomFrame", "dicomFrameBegin"}:
                     if (set(payload) != {"connectionId", "retainedArtifactId"}
                             or not isinstance(payload["connectionId"], str) or not payload["connectionId"].strip()
                             or not isinstance(payload["retainedArtifactId"], str)
@@ -345,8 +346,8 @@ def make_server(client, port=8765):
             if not self.server.can_dispatch():
                 return self.reject(409, "engine_read_in_progress")
             try:
-                if action == "verifiedReadBegin":
-                    return self.begin_read(payload)
+                if action in {"verifiedReadBegin", "dicomFrameBegin"}:
+                    return self.begin_read(payload, "dicomFrame" if action == "dicomFrameBegin" else "verifiedRead")
                 result = client.execute(action, payload)
             except ValueError as error:
                 # DriveClientError is a sanitized, UI-safe validation reason.

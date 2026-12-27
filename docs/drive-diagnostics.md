@@ -71,14 +71,42 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
 7. Revoke a selected connection only after an explicit confirmation.
 
 The pinned Engine contract projects 25 operations, including graph prepare, submit, status,
-watch, cancel, retained-artifact access and the DICOM catalog and frame routes. The tester's
-ISO inspection reports metadata counts only. It does not request or display frames.
+watch, cancel, retained-artifact access and the DICOM catalog and frame routes. The tester offers separate checks for ISO metadata counts and a single published frame.
 Refresh the projection only from the reviewed
 committed Engine source and keep its source commit and hashes together. An unavailable host
 capability remains `capability_unavailable`;
 projected routes do not prove runtime qualification. Verified reads are consumed server-side with
 bounded streaming and return only a byte count and SHA-256 hash. The diagnostic never renders medical content or
 implements ISO/DICOM parsing; those remain consumer application responsibilities.
+
+## Verify first ISO frame
+
+Use an authorized synthetic ISO. Acquire it directly in this session over pinned HTTPS.
+**Inspect ISO metadata** returns counts only. **Verify first ISO frame** starts a fresh
+catalog check and requests one frame through the projected Engine route. The broker must
+include the verified DICOM frame feature and the caller must have catalog and frame read
+access. The tester uses the configured Engine credential and never asks the browser for a
+member path, a hash, a generation or a revision. A denied request ends the check.
+
+The first verified DICOM instance in UTF-8 path order must be a Secondary Capture candidate
+with explicit VR little endian transfer syntax. A reported frame count other than one
+stops the check. If the count is absent, Engine decides whether it can deliver a single
+frame. There is no fallback to another member. The tester rechecks publication identity
+before the catalog, between requests and after delivery. The response must match the
+tenant, source, selected member, UIDs and fresh generation. The client checks the Gray8
+layout, canonical base64, byte count and SHA-256 under the 12 MiB wire and 8 MiB pixel
+limits. Both checks share the client's single read slot. Each action has one deadline of
+at most 30 seconds. Use **Cancel read** to stop a pending frame check. The browser
+uses a local ticket for progress, cancellation and recovery. The bridge reports closure
+only after the reader exits. Programmatic callers can pass the same read control.
+
+The browser gets a verdict only. The tester never writes the frame to disk or presents it.
+The in-memory check drops sample buffers after use. Python cannot guarantee secure erasure.
+A successful check confirms delivery of this frame only. Opening a standalone DICOM file,
+opening the selected original through an app session, and displaying an image each require
+separate evidence. Engine remains responsible for authorization, audit and decoding.
+Run the synthetic checks with
+`python3 -B -m unittest discover -s tests/drive-diagnostics -p 'test_frame_check.py'`.
 
 ## Catalog handoff boundary
 

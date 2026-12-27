@@ -21,6 +21,8 @@
         "verify",
         "materialize",
         "dicomCatalog",
+        "dicomFrame",
+        "dicomFrameBegin",
         "release",
         "delete",
         "revoke",
@@ -51,7 +53,7 @@
       "then": {"required": ["payload"], "properties": {"payload": {"$ref": "#/$defs/begin"}}}
     },
     {
-      "if": {"properties": {"action": {"enum": ["dicomCatalog"]}}},
+      "if": {"properties": {"action": {"enum": ["dicomCatalog", "dicomFrame", "dicomFrameBegin"]}}},
       "then": {
         "required": ["payload"],
         "properties": {
@@ -218,7 +220,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "action": {"const": "verifiedRead"},
+        "action": {"enum": ["verifiedRead", "dicomFrame"]},
         "isSuccess": {"const": false},
         "reasonCodes": {
           "type": "array",
@@ -227,6 +229,18 @@
         }
       },
       "required": ["action", "isSuccess", "reasonCodes"]
+    },
+    "frameSucceeded": {
+      "const": {
+        "action": "dicomFrame",
+        "isSuccess": true,
+        "reasonCodes": [],
+        "diagnosticOnly": true,
+        "openVerified": false,
+        "sourceBinding": "publicationRevision",
+        "frameDeliveryVerified": true,
+        "displayVerified": false
+      }
     },
     "readSucceeded": {
       "type": "object",
@@ -308,7 +322,7 @@
           "additionalProperties": false,
           "properties": {
             "state": {"const": "closed"},
-            "result": {"oneOf": [{"$ref": "#/$defs/readFailed"}, {"$ref": "#/$defs/readSucceeded"}]}
+            "result": {"oneOf": [{"$ref": "#/$defs/readFailed"}, {"$ref": "#/$defs/readSucceeded"}, {"$ref": "#/$defs/frameSucceeded"}]}
           },
           "required": ["state", "result"]
         }

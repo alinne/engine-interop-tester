@@ -45,6 +45,7 @@ _GRAPH_ACTIVE_STATUSES = frozenset((
     "planned", "admitted", "queued", "starting", "running", "recovering",
     "waiting", "cancelling", "canceledpending",
 ))
+_FRAME_MEDIA_TYPE = "application/vnd.verified-dicom-frame.v1+json"
 _CATALOG_MEDIA_TYPE = "application/vnd.verified-dicom-catalog.v1+json"
 _ACTIONS = (
     "readiness", "start", "status", "connections", "collections", "assets",
@@ -52,7 +53,7 @@ _ACTIONS = (
     # projected.  Keeping the action names here lets the diagnostic UI remain
     # useful across Engine contract revisions without inventing a fallback
     # endpoint or silently using the legacy import path.
-    "browse", "acquire", "inspect", "verifiedRead", "verify", "materialize", "dicomCatalog",
+    "browse", "acquire", "inspect", "verifiedRead", "verify", "materialize", "dicomCatalog", "dicomFrame",
     "release", "delete", "revoke", "graph",
     "graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse", "graphSubmitAcquire",
     "graphStatus", "graphWatch", "graphCancel",
@@ -532,7 +533,7 @@ class DriveClient:
 
     def execute(self, action: str, payload: Mapping[str, Any] | None = None, *,
                 read_control: VerifiedReadControl | None = None) -> dict[str, Any]:
-        if read_control is not None and (action != "verifiedRead" or type(read_control) is not VerifiedReadControl):
+        if read_control is not None and (action not in {"verifiedRead", "dicomFrame"} or type(read_control) is not VerifiedReadControl):
             raise DriveClientError("engine_verified_read_control_invalid")
         with self._read_lock:
             epoch = self._binding_epoch
@@ -553,13 +554,13 @@ class DriveClient:
             self._callback_state = None
             self._clear_connection_bindings()
         operation = self._operation_for_action(action)
-        if action == "dicomCatalog":
-            control = VerifiedReadControl()
+        if action in {"dicomCatalog", "dicomFrame"}:
+            control = read_control or VerifiedReadControl()
             refused = self._claim_read(control, epoch, min(self.timeout, 30.0))
             if refused:
                 return {"action": action, "isSuccess": False, "reasonCodes": [refused]}
             try:
-                catalog = self._inspect_iso(payload, operation, control)
+                catalog = self._inspect_iso(action, payload, operation, control)
             finally:
                 stopped = self._close_read(control)
             if stopped:
@@ -1379,11 +1380,11 @@ class DriveClient:
         body["collectionRef"] = collection_ref
         return body
 
-    def _inspect_iso(self, payload: Mapping[str, Any] | None, operation: Mapping[str, str],
+    def _inspect_iso(self, action: str, payload: Mapping[str, Any] | None, operation: Mapping[str, str],
                      control: VerifiedReadControl) -> dict[str, Any]:
         """Ask the authenticated Engine to inspect an ISO. Never acquire on behalf of this action."""
         def refused(reason: str) -> dict[str, Any]:
-            return {"action": "dicomCatalog", "isSuccess": False, "reasonCodes": [reason]}
+            return {"action": action, "isSuccess": False, "reasonCodes": [reason]}
 
         if (not isinstance(payload, Mapping) or set(payload) != {"connectionId", "retainedArtifactId"}
                 or not all(isinstance(x, str) and x for x in payload.values())):
@@ -1394,8 +1395,18 @@ class DriveClient:
         if (source is None or not source.publication_revision or source.revision is None or not source.size
                 or source.connection != owner or not _valid_opaque_artifact_id(artifact)):
             return refused("catalog_publication_required")
-        if (operation.get("operationId") != "media.dicom.verified-catalog.read" or operation["method"] != "POST"
-                or operation["path"].count("{artifactId}") != 1 or not self._has_operation("inspect")
+        def valid_route(route, name):
+            return (route.get("operationId") == f"media.dicom.verified-{name}.read"
+                    and route["method"] == "POST" and route["path"].count("{artifactId}") == 1)
+
+        check = None
+        catalog = operation
+        if action == "dicomFrame":
+            from frame_check import FrameCheck
+            if not valid_route(operation, "frame") or not self._has_operation("dicomCatalog"):
+                return refused("capability_unavailable")
+            catalog = self._operation("dicomCatalog")
+        if (not valid_route(catalog, "catalog") or not self._has_operation("inspect")
                 or not self.config.certificate_sha256 or urllib.parse.urlsplit(self.config.base_url).scheme != "https"):
             return refused("capability_unavailable")
 
@@ -1415,18 +1426,38 @@ class DriveClient:
             item = self._normalize_published_shape("inspect", raw, request=route, tenant_id=self.config.tenant_id)
             return current() and item.get("isSuccess") is True and source.matches(item)
 
+        if action == "dicomFrame":
+            check = FrameCheck(self.config.tenant_id, artifact, source.revision, source.digest)
         try:
             if not unchanged():
                 return refused("catalog_source_unavailable")
-            received = self._request("POST", self._path(operation["path"], "dicomCatalog", route),
+            received = self._request("POST", self._path(catalog["path"], "dicomCatalog", route),
                                      body={"revision": source.revision, "sourceSha256": source.digest},
-                                     query={}, catalog_source=(artifact, source), read_control=control)
+                                     query={}, catalog_source=(artifact, source), read_control=control,
+                                     select_member=check.select if check else None)
             if received.get("isSuccess") is not True:
                 return refused("catalog_read_refused")
             if not unchanged():
                 return refused("catalog_source_unavailable")
+            if check:
+                body = check.request()
+                if body is None:
+                    return refused("frame_member_unavailable")
+                received = self._request("POST", self._path(operation["path"], action, route),
+                                         body=body, query={}, catalog_source=(artifact, source),
+                                         read_control=control, frame_check=check)
+                if received.get("isSuccess") is not True:
+                    return refused("frame_read_refused")
+                if not unchanged():
+                    return refused("catalog_source_unavailable")
+                return {"action": action, "isSuccess": True, "reasonCodes": [],
+                        "sourceBinding": "publicationRevision", "diagnosticOnly": True,
+                        "openVerified": False, "frameDeliveryVerified": True, "displayVerified": False}
         except DriveClientError:
-            return refused("catalog_transport_failed")
+            return refused("catalog_transport_failed" if check is None else "frame_transport_failed")
+        finally:
+            if check:
+                check.close()
         # No arbitrary response fields, identifiers, member names, UIDs or bytes cross the UI boundary.
         return {"action": "dicomCatalog", "isSuccess": True, "reasonCodes": [],
                 "sourceBinding": "publicationRevision", "diagnosticOnly": True,
@@ -1434,17 +1465,26 @@ class DriveClient:
                 "reportedMetadataComplete": True,
                 **{k: received[k] for k in ("inventoryEntryCount", "memberCount", "instanceCount", "studyCount")}}
 
-    def _catalog_response(self, response: http.client.HTTPResponse, connection: http.client.HTTPSConnection,
-                          binding: tuple[str, _SourceReceipt], deadline: float) -> dict[str, Any]:
+    def _medical_response(self, response: http.client.HTTPResponse, connection: http.client.HTTPSConnection,
+                          binding: tuple[str, _SourceReceipt], control: VerifiedReadControl,
+                          select_member, frame_check) -> dict[str, Any]:
         from catalog_cli import MAX_CATALOG_BYTES, CatalogCliError, summarize_catalog
 
         refused = {"isSuccess": False}
+        media_type, limit = _CATALOG_MEDIA_TYPE, MAX_CATALOG_BYTES
+        if frame_check:
+            from frame_check import MAX_FRAME_BYTES
+            media_type, limit = _FRAME_MEDIA_TYPE, MAX_FRAME_BYTES
+            if (response.getheader("Pragma", "").strip().lower() != "no-cache"
+                    or response.getheader("X-Content-Type-Options", "").strip().lower() != "nosniff"):
+                return refused
+        deadline = control._deadline
         length = response.getheader("Content-Length")
-        if (response.status != 200 or response.getheader("Content-Type", "").lower() != _CATALOG_MEDIA_TYPE
+        if (response.status != 200 or response.getheader("Content-Type", "").lower() != media_type
                 or response.getheader("Cache-Control", "").lower().strip() != "no-store"
                 or response.getheader("Transfer-Encoding") is not None
                 or response.getheader("Content-Encoding") is not None
-                or not length or not re.fullmatch(r"[1-9][0-9]{0,7}", length) or int(length) > MAX_CATALOG_BYTES):
+                or not length or not re.fullmatch(r"[1-9][0-9]{0,7}", length) or int(length) > limit):
             return refused
         artifact, source = binding
         data = bytearray()
@@ -1452,9 +1492,7 @@ class DriveClient:
             # read1 limits a slow peer to one underlying read per deadline check.
             remaining = int(length)
             while remaining:
-                budget = deadline - time.monotonic()
-                if budget <= 0:
-                    return refused
+                budget = control._remaining()
                 if connection.sock is not None:
                     connection.sock.settimeout(min(budget, self.timeout))
                 block = response.read1(min(remaining, 65536))
@@ -1464,7 +1502,10 @@ class DriveClient:
                 remaining -= len(block)
             if time.monotonic() >= deadline or response.read(1):
                 return refused
-            counts = summarize_catalog(data, artifact, source.revision, source.digest, complete_only=True)
+            if frame_check:
+                return {"isSuccess": frame_check.verify(data, control._remaining)}
+            counts = summarize_catalog(data, artifact, source.revision, source.digest, complete_only=True,
+                                       on_complete=select_member)
             return {"isSuccess": True, **counts} if time.monotonic() < deadline else refused
         except CatalogCliError:
             return refused
@@ -1475,6 +1516,7 @@ class DriveClient:
     def _request(self, method: str, path: str, *, query: Mapping[str, str], body: Mapping[str, Any] | None,
                  callback_text: bool = False, expect_binary: bool = False,
                  catalog_source: tuple[str, _SourceReceipt] | None = None,
+                 select_member=None, frame_check=None,
                  read_control: VerifiedReadControl | None = None) -> dict[str, Any]:
         if catalog_source is not None and read_control is None:
             read_control = VerifiedReadControl()
@@ -1503,6 +1545,10 @@ class DriveClient:
         if query:
             url += "?" + urllib.parse.urlencode(query)
         encoded = json.dumps(body, separators=(",", ":")).encode("utf-8") if body is not None else None
+        if frame_check:
+            from frame_check import MAX_REQUEST_BYTES
+            if not encoded or len(encoded) > MAX_REQUEST_BYTES:
+                raise DriveClientError("frame_request_invalid")
         parsed = urllib.parse.urlsplit(url)
         connection: http.client.HTTPConnection | http.client.HTTPSConnection | None = None
         try:
@@ -1532,7 +1578,8 @@ class DriveClient:
                 _CONSUMER_HEADER: self.config.consumer_id,
             }
             if catalog_source is not None:
-                headers["Accept"] = _CATALOG_MEDIA_TYPE
+                headers["Accept"] = _FRAME_MEDIA_TYPE if frame_check else _CATALOG_MEDIA_TYPE
+                headers["Cache-Control"] = "no-store"
             if encoded is not None:
                 headers["Content-Type"] = "application/json"
             constrain_socket()
@@ -1542,7 +1589,8 @@ class DriveClient:
             if catalog_source is not None:
                 try:
                     remaining()
-                    return self._catalog_response(response, connection, catalog_source, read_control._deadline)
+                    return self._medical_response(response, connection, catalog_source, read_control,
+                                                  select_member, frame_check)
                 finally:
                     response.close()
                     response = None

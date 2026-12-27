@@ -127,7 +127,10 @@
 <button id="cancel-read" hidden>Cancel read</button>
 <output id="read-progress" aria-live="polite"></output>
 <button id="iso-catalog" disabled>Inspect ISO metadata</button>
-<small>Requires a direct acquisition in this session and pinned HTTPS. Shows metadata counts only. Images stay closed.</small>
+<button id="iso-frame" disabled>Verify first ISO frame</button>
+<small>Both checks require a fresh direct acquisition and pinned HTTPS. Metadata shows counts only.
+Frame verification asks Engine for the first DICOM member in path order. The tester checks and discards
+one frame without displaying it. An unsupported first member stops the check.</small>
 <label for="access-purpose">Access purpose</label>
 <input id="access-purpose" value="vault-diagnostics.inspect" maxlength="128">
 <button id="materialize">Materialize verified artifact</button>

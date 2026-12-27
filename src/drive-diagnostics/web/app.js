@@ -25,9 +25,11 @@ function clearGraphPages() {
 clearGraphPages();
 let catalogBinding = null;
 function syncCatalogButton() {
-  byId("iso-catalog").disabled = !!pendingActions || !catalogBinding
+  const disabled = !!pendingActions || !catalogBinding
     || catalogBinding.id !== retainedArtifact || catalogBinding.connection !== connectionId()
     || byId("artifact-id").value.trim() !== retainedArtifact;
+  byId("iso-catalog").disabled = disabled;
+  byId("iso-frame").disabled = disabled;
 }
 syncCatalogButton();
 function clearResult(message = "Selection changed. Run an action to refresh the diagnostic result.") {
@@ -155,16 +157,38 @@ function render(action, data, retryToken = null, payload = {}) {
       && (!data.scopeId || !data.invocationRef)) {
     data = {isSuccess: false, reasonCodes: ["diagnostic_response_invalid"]};
   }
+  // Rebuild the verdict before rendering so an unexpected bridge payload
+  // cannot put member identifiers, sample bytes or provider text on screen.
+  if (action === "dicomFrame") {
+    const verified = data.action === action && data.isSuccess === true && data.frameDeliveryVerified === true
+      && data.sourceBinding === "publicationRevision" && data.diagnosticOnly === true
+      && data.openVerified === false && data.displayVerified === false
+      && Array.isArray(data.reasonCodes) && data.reasonCodes.length === 0 && Object.keys(data).length === 8;
+    const reasons = ["frame_member_unavailable", "frame_read_refused", "frame_transport_failed",
+      "capability_unavailable", "catalog_publication_required", "catalog_source_unavailable",
+      "catalog_read_refused", "engine_read_in_progress", "engine_verified_read_source_changed",
+      "engine_verified_read_cancelled", "engine_verified_read_timeout", "diagnostic_transport_failed",
+      "diagnostic_configuration_required", "diagnostic_request_failed", "verified_read_expired",
+      "verified_read_closure_unconfirmed"];
+    if (!verified) {
+      const reason = data.isSuccess === false && Array.isArray(data.reasonCodes) && data.reasonCodes.length === 1
+        && reasons.includes(data.reasonCodes[0]) ? data.reasonCodes[0] : "diagnostic_response_invalid";
+      data = {isSuccess: false, reasonCodes: [reason]};
+    }
+  }
   // HTTP success is transport evidence only; Engine's result controls the status.
   const success = data.isSuccess === true;
   byId("status").dataset.failed = String(!success);
   byId("status").textContent = success ? "Engine request succeeded." : "Request did not complete successfully. See reason codes below.";
   byId("result").textContent = JSON.stringify(data, null, 2);
-  if (action === "verifiedRead" && data.reasonCodes?.includes("verified_read_closure_unconfirmed")) {
+  if (isTicketedRead(action) && data.reasonCodes?.includes("verified_read_closure_unconfirmed")) {
     byId("status").textContent = "Read may still be stopping. Check its status before starting another read.";
   }
   if (action === "verifiedRead" && success) {
     byId("status").textContent = "Verified " + data.verifiedBytesRead + " bytes. The file was not opened.";
+  }
+  if (action === "dicomFrame" && success) {
+    byId("status").textContent = "Verified one ISO frame delivery. The tester discarded the pixels without displaying them.";
   }
   if (action === "dicomCatalog" && success) {
     byId("status").textContent = "Engine reported ISO metadata. No images were decoded or displayed.";
@@ -368,15 +392,20 @@ function validateReadResult(result, payload, expected) {
   return result;
 }
 
-async function readWithProgress(payload, isCurrent, recovery) {
+function isTicketedRead(action) {
+  return action === "verifiedRead" || action === "dicomFrame";
+}
+
+async function readWithProgress(action, payload, isCurrent, recovery) {
   clearResult(recovery ? "Checking read status…" : "Checking source…");
   const started = recovery ? {state:"pending", readId:recovery.ticket.readId}
-    : await readAction("verifiedReadBegin", payload);
+    : await readAction(action + "Begin", payload);
   if (started?.state !== "pending" || typeof started.readId !== "string" ||
       !/^[0-9a-f]{32}$/.test(started.readId)) throw new SyntaxError();
   const ticket = {readId: started.readId};
-  // The reader has a 600 s absolute deadline. Allow time for local closure.
-  let end = Date.now() + (recovery ? 15000 : 615000);
+  // Allow 15 seconds for cleanup after the corresponding reader deadline.
+  const deadlineMs = action === "dicomFrame" ? 30000 : 600000;
+  let end = Date.now() + 15000 + (recovery ? 0 : deadlineMs);
   let stop = !!recovery;
   let requested = recovery?.requested ?? false;
   let closed = false;
@@ -387,9 +416,9 @@ async function readWithProgress(payload, isCurrent, recovery) {
     if (isCurrent()) {
       // Only this closure holds the original local ticket. Never recreate a
       // read just because the response was lost.
-      checkStoppedRead = () => run("verifiedRead", payload, {ticket, previous, expected, requested});
+      checkStoppedRead = () => run(action, payload, {ticket, previous, expected, requested});
     }
-    return {action:"verifiedRead", isSuccess:false, reasonCodes:["verified_read_closure_unconfirmed"]};
+    return {action, isSuccess:false, reasonCodes:["verified_read_closure_unconfirmed"]};
   };
   const cancel = () => {
     stop = true;
@@ -427,7 +456,9 @@ async function readWithProgress(payload, isCurrent, recovery) {
       }
       if (value?.state === "closed") {
         closed = true;
-        return validateReadResult(value.result, payload, expected);
+        if (value.result?.action !== action) throw new SyntaxError();
+        // The frame-specific allowlist in render() handles this verdict.
+        return action === "dicomFrame" ? value.result : validateReadResult(value.result, payload, expected);
       }
       const count = value?.bytesRead, total = value?.totalBytes;
       if (value?.state !== "pending" || !Number.isSafeInteger(count) || !Number.isSafeInteger(total) ||
@@ -497,8 +528,8 @@ async function run(action, payload = {}, recovery = null) {
     let response;
     let data;
     try {
-      if (action === "verifiedRead") {
-        data = await readWithProgress(payload, isCurrent, recovery);
+      if (isTicketedRead(action)) {
+        data = await readWithProgress(action, payload, isCurrent, recovery);
       } else {
         response = await fetch("/action", {method: "POST", credentials: "same-origin",
           headers: {"Content-Type": "application/json", "X-Drive-CSRF": csrf},
@@ -568,7 +599,7 @@ document.querySelectorAll("[data-action]").forEach(button => button.addEventList
 byId("connection").addEventListener("change", () => resetFolders({clearResult: true}));
 function invalidatePendingRead() {
   forgetRecovery();
-  if (activeRequest?.action !== "verifiedRead") return;
+  if (!isTicketedRead(activeRequest?.action)) return;
   activeRequest = null;
   clearResult();
   stopRead?.();
@@ -637,6 +668,10 @@ byId("acquire").addEventListener("click", () => run("acquire", {
 }));
 byId("inspect").addEventListener("click", () => runRetained("inspect"));
 byId("verify").addEventListener("click", () => runRetained("verify", {purpose: byId("access-purpose").value.trim()}));
+byId("iso-frame").addEventListener("click", () => {
+  syncCatalogButton();
+  if (!byId("iso-frame").disabled) return runRetained("dicomFrame");
+});
 byId("iso-catalog").addEventListener("click", () => {
   syncCatalogButton();
   if (!byId("iso-catalog").disabled) return runRetained("dicomCatalog");

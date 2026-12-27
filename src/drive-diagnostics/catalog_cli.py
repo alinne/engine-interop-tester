@@ -2,7 +2,8 @@
 
 Engine owns authentication, source access and DICOM validation. The CLI path
 requires an explicitly configured prebuilt executable. The HTTPS tester reuses
-only the count projection. Neither path decodes pixels or displays images.
+the count projection and can bind a separate, explicit frame request to
+the complete catalog. The CLI never selects a member or requests pixels.
 """
 
 from __future__ import annotations
@@ -315,7 +316,8 @@ def _complete_inventory(value: dict) -> None:
 
 
 def summarize_catalog(raw: bytes, artifact_id: str, revision: int, source_sha256: str,
-                      *, complete_only: bool = False) -> dict[str, object]:
+                      *, complete_only: bool = False,
+                      on_complete: Callable[[dict], None] | None = None) -> dict[str, object]:
 
     if len(raw) > MAX_CATALOG_BYTES:
         raise CatalogCliError("catalog_output_too_large")
@@ -340,7 +342,7 @@ def summarize_catalog(raw: bytes, artifact_id: str, revision: int, source_sha256
                                       "revision": revision, "sha256": source_sha256}):
             raise ValueError()
         inventory, inspection, acceptance = value["inventory"], value["inspection"], value["acceptance"]
-        if complete_only:
+        if complete_only or on_complete is not None:
             _complete_inventory(value)
         status = inventory["status"]
         if status not in ("Supported", "Invalid", "Unsupported", "LimitExceeded"):
@@ -355,6 +357,8 @@ def summarize_catalog(raw: bytes, artifact_id: str, revision: int, source_sha256
             if not isinstance(items, list) or len(items) > _MAX_COUNT:
                 raise ValueError()
             result[name] = len(items)
+        if on_complete is not None:
+            on_complete(value)
         return result
     except (ValueError, KeyError, TypeError, RecursionError, IndexError, AttributeError):
         raise CatalogCliError("catalog_output_invalid") from None
