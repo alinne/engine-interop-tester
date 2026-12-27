@@ -209,6 +209,24 @@ async function checkCannotContinue() {
       assert.equal(element('result').textContent, 'No current result.');
       break;
     }
+    case 'graph-edited': {
+      await click('graph-prepare-browse', ticket('a'));
+      const count = requests.length;
+      for (const [id, value] of [['graph-invocation-ref', 'b'.repeat(64)],
+          ['graph-scope-id', 'other'], ['graph-kind', 'acquire']]) {
+        const field = element(id);
+        const original = field.value;
+        field.value = value;
+        await click('graph-submit');
+        assert.equal(requests.length, count);
+        assert.deepEqual(result().reasonCodes, ['graph_binding_mismatch']);
+        field.value = original;
+      }
+      await click('graph-submit', graphPage('a', null));
+      assert.equal(requests.length, count + 1);
+      assert.equal(requests.at(-1).graphInvocationRef, 'a'.repeat(64));
+      break;
+    }
     case 'graph-submit':
       await click('graph-prepare-browse', ticket('a'));
       await click('graph-submit', graphPage('a', 'graph-page'));
@@ -355,7 +373,7 @@ async function checkCannotContinue() {
                          "stale-same-account", "graph-submit", "invalid-json", "http-error", "invalid-token",
                          "overlong-token", "conflicting-token", "missing-token", "terminal-error", "failed-acquire",
                          "catalog", "catalog-late", "catalog-manual",
-                         "graph-pages", "graph-reset", "graph-error", "graph-cycle"):
+                         "graph-pages", "graph-reset", "graph-error", "graph-cycle", "graph-edited"):
             with self.subTest(scenario=scenario):
                 result = subprocess.run(
                     ["node", "-e", script, str(app), scenario],
@@ -485,6 +503,10 @@ vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
   assert.equal(graphPayload.connectionId, 'connection-1');
   assert.equal(graphPayload.locationKind, 'my_drive_root');
   assert.equal(graphPayload.locationRef, undefined);
+  listeners.get('folder:change')();
+  assert.equal(context.graphBrowsePayload().locationRef, folderRef);
+  assert.equal(context.graphBrowsePayload().driveId, 'drive-1');
+  assert.equal(requests.length, 0);
   await listeners.get('open-folder:click')();
   assert.equal(requests.length, 1);
   assert.equal(requests[0].action, 'browse');

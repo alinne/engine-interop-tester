@@ -2081,6 +2081,38 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             with self.assertRaisesRegex(DriveClientError, "continuation_token_scope_mismatch"):
                 self.client.execute("graphPrepareBrowse", follow)
 
+    def test_page_graph_reload_with_selected_connection_remains_observation_only(self):
+        handle = {"graphKind": "browse", "graphScopeId": "scope-recovered",
+                  "graphInvocationRef": "a" * 64, "connectionId": "conn-1"}
+        cursor = observation_cursor("scope-recovered")
+        snapshot = {"projection": observation_projection("scope-recovered"), "nextCursor": cursor}
+        status = {"httpStatus": 200, "invocationRef": "a" * 64, "status": {**snapshot, "status": "Running"}}
+        watch = {"httpStatus": 200, "invocationRef": "a" * 64,
+                 "watch": {**snapshot, "cursor": cursor, "changedJobs": []}}
+        with mock.patch.object(self.client, "_request", side_effect=[status, watch]) as request:
+            self.assertTrue(self.client.execute("graphStatus", handle)["isSuccess"])
+            self.assertTrue(self.client.execute("graphWatch", {**handle, "graphCursor": cursor})["isSuccess"])
+            self.assertIsNone(self.client._graph_bindings["browse"]["connectionId"])
+            with self.assertRaisesRegex(DriveClientError, "graph_binding_mismatch"):
+                self.client.execute("graphStatus", {"graphKind": "browse", "connectionId": "conn-1"})
+            for action in ("graphSubmitBrowse", "graphCancel"):
+                with self.assertRaisesRegex(DriveClientError, "graph_not_prepared"):
+                    self.client.execute(action, {**handle, "idempotencyKey": "cancel-1"})
+            self.assertEqual(2, request.call_count)
+
+    def test_page_graph_rejects_unbound_outer_cursor(self):
+        ticket = {"isSuccess": True, "invocationRef": "a" * 64, "scopeId": "scope-browse",
+                  "rootJobId": "job-browse", "graphHash": "b" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
+        response = {**ticket, "status": "Completed", "continuationToken": "unbound",
+                    "output": {"connectionId": "conn-1", "isSuccess": True,
+                               "result": {"isSuccess": True, "assets": [], "collections": []}}}
+        with mock.patch.object(self.client, "_request", side_effect=[ticket, response]):
+            self.client.execute("graphPrepareBrowse", {"connectionId": "conn-1"})
+            result = self.client.execute("graphSubmitBrowse", {"graphKind": "browse"})
+            self.assertFalse(result["isSuccess"])
+            self.assertNotIn("continuationToken", result)
+            self.assertIsNone(self.client._browse_chain)
+
     def test_page_graph_cross_account_operations_refused_before_dispatch(self):
         self.client._connection_ids.add("conn-2")
         ticket = {"isSuccess": True, "invocationRef": "a" * 64, "scopeId": "scope-browse",

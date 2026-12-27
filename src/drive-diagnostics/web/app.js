@@ -12,9 +12,17 @@ const browseHistory = new Set();
 let activeRequest = null;
 let pendingActions = 0;
 let folderRecords = new Map();
-let graphPreparedKind = null;
+let preparedGraph = null;
+let graphBrowsePage = null;
+const graphHistory = new Set();
 const byId = id => document.getElementById(id);
 const connectionId = () => byId("connection").value;
+function clearGraphPages() {
+  graphBrowsePage = null;
+  graphHistory.clear();
+  byId("graph-next-page").hidden = true;
+}
+clearGraphPages();
 let catalogBinding = null;
 function syncCatalogButton() {
   byId("iso-catalog").disabled = !!pendingActions || !catalogBinding
@@ -46,7 +54,10 @@ function clearFiles({resetBrowse = true, clearArtifact = false} = {}) {
     byId("artifact-id").value = "";
     renderRetainedArtifact(null);
   }
-  if (resetBrowse) graphPreparedKind = null;
+  if (resetBrowse) {
+    preparedGraph = null;
+    clearGraphPages();
+  }
 }
 function resetFolders({clearResult: resetResult = false} = {}) {
   byId("folder").replaceChildren(new Option("Load folders for this connection", ""));
@@ -116,22 +127,33 @@ function publicationPayload() {
     idempotencyKey: byId("publication-idempotency").value.trim()
   };
 }
-function render(action, data, retryToken = null) {
+function render(action, data, retryToken = null, payload = {}) {
   let next = null;
-  if (action === "browse" && data.isSuccess === true) {
+  const graphBrowse = action === "graphSubmitBrowse";
+  if (graphBrowse && data.isSuccess && (!graphBrowsePage || data.graphOutput?.kind !== "browse"
+      || data.graphOutput.connectionId !== graphBrowsePage.connectionId
+      || data.scopeId !== payload.graphScopeId || data.invocationRef !== payload.graphInvocationRef)) {
+    data = {isSuccess: false, reasonCodes: ["graph_binding_mismatch"]};
+  }
+  if ((action === "browse" || graphBrowse) && data.isSuccess === true) {
+    const history = graphBrowse ? graphHistory : browseHistory;
     next = data.continuationToken ?? data.nextPageToken ?? null;
     if ((next !== null && (typeof next !== "string" || !next.trim() || next.length > 4096))
         || (data.nextPageToken != null && data.nextPageToken !== next)
-        || (!next && data.hasMore === true)) {
+        || (data.hasMore !== undefined && data.hasMore !== !!next)) {
       data = {isSuccess: false, reasonCodes: ["diagnostic_response_invalid"]};
       next = null;
-    } else if (next && browseHistory.has(next)) {
+    } else if (next && history.has(next)) {
       data = {isSuccess: false, reasonCodes: ["continuation_token_repeated"]};
-    } else if (next && browseHistory.size >= MAX_BROWSE_CURSORS) {
+    } else if (next && history.size >= MAX_BROWSE_CURSORS) {
       data = {isSuccess: false, reasonCodes: ["continuation_history_limit"]};
     } else if (next) {
-      browseHistory.add(next);
+      history.add(next);
     }
+  }
+  if (["graphPrepareBrowse", "graphPrepareAcquire"].includes(action) && data.isSuccess
+      && (!data.scopeId || !data.invocationRef)) {
+    data = {isSuccess: false, reasonCodes: ["diagnostic_response_invalid"]};
   }
   // HTTP success is transport evidence only; Engine's result controls the status.
   const success = data.isSuccess === true;
@@ -167,6 +189,18 @@ function render(action, data, retryToken = null) {
   }
   if (action === "browse" || action === "graphSubmitBrowse") {
     clearFiles({resetBrowse: false, clearArtifact: true});
+    if (graphBrowse) {
+      if (success) {
+        const {continuationToken: previous, ...location} = graphBrowsePage;
+        browseContext = location;
+      }
+      if (success && next) {
+        graphBrowsePage = {...browseContext, continuationToken: next};
+        byId("graph-next-page").hidden = false;
+      } else {
+        clearGraphPages();
+      }
+    }
     const collections = success ? data.collections || [] : [];
     folderRecords = new Map(collections.map(item => [String(item.collectionRef || item.collectionId || ""), item]));
     const folderSelect = byId("folder");
@@ -178,7 +212,7 @@ function render(action, data, retryToken = null) {
     if (success && browseContext?.locationRef) byId("folder").value = browseContext.locationRef;
     renderAssets(success ? (data.assets || data.items || []) : []);
     // Never send a graph result's cursor through the direct browse action.
-    continuationToken = success ? next : retryToken;
+    continuationToken = graphBrowse ? null : (success ? next : retryToken);
     if (!continuationToken) browseHistory.clear();
     if (!success && !retryToken) browseContext = null;
   }
@@ -202,9 +236,13 @@ function render(action, data, retryToken = null) {
   if (["graphSubmitAcquire", "graphStatus"].includes(action) && success && data.retainedArtifact) {
     renderRetainedArtifact(data.retainedArtifact);
   }
+  if (action === "graphPrepareBrowse" && !success) clearGraphPages();
   if (["graphPrepareBrowse", "graphPrepareAcquire"].includes(action) && success) {
-    graphPreparedKind = action === "graphPrepareBrowse" ? "browse" : "acquire";
-    byId("graph-kind").value = graphPreparedKind;
+    preparedGraph = {graphKind: action === "graphPrepareBrowse" ? "browse" : "acquire",
+      connectionId: payload.connectionId, graphScopeId: data.scopeId, graphInvocationRef: data.invocationRef};
+    byId("graph-kind").value = preparedGraph.graphKind;
+    byId("graph-cursor").value = "";
+    if (action === "graphPrepareBrowse") graphBrowsePage = payload;
   }
   if (["graphStatus", "graphWatch"].includes(action) && success) {
     byId("status").textContent = action === "graphWatch"
@@ -422,7 +460,23 @@ async function run(action, payload = {}, recovery = null) {
     byId("consent").hidden = true;
     byId("consent").removeAttribute("href");
   }
-  if (action === "browse" && !payload.continuationToken) browseHistory.clear();
+  if (action === "browse") {
+    if (!payload.continuationToken) browseHistory.clear();
+    clearGraphPages();
+    if (preparedGraph?.graphKind === "browse") preparedGraph = null;
+  }
+  if (action === "graphPrepareBrowse" || action === "graphPrepareAcquire") {
+    preparedGraph = null;
+    if (action === "graphPrepareBrowse") {
+      if (!payload.continuationToken) clearGraphPages();
+      graphBrowsePage = null;
+      byId("graph-next-page").hidden = true;
+      continuationToken = null;
+      browseHistory.clear();
+      byId("pagination").hidden = true;
+      byId("next-page").hidden = true;
+    }
+  }
   // A reset invalidates even a later selection of the same account. Never
   // rebind artifacts, graph recovery fields or pages from an older request.
   const request = {action, connection: connectionId()};
@@ -472,7 +526,7 @@ async function run(action, payload = {}, recovery = null) {
         byId("artifact-id").value = "";
       }
     }
-    render(action, data);
+    render(action, data, null, payload);
   } catch (_) {
     if (isCurrent()) render(action, {isSuccess: false, reasonCodes: ["diagnostic_response_invalid"]});
   } finally {
@@ -528,7 +582,12 @@ byId("artifact-id").addEventListener("input", () => {
   }
 });
 byId("view").addEventListener("change", changeBrowseView);
-byId("folder").addEventListener("change", invalidateBrowseContext);
+byId("folder").addEventListener("change", () => {
+  invalidateBrowseContext();
+  // Only an explicit choice changes the graph target. Rendering options or
+  // restoring a select value must not redirect a new graph to a child folder.
+  browseContext = selectedFolderBrowsePayload();
+});
 function selectedFolderBrowsePayload() {
   const connection = connectionId();
   const selectedRef = byId("folder").value;
@@ -618,6 +677,8 @@ function graphRecoveryPayload({includeCursor = false} = {}) {
     return {error: "graph_recovery_fields_required"};
   }
   const payload = {graphKind: byId("graph-kind").value};
+  if (connectionId()) payload.connectionId = connectionId();
+  else if (!scopeId) return {error: "graph_recovery_fields_required"};
   if (scopeId) {
     payload.graphScopeId = scopeId;
     payload.graphInvocationRef = invocationRef;
@@ -635,10 +696,24 @@ function graphRecoveryPayload({includeCursor = false} = {}) {
   return {payload};
 }
 byId("graph-prepare-browse").addEventListener("click", () => run("graphPrepareBrowse", graphBrowsePayload()));
+byId("graph-next-page").addEventListener("click", () => {
+  if (pendingActions || !graphBrowsePage?.continuationToken || byId("graph-next-page").hidden
+      || graphBrowsePage.connectionId !== connectionId()) return;
+  return run("graphPrepareBrowse", graphBrowsePage);
+});
 byId("graph-prepare-acquire").addEventListener("click", () => run("graphPrepareAcquire", graphAcquirePayload()));
 byId("graph-submit").addEventListener("click", () => {
-  if (!graphPreparedKind) return render("graphSubmit", {isSuccess: false, reasonCodes: ["graph_not_prepared"]});
-  run(graphPreparedKind === "browse" ? "graphSubmitBrowse" : "graphSubmitAcquire", {graphKind: graphPreparedKind});
+  const ticket = preparedGraph;
+  if (!ticket || ticket.connectionId !== connectionId()) {
+    return render("graphSubmit", {isSuccess: false, reasonCodes: ["graph_not_prepared"]});
+  }
+  if (ticket.graphKind !== byId("graph-kind").value
+      || ticket.graphScopeId !== byId("graph-scope-id").value.trim()
+      || ticket.graphInvocationRef !== byId("graph-invocation-ref").value.trim()) {
+    return render("graphSubmit", {isSuccess: false, reasonCodes: ["graph_binding_mismatch"]});
+  }
+  preparedGraph = null;
+  return run(ticket.graphKind === "browse" ? "graphSubmitBrowse" : "graphSubmitAcquire", ticket);
 });
 byId("graph-status").addEventListener("click", () => {
   const recovery = graphRecoveryPayload();
@@ -655,7 +730,11 @@ byId("graph-cancel").addEventListener("click", () => {
   if (!/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey)) {
     return render("graphCancel", {isSuccess: false, reasonCodes: ["graph_cancel_idempotency_key_required"]});
   }
-  run("graphCancel", {graphKind: byId("graph-kind").value, idempotencyKey});
+  const recovery = graphRecoveryPayload();
+  if (recovery.error || !connectionId()) {
+    return render("graphCancel", {isSuccess: false, reasonCodes: [recovery.error || "graph_not_prepared"]});
+  }
+  run("graphCancel", {...recovery.payload, idempotencyKey});
 });
 fetch("/session", {credentials: "same-origin"}).then(response => {
   if (!response.ok) throw new Error();

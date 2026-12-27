@@ -441,6 +441,31 @@ class _SourceReceipt:
                 and (self.revision is None or str(self.revision) == observation["revision"]))
 
 
+@dataclass
+class _BrowseChain:
+    """Only the next opaque cursor from the same listing may advance it."""
+    graph: bool
+    connection: str
+    location: dict[str, Any]
+    seen: set[str]
+    cursor: str | None = None
+
+    def advance(self, result: Mapping[str, Any]) -> str | None:
+        cursor = result.get("continuationToken", result.get("nextPageToken"))
+        if (cursor is not None and (not isinstance(cursor, str) or not cursor.strip() or len(cursor) > 4096)
+                or result.get("nextPageToken", cursor) != cursor
+                or "hasMore" in result and result["hasMore"] is not bool(cursor)):
+            return "engine_response_invalid"
+        if cursor is not None:
+            if cursor in self.seen:
+                return "continuation_token_repeated"
+            if len(self.seen) >= 128:
+                return "continuation_history_limit"
+            self.seen.add(cursor)
+        self.cursor = cursor
+        return None
+
+
 class DriveClient:
     """Small consumer for projected Engine Drive routes.
 
@@ -473,6 +498,7 @@ class DriveClient:
         # request and route binding together so a UI cannot mix an invocation
         # with another account, location, or acquisition request.
         self._graph_bindings: dict[str, dict[str, Any]] = {}
+        self._browse_chain: _BrowseChain | None = None
 
     @property
     def config(self) -> Config:
@@ -655,6 +681,14 @@ class DriveClient:
             if stopped:
                 return {"action": action, "isSuccess": False, "reasonCodes": [stopped]}
             return result
+        chain = None
+        if action in {"browse", "graphPrepareBrowse"}:
+            # Consume before dispatch. A response failure or lost graph prepare
+            # cannot make the previous page available for another submission.
+            chain = self._browse_chain_for(body, graph=action == "graphPrepareBrowse")
+            self._browse_chain = None
+        elif action == "graphSubmitBrowse":
+            chain = self._graph_bindings["browse"].get("pages")
         result = self._request(
             operation["method"],
             self._path(operation["path"], action, route_body),
@@ -662,6 +696,8 @@ class DriveClient:
             body=request_body,
             expect_binary=False,
         )
+        if (action == "browse" or action.startswith("graph")) and epoch != self._binding_epoch:
+            return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
         expected_artifact_id = (
             body.get("__routeArtifactId")
             if action == "verify" and isinstance(body, Mapping)
@@ -679,6 +715,13 @@ class DriveClient:
         if action in {"graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse", "graphSubmitAcquire", "graphStatus", "graphWatch", "graphCancel"}:
             graph_kind = payload.get("graphKind") if isinstance(payload, Mapping) else None
             result = self._project_graph_result(action, raw_result, result, graph_kind=graph_kind)
+        if action in {"browse", "graphSubmitBrowse"} and chain is not None and result.get("isSuccess"):
+            problem = chain.advance(result)
+            if problem:
+                if action == "graphSubmitBrowse":
+                    self._remember_graph_submit(action, result)
+                return {"action": action, "isSuccess": False, "reasonCodes": [problem]}
+            self._browse_chain = chain if chain.cursor else None
         if action == "start" and result.get("isSuccess"):
             state = result.get("state")
             url = result.get("authorizationUrl")
@@ -724,6 +767,8 @@ class DriveClient:
             self._remember_artifacts(result, selected_connection)
         elif action in {"graphPrepareBrowse", "graphPrepareAcquire"} and result.get("isSuccess"):
             self._remember_graph_prepare(action, result, body)
+            if action == "graphPrepareBrowse" and "browse" in self._graph_bindings:
+                self._graph_bindings["browse"]["pages"] = chain
         elif action in {"graphSubmitBrowse", "graphSubmitAcquire"}:
             self._remember_graph_submit(action, result)
             if action == "graphSubmitBrowse" and result.get("isSuccess"):
@@ -1062,11 +1107,35 @@ class DriveClient:
             raise DriveClientError("engine_contract_path_unsupported")
         return path
 
-    def _graph_binding_for_payload(self, graph_kind: str, payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    def _browse_chain_for(self, body: Mapping[str, Any], *, graph: bool) -> _BrowseChain:
+        location = dict(body["location"])
+        token = location.pop("continuationToken", None)
+        if token is None:
+            return _BrowseChain(graph, body["connectionId"], location, set())
+        chain = self._browse_chain
+        if (chain is None or token != chain.cursor or chain.graph != graph
+                or chain.connection != body["connectionId"] or chain.location != location):
+            raise DriveClientError("continuation_token_scope_mismatch")
+        return chain
+
+    def _graph_binding_for_payload(self, graph_kind: str, payload: Mapping[str, Any], *,
+                                   recover: bool = True) -> dict[str, Any] | None:
         """Use memory when present, or explicitly recover only an opaque ticket handle."""
         binding = self._graph_bindings.get(graph_kind)
         supplied_scope = payload.get("graphScopeId")
         supplied_invocation = payload.get("graphInvocationRef")
+        # The browser's account is a local precondition, never a replacement
+        # for the connection bound to a prepared request. Handle-only recovery
+        # cannot attribute an unknown ticket to the currently selected account.
+        if not recover and (not binding or binding.get("recovered")):
+            raise DriveClientError("graph_not_prepared")
+        if "connectionId" in payload:
+            connection = payload["connectionId"]
+            handle_only = (recover and supplied_scope is not None and supplied_invocation is not None
+                           and (binding is None or binding.get("recovered")))
+            if (not isinstance(connection, str) or not connection or connection not in self._connection_ids
+                    or not handle_only and (not binding or connection != binding.get("connectionId"))):
+                raise DriveClientError("graph_binding_mismatch")
         if supplied_scope is None and supplied_invocation is None:
             return binding
         if not isinstance(supplied_scope, str) or not _valid_graph_scope_id(supplied_scope):
@@ -1091,7 +1160,8 @@ class DriveClient:
             self._graph_bindings[graph_kind] = binding
         return binding
 
-    def _bound_body(self, action: str, payload: Mapping[str, Any] | None) -> dict[str, Any]:
+    def _bound_body(self, action: str, payload: Mapping[str, Any] | None, *,
+                    graph_browse: bool = False) -> dict[str, Any]:
         if not isinstance(payload, Mapping):
             raise DriveClientError("request_payload_required")
         connection_id = payload.get("connectionId")
@@ -1109,7 +1179,7 @@ class DriveClient:
         if action in {"graphStatus", "graphWatch", "graphCancel"}:
             if graph_kind not in {"browse", "acquire"}:
                 raise DriveClientError("graph_kind_required")
-            binding = self._graph_binding_for_payload(graph_kind, payload)
+            binding = self._graph_binding_for_payload(graph_kind, payload, recover=action != "graphCancel")
             if not binding:
                 raise DriveClientError("graph_not_prepared")
             if action == "graphCancel":
@@ -1144,7 +1214,7 @@ class DriveClient:
         if action in {"graphSubmitBrowse", "graphSubmitAcquire"}:
             if graph_kind not in {"browse", "acquire"}:
                 raise DriveClientError("graph_kind_required")
-            binding = self._graph_bindings.get(graph_kind)
+            binding = self._graph_binding_for_payload(graph_kind, payload, recover=False)
             if not binding:
                 raise DriveClientError("graph_not_prepared")
             if binding.get("submitted"):
@@ -1166,7 +1236,7 @@ class DriveClient:
             if existing and existing.get("statusTerminal") is not True:
                 raise DriveClientError("graph_reconciliation_required")
             base_action = "browse" if graph_kind == "browse" else "acquire"
-            body = self._bound_body(base_action, payload)
+            body = self._bound_body(base_action, payload, graph_browse=kind == "browse")
             return {**body, "__graphKind": graph_kind}
         if graph_kind is not None:
             raise DriveClientError("graph_action_unsupported")
@@ -1249,12 +1319,14 @@ class DriveClient:
                 location["pageSize"] = page_size
             continuation = payload.get("continuationToken")
             if continuation is not None:
-                if not isinstance(continuation, str) or not continuation:
+                if not isinstance(continuation, str) or not continuation.strip() or len(continuation) > 4096:
                     raise DriveClientError("continuation_token_invalid")
                 location["continuationToken"] = continuation
             if location_kind in {"folder", "shared_drive"} and not location.get("locationRef"):
                 raise DriveClientError("browse_location_reference_required")
             body = {"connectionId": connection_id, "location": location}
+            if continuation is not None:
+                self._browse_chain_for(body, graph=graph_browse)
             return body
         if action == "revoke":
             return {"connectionId": connection_id}
@@ -1794,6 +1866,7 @@ class DriveClient:
         self._pending_receipts.clear()
         self._last_collection_connection = None
         self._graph_bindings = {}
+        self._browse_chain = None
 
     def _remember_graph_prepare(self, action: str, result: Mapping[str, Any], body: Mapping[str, Any] | None) -> None:
         kind = "browse" if action == "graphPrepareBrowse" else "acquire"
@@ -1913,13 +1986,17 @@ class DriveClient:
             return self._graph_binding_failure(output)
         if kind == "browse":
             connection_id = binding.get("connectionId")
-            if not _bound_browse_page(graph_output, connection_id):
+            # Pagination belongs exclusively to the connection-bound result.
+            if (any(key in raw or key in graph_output for key in ("continuationToken", "nextPageToken", "hasMore"))
+                    or not _bound_browse_page(graph_output, connection_id)):
                 return self._graph_binding_failure(output)
             page = graph_output["result"]
             collections = [_safe_record(item) for item in page["collections"] if isinstance(item, Mapping)]
             assets = [_safe_record(item) for item in page["assets"] if isinstance(item, Mapping)]
             output["graphOutput"] = {"kind": "browse", "connectionId": connection_id,
                                      "collections": collections, "assets": assets}
+            if type(raw.get("status")) is int and raw["status"] == 0:
+                output["graphStatuses"] = ["Completed"]
             output["collections"] = collections
             output["assets"] = assets
             cursor = page.get("continuationToken")
@@ -2235,7 +2312,7 @@ def _bound_browse_page(envelope: Mapping[str, Any], connection_id: Any) -> bool:
 
     cursor = page.get("continuationToken")
     if (not matches(page) or "nextPageToken" in page
-            or cursor is not None and (not isinstance(cursor, str) or not cursor or len(cursor) > 4096)
+            or cursor is not None and (not isinstance(cursor, str) or not cursor.strip() or len(cursor) > 4096)
             or "hasMore" in page and page["hasMore"] is not bool(cursor)):
         return False
     return all(isinstance(page.get(key), list) and all(matches(row) for row in page[key])

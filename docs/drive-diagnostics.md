@@ -36,7 +36,10 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    treated as proof that the operational connection registry is ready.
 4. Select a connection and browse My Drive, Shared with me, Shared drives, or a selected shared-drive
    folder through the optional canonical browse projection. Continuation cursors are sent back only
-   with the same connection and view. The legacy folder/file routes remain available for comparison.
+   with the same connection, location, page size and browse mode. The tester rejects repeated
+   cursors and tracks at most 128 distinct continuation tokens per listing. Refreshing the
+   connections clears the page and ticket bindings, even if you select the same account again.
+   The legacy folder/file routes remain available for comparison.
 5. Select one ISO/DICOM candidate and explicitly acquire it through the retained-source operation,
    then inspect, verify, materialize, tombstone, or permanently delete the returned opaque artifact
    reference when those optional routes are projected. After a reload, the retained-artifact ID
@@ -48,10 +51,15 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    opens bytes, or falls back to the legacy public import path. Provider resource keys, raw refs,
    local paths and content are removed from the browser projection.
 6. Prepare and explicitly submit browse/acquire graphs using Engine-issued invocation handles.
+   When a browse graph returns another page, choose **Prepare next browse page** and then
+   **Submit prepared graph**. Each page requires a fresh ticket. Direct browsing and graph
+   observation use separate cursors. Keep the displayed graph kind, scope and invocation
+   unchanged when submitting a prepared ticket.
    Reconcile status, watch from an Engine cursor, request cancellation with an idempotency key, and
    recover the opaque retained artifact descriptor from durable job status. After a reload, status
-   and watch accept only the explicitly entered scope and invocation handle; watch cursors are
-   scope-bound, bounded, and held only in process memory. A retry requires status reconciliation
+   and watch require the saved scope and invocation handle. A recovered handle permits
+   observation only, even with a connection selected. It cannot submit or cancel a job.
+   Watch cursors are scope-bound, bounded, and held only in process memory. A retry requires status reconciliation
    and a fresh prepare; the tester never automatically resubmits an uncertain import. Sanitized
    transport failures remain failures even when a host returns HTTP 200 with an unsuccessful
    semantic result. A successful response with a mismatched invocation or connection binding is
