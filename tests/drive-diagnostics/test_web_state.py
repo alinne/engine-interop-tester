@@ -244,6 +244,51 @@ async function checkCannotContinue() {
       assert.equal(element('next-page').hidden, true);
       await checkCannotContinue();
       break;
+    case 'frame-browse-recovery':
+    case 'frame-folder-recovery': {
+      // Include the controls that run() re-enables when a request settles.
+      ui.document.querySelectorAll = sel => sel === 'button, select'
+        ? ['cancel-read', 'folders', 'open-folder', 'next-page', 'iso-frame'].map(element) : [];
+      // An unresolved frame read must keep the original continuation and its location together.
+      const child = process.argv[2] === 'frame-browse-recovery';
+      if (child) {
+        element('folder').value = 'folder1';
+        element('folder').change();
+        await click('open-folder', page('A'));
+      } else {
+        // Exercise a listed child without first opening it.
+        element('folder').value = 'folder1';
+      }
+      ui.render('acquire', {isSuccess: true, retainedArtifactId: 'acquired-id'});
+      const handle = {state: 'pending', readId: '2'.repeat(32)};
+      const lost = () => new Error('offline');
+      replies.push(handle, lost(), {state: 'stopping'}, lost(), lost());
+      await element('iso-frame').click();
+      assert.deepEqual(result().reasonCodes, ['verified_read_closure_unconfirmed']);
+      const cancel = element('cancel-read');
+      const before = requests.length;
+      const action = child ? 'folders' : 'open-folder';
+      if (!element(action).disabled) await click(action);
+      assert.equal(requests.length, before, 'Wait for the existing frame read before browsing');
+      assert.equal(cancel.hidden, false);
+      assert.equal(cancel.disabled, false);
+      replies.push({state: 'closed', result: {action: 'dicomFrame', isSuccess: false,
+        reasonCodes: ['verified_read_expired']}});
+      await cancel.click();
+      assert.deepEqual(result().reasonCodes, ['verified_read_expired']);
+      assert.equal(requestedActions.at(-1), 'verifiedReadProgress');
+      assert.deepEqual(requests.at(-1), {readId: handle.readId});
+      assert.equal(requestedActions.filter(x => x === 'dicomFrameBegin').length, 1);
+      assert.equal(requestedActions.filter(x => x === 'verifiedReadCancel').length, 1);
+      assert.ok(!element('result').textContent.includes(handle.readId));
+      await click('next-page', page(null));
+      assert.equal(requestedActions.at(-1), 'browse');
+      assert.deepEqual(requests.at(-1), {connectionId: 'first', continuationToken: 'A',
+        ...(child ? {locationKind: 'folder', locationRef: 'folder1'} : {locationKind: 'shared_with_me'})},
+        'An ignored action must preserve the continuation location');
+      assert.equal(replies.length, 0);
+      break;
+    }
     case 'folder-retry':
       element('folder').value = 'folder1';
       element('folder').change();
@@ -657,7 +702,7 @@ async function checkCannotContinue() {
                          "graph-frame", "graph-frame-mismatch", "graph-frame-retry",
                          "graph-bad-digest", "graph-bad-size", "graph-catalog-extra", "graph-catalog-binding",
                          "graph-pages", "graph-reset", "graph-error", "graph-cycle", "graph-edited",
-                         "duplicate-prepare"):
+                         "duplicate-prepare", "frame-browse-recovery", "frame-folder-recovery"):
             with self.subTest(scenario=scenario):
                 result = subprocess.run(
                     ["node", "-e", script, str(app), scenario],
@@ -1107,6 +1152,26 @@ const ctx = vm.createContext({
     const {action, payload} = JSON.parse(options.body);
     assert.equal(url, '/action');
     assert.equal(options.headers['X-Drive-CSRF'], 'test');
+    if (['inspect', 'verify', 'materialize'].includes(action)) {
+      calls.push(action);
+      return {ok:false, status:409, json:async () => ({isSuccess:false, reasonCodes:['engine_read_in_progress']})};
+    }
+    if (action === 'graphPrepareBrowse') {
+      assert.equal(payload.connectionId, 'owner-A');
+      calls.push(action);
+      return {ok:true, status:200, json:async () => ({isSuccess:true,scopeId:"scope-1",invocationRef:"a".repeat(64)})};
+    }
+    if (action === 'graphSubmitBrowse') {
+      assert.deepEqual(payload,{graphKind:'browse',connectionId:'owner-A',graphScopeId:'scope-1',graphInvocationRef:'a'.repeat(64)});
+      calls.push(action);
+      if (calls.blocked) {
+        return {ok:false, status:409, json:async () => ({isSuccess:false,reasonCodes:['engine_read_in_progress']})};
+      }
+      return {ok:true, status:200, json:async () => ({
+        isSuccess:true, scopeId:'scope-1', invocationRef:'a'.repeat(64),
+        graphOutput:{kind:'browse',connectionId:'owner-A'}, assets:[], collections:[], hasMore:false
+      })};
+    }
     if (action !== 'verifiedReadBegin') assert.deepEqual(payload, {readId:ticket});
     calls.push(action);
     const next = scripts.shift();
@@ -1183,6 +1248,16 @@ async function check() {
   assert.equal(cancel.hidden, false);
   assert.equal(cancel.textContent, "Check read status");
   assert.ok(!element('result').textContent.includes(ticket));
+  // The bridge can forget the previous result on the next ordinary command.
+  const pendingActionsCount = calls.length;
+  for (const id of ['inspect', 'verify', 'materialize', 'verified-read']) {
+    if (!element(id).disabled) await element(id).click();
+    assert.equal(calls.length, pendingActionsCount, id + ' must wait for the original read');
+    assert.equal(cancel.hidden, false);
+    assert.equal(cancel.disabled, false);
+    assert.equal(cancel.textContent, 'Check read status', id + ' must leave same-source ticket available');
+    assert.ok(!element('result').textContent.includes(ticket));
+  }
   scripts.push(() => ({state:"stopping"}), () => terminal({isSuccess:false,reasonCodes:["verified_read_expired"]}));
   await cancel.click();
   assert.equal(calls.filter(c => c === "verifiedReadBegin").length, 1);
@@ -1221,6 +1296,39 @@ async function check() {
   assert.equal(element('result').textContent, 'No current result.');
   assert.equal(element('read-progress').textContent, '');
   assert.equal(cancel.hidden, true);
+
+  // Waiting for the read must preserve an unsubmitted graph and its original ticket.
+  element('connection').value = 'owner-A';
+  element('connection').change();
+  element('artifact-id').value = 'sample';
+  element('artifact-id').input();
+  calls.length = 0;
+  await element('graph-prepare-browse').click();
+  assert.equal(element('graph-scope-id').value, 'scope-1');
+  scripts.push(start, lost, () => ({state:"stopping"}), lost, lost);
+  await element('verified-read').click();
+  assert.match(element('result').textContent, /verified_read_closure_unconfirmed/);
+  const pendingCalls = calls.slice();
+  calls.blocked = true;
+  if (!element('graph-submit').disabled) await element('graph-submit').click();
+  assert.deepEqual(calls.slice(), pendingCalls, 'Do not submit a graph while a read may still be stopping');
+  assert.equal(cancel.hidden, false);
+  assert.equal(cancel.disabled, false);
+  scripts.push(() => terminal({isSuccess:false, reasonCodes:['verified_read_expired']}));
+  await cancel.click();
+  assert.match(element('result').textContent, /verified_read_expired/);
+  assert.deepEqual(calls.slice(pendingCalls.length), ['verifiedReadProgress']);
+  delete calls.blocked;
+  assert.equal(element('graph-submit').disabled, false);
+  await element('graph-submit').click();
+  assert.deepEqual(calls.slice(pendingCalls.length), ['verifiedReadProgress', 'graphSubmitBrowse'],
+                   'Waiting for closure must preserve the original prepared graph');
+  assert.equal(JSON.parse(element('result').textContent).isSuccess, true);
+  assert.equal(calls.filter(c => c === 'verifiedReadBegin').length, 1);
+  assert.equal(calls.filter(c => c === 'verifiedReadCancel').length, 1);
+  assert.equal(scripts.length,0);
+  element('connection').value = 'owner-B';
+  element('connection').change();
   // Lose the stop reply while switching accounts. Never poll the old ticket
   // for a terminal result, reissue the stop, or replay the new user's action.
   element('artifact-id').value = 'previous';

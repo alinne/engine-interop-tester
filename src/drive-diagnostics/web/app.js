@@ -259,7 +259,7 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
     byId("status").textContent = "Engine confirmed a server copy of " + data.sizeBytes + " bytes. The file was not opened.";
   }
   if (isTicketedRead(action) && data.reasonCodes?.includes("verified_read_closure_unconfirmed")) {
-    byId("status").textContent = "Read may still be stopping. Check its status before starting another read.";
+    byId("status").textContent = "Read may still be stopping. Choose Check read status before starting another action.";
   }
   if (action === "verifiedRead" && success) {
     byId("status").textContent = "Verified " + data.verifiedBytesRead + " bytes. The file was not opened.";
@@ -635,7 +635,9 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
 
 async function run(action, payload = {}, recovery = null, expectedConnection = null) {
   if (cleanupPending) return;
-  if (checkStoppedRead && !recovery) return requireCleanup();
+  // Only an explicit context change may discard the one-shot result. Handlers
+  // that change a location or consume a graph ticket must wait before doing so.
+  if (checkStoppedRead && !recovery) return;
   if (preparedGraph && (action === "graphPrepareBrowse" || action === "graphPrepareAcquire")) {
     render("graphPrepare", {isSuccess: false, reasonCodes: ["graph_already_prepared"]});
     byId("status").textContent = "A graph is ready. Submit it or refresh connections to clear this local selection.";
@@ -814,6 +816,7 @@ function selectedFolderBrowsePayload() {
   return payload;
 }
 function openSelectedFolder() {
+  if (checkStoppedRead) return;
   const payload = selectedFolderBrowsePayload();
   if (!payload) return render("openFolder", {isSuccess: false, reasonCodes: ["folder_selection_required"]});
   browseContext = payload;
@@ -821,6 +824,7 @@ function openSelectedFolder() {
 }
 byId("open-folder").addEventListener("click", openSelectedFolder);
 byId("folders").addEventListener("click", () => {
+  if (checkStoppedRead) return;
   browseContext = {
     connectionId: connectionId(),
     locationKind: LOCATION_KINDS[byId("view").value] || "my_drive_root"
@@ -919,6 +923,7 @@ byId("graph-next-page").addEventListener("click", () => {
 });
 byId("graph-prepare-acquire").addEventListener("click", () => run("graphPrepareAcquire", graphAcquirePayload()));
 byId("graph-submit").addEventListener("click", () => {
+  if (checkStoppedRead) return;
   const ticket = preparedGraph?.ticket;
   if (!ticket || ticket.connectionId !== connectionId()) {
     return render("graphSubmit", {isSuccess: false, reasonCodes: ["graph_not_prepared"]});

@@ -364,6 +364,9 @@ add no Engine endpoint or compliance event.
 - `verifiedReadCancel` returns `stopping`. Wait for a `closed` result before treating a read as
   finished. If a progress reply is lost, check the same read again before starting another action.
   **Check read status** only polls the existing ticket, even if a stop acknowledgement was lost.
+  While the result is uncertain, other commands wait. A click on Browse, Open folder or Submit
+  leaves the original page location and prepared graph intact. After checking the result,
+  choose the next action again. The tester never queues those clicks for later.
   The bridge returns a terminal result once. It forgets an undelivered result when a later command
   can change accounts. A lost terminal reply or unknown ticket leaves closure unconfirmed. A new read
   cannot prove the old one closed.
