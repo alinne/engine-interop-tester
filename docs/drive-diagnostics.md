@@ -46,8 +46,10 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    connections clears the page and ticket bindings, even if you select the same account again.
    Direct browsing and graph preparation accept a folder or shared drive only after a
    successful browse for that connection returned the matching handle and location type.
-   A legacy folder list alone cannot supply that handle. Engine checks that the selection
-   is still valid and that the account still has access.
+   Each folder or shared drive in the page must have a `collectionId` and an explicit
+   `kind` of `folder` or `shared_drive`. One malformed row invalidates the page and its
+   cursor. A legacy folder list alone cannot supply a browse handle. Engine checks
+   that the selection is still valid and that the account still has access.
    Switching connections, refreshing the list, starting or checking sign-in, and successful
    revocation also reset the file name, subject IDs, purposes, retention settings, output path,
    and action keys to their page defaults. Byte and time limits stay as entered. Browsing a

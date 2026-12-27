@@ -2408,22 +2408,20 @@ class DriveClient:
         refs = self._collection_ids.setdefault(connection_id, set())
         for item in result.get("collections", []):
             if isinstance(item, Mapping):
-                ref = item.get("collectionRef") or item.get("collectionId") or item.get("id")
-                if isinstance(ref, str):
-                    refs.add(ref)
-                    if browse:
-                        key = (connection_id, ref)
-                        # Older folder projections omitted kind. Only an explicit
-                        # shared_drive row can authorize a shared drive root.
-                        kind = item.get("kind", "folder")
-                        drive = item.get("driveId")
-                        observed = (kind, drive)
-                        if (kind not in ("folder", "shared_drive") or item.get("collectionId", ref) != ref
-                                or drive is not None and not isinstance(drive, str)
-                                or self._browse_locations.get(key, observed) != observed):
-                            self._browse_locations[key] = None
-                        else:
-                            self._browse_locations[key] = observed
+                if not browse:
+                    ref = item.get("collectionRef") or item.get("collectionId") or item.get("id")
+                    if isinstance(ref, str):
+                        refs.add(ref)
+                    continue
+                if not _valid_browse_collection(item):
+                    continue
+                ref = item["collectionId"]
+                refs.add(ref)
+                key = (connection_id, ref)
+                observed = (item["kind"], item.get("driveId"))
+                # A conflicting observation disables this handle until refresh.
+                previous = self._browse_locations.get(key, observed)
+                self._browse_locations[key] = observed if previous == observed else None
 
     def _remember_assets(self, result: Mapping[str, Any], connection_id: str | None, *,
                          allow_cloud_selection_asset_id: bool = False) -> None:
@@ -2570,6 +2568,17 @@ def _matches_browse_owner(item: Any, connection_id: str) -> bool:
             and item.get("providerId", _PROVIDER_ID) == _PROVIDER_ID)
 
 
+def _valid_browse_collection(row: Mapping[str, Any]) -> bool:
+    # CloudCollection carries its own typed handle. Only the separate legacy
+    # collection list can identify folders by an alias alone.
+    ref = row.get("collectionId")
+    drive = row.get("driveId")
+    return (isinstance(ref, str) and 0 < len(ref) <= 4096 and ref == ref.strip()
+            and row.get("kind") in ("folder", "shared_drive")
+            and row.get("collectionRef", ref) == ref and row.get("id", ref) == ref
+            and (drive is None or isinstance(drive, str) and 0 < len(drive) <= 4096 and drive == drive.strip()))
+
+
 def _bound_browse_page(envelope: Mapping[str, Any], connection_id: Any) -> bool:
     """Accept the whole page or none of it. Dropped rows would make a cursor ambiguous."""
     if (not isinstance(connection_id, str) or envelope.get("connectionId") != connection_id
@@ -2585,8 +2594,10 @@ def _bound_browse_page(envelope: Mapping[str, Any], connection_id: Any) -> bool:
             or cursor is not None and (not isinstance(cursor, str) or not cursor.strip() or len(cursor) > 4096)
             or "hasMore" in page and page["hasMore"] is not bool(cursor)):
         return False
-    return all(isinstance(page.get(key), list) and all(_matches_browse_owner(row, connection_id) for row in page[key])
-               for key in ("collections", "assets"))
+    return (isinstance(page.get("collections"), list) and isinstance(page.get("assets"), list)
+            and all(_matches_browse_owner(row, connection_id) and _valid_browse_collection(row)
+                    for row in page["collections"])
+            and all(_matches_browse_owner(row, connection_id) for row in page["assets"]))
 
 
 def _bound_publication(record: Mapping[str, Any], request: Mapping[str, Any], tenant_id: str | None) -> bool:

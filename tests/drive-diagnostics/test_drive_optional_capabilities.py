@@ -163,7 +163,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 c.execute("graphPrepareBrowse", location)
             for kind in ("folder", "shared_drive", "folder"):
                 request.return_value = {"httpStatus": 200, "isSuccess": True, "connectionId": "conn-1",
-                                        "result": {"isSuccess": True, "collections": [{**row, "kind": kind}],
+                                        "result": {"isSuccess": True, "collections": [{"collectionId": "opaque", "kind": kind}],
                                                    "assets": []}}
                 self.assertTrue(c.execute("browse", {"connectionId": "conn-1"})["isSuccess"])
             with self.assertRaisesRegex(DriveClientError, "browse_location_invalid"):
@@ -335,7 +335,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             "connectionId": "conn-1",
             "result": {
                 "isSuccess": True,
-                "collections": [{"collectionRef": "folder-nested", "displayName": "Shared"}],
+                "collections": [{"collectionId": "folder-nested", "kind": "folder", "displayName": "Shared"}],
                 "assets": [{"assetId": "asset-nested", "displayName": "study.dcm"}],
                 "continuationToken": "cursor-nested",
             },
@@ -343,7 +343,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         with mock.patch.object(self.client, "_request", return_value=success):
             result = self.client.execute("browse", {"connectionId": "conn-1", "locationKind": "my_drive_root"})
         self.assertTrue(result["isSuccess"])
-        self.assertEqual("folder-nested", result["collections"][0]["collectionRef"])
+        self.assertEqual("folder-nested", result["collections"][0]["collectionId"])
         self.assertEqual("asset-nested", result["assets"][0]["assetId"])
         self.assertEqual("cursor-nested", result["continuationToken"])
 
@@ -384,7 +384,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             "result": {
                 "isSuccess": True,
                 "incompleteSearch": False,
-                "collections": [{"collectionRef": "folder-direct", "displayName": "Shared"}],
+                "collections": [{"collectionId": "folder-direct", "kind": "folder", "displayName": "Shared"}],
                 "assets": [{"assetId": cloud_selection, "displayName": "study.dcm"}],
             },
         }
@@ -440,6 +440,49 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             },
         }
 
+    def test_direct_and_graph_browse_require_canonical_typed_collections(self):
+        ref = "cloud-selection:untrusted"
+        ticket = {"invocationRef": "a" * 64, "scopeId": "scope", "rootJobId": "job",
+                  "graphHash": "c" * 64, "httpStatus": 200}
+        cases = {
+            "missing-kind": {"collectionId": ref},
+            "unsupported-kind": {"collectionId": ref, "kind": "album"},
+            "missing-id": {"kind": "folder"},
+            "blank-id": {"collectionId": " ", "kind": "folder"},
+            "alias-only": {"collectionRef": ref, "kind": "folder"},
+            "id-only": {"id": ref, "kind": "folder"},
+            "conflict": {"collectionRef": ref, "collectionId": "different", "kind": "folder"},
+        }
+        for graph in (False, True):
+            for name, row in cases.items():
+                with self.subTest(graph=graph, case=name):
+                    c = DriveClient(self.client.config, self.contracts.name)
+                    c._connection_ids = {"conn-1"}
+                    owner = {"connectionId": "conn-1"}
+                    page = {"isSuccess": True, "collections": [{"collectionId": "good", "kind": "folder"}, row],
+                            "assets": [{"assetId": "cloud-selection:sibling"}], "continuationToken": "next"}
+                    envelope = {**owner, "isSuccess": True, "result": page}
+                    replies = ([{**ticket, "expiresUtc": "2026-11-19T20:00:00Z"},
+                                {**ticket, "status": "Completed", "output": envelope}]
+                               if graph else [{**envelope, "httpStatus": 200}])
+                    with mock.patch.object(c, "_request", side_effect=replies):
+                        if graph:
+                            c.execute("graphPrepareBrowse", owner)
+                            result = c.execute("graphSubmitBrowse", {"graphKind": "browse"})
+                        else:
+                            result = c.execute("browse", owner)
+                    self.assertFalse(result["isSuccess"])
+                    self.assertNotIn("continuationToken", result)
+                    self.assertFalse(c._browse_locations or c._collection_ids or c._selection_refs)
+                    with mock.patch.object(c, "_request") as send:
+                        for action in ("browse", "graphPrepareBrowse"):
+                            reason = ("graph_reconciliation_required" if graph and action == "graphPrepareBrowse"
+                                      else "browse_location_invalid")
+                            for handle in (ref, "good"):
+                                with self.assertRaisesRegex(DriveClientError, reason):
+                                    c.execute(action, {**owner, "locationKind": "folder", "locationRef": handle})
+                        send.assert_not_called()
+
     def test_direct_and_graph_browse_refuse_foreign_pages_before_saving_refs(self):
         for via_graph in (False, True):
             for scenario in ("outer", "missing", "asset", "folder", "provider", "failed", "inner", "long-token",
@@ -449,7 +492,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                     c = DriveClient(self.client.config, self.contracts.name)
                     c._connection_ids = {"conn-1", "conn-2"}
                     asset = {"assetId": "cloud-selection:other", "connectionId": "conn-1"}
-                    folder = {"collectionId": "folder-other", "connectionId": "conn-1"}
+                    folder = {"collectionId": "folder-other", "connectionId": "conn-1", "kind": "folder"}
                     page = {"isSuccess": True, "assets": [asset], "collections": [folder],
                             "continuationToken": "cursor-other"}
                     envelope = {"connectionId": "conn-1", "isSuccess": True, "result": page}
@@ -1961,7 +2004,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_browse_remembers_canonical_collections_for_assets_after_reload(self):
         response = {"isSuccess": True, "connectionId": "conn-1",
-                    "collections": [{"collectionRef": "folder-1", "connectionId": "conn-1", "providerId": "google-drive"}],
+                    "collections": [{"collectionId": "folder-1", "kind": "folder", "connectionId": "conn-1",
+                                     "providerId": "google-drive"}],
                     "assets": []}
         with mock.patch.object(self.client, "_request", side_effect=[response, {"isSuccess": True, "assets": []}]) as request:
             self.client.execute("browse", {"connectionId": "conn-1", "locationKind": "my_drive_root"})
@@ -2453,7 +2497,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_page_graph_next_requires_new_ticket_and_exact_location(self):
         self.client._remember_collections({"collections": [
-            {"collectionRef": "drive-ref", "kind": "shared_drive", "driveId": "drive-1"}]}, "conn-1", browse=True)
+            {"collectionId": "drive-ref", "kind": "shared_drive", "driveId": "drive-1"}]}, "conn-1", browse=True)
         start = {"connectionId": "conn-1", "locationKind": "shared_drive",
                  "locationRef": "drive-ref", "driveId": "drive-1"}
         ticket = {"httpStatus": 200, "invocationRef": "a" * 64, "scopeId": "scope-browse",
@@ -2547,7 +2591,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 "isSuccess": True, "connectionId": "conn-1",
                 "result": {
                     "isSuccess": True,
-                    "collections": [{"collectionRef": "folder-1", "displayName": "Shared", "resourceKey": "secret"}],
+                    "collections": [{"collectionId": "folder-1", "kind": "folder", "displayName": "Shared",
+                                     "resourceKey": "secret"}],
                     "assets": [{"selectionRef": "selection-graph", "displayName": "study.dcm",
                                 "mimeType": "application/dicom", "sizeBytes": 64, "rawRef": "provider-id"}],
                     "continuationToken": "cursor-graph",
@@ -2578,7 +2623,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 "isSuccess": True, "connectionId": "conn-1",
                 "result": {
                     "isSuccess": True,
-                    "collections": [{"collectionRef": "folder-1", "displayName": "Shared", "driveId": "drive-1"}],
+                    "collections": [{"collectionId": "folder-1", "kind": "folder", "displayName": "Shared",
+                                     "driveId": "drive-1"}],
                     "assets": [{"assetId": cloud_selection, "displayName": "study.dcm",
                                 "mimeType": "application/dicom", "sizeBytes": 64}],
                 },

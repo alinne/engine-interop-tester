@@ -158,7 +158,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if request["connectionId"] != "conn-2" or request["location"] != {"locationKind": "shared_with_me"}:
                 raise AssertionError("unexpected browse scope")
             data = json.dumps({"connectionId": "conn-2", "isSuccess": True,
-                               "result": {"isSuccess": True, "collections": [{"collectionRef": "folder-2"}],
+                               "result": {"isSuccess": True, "collections": [{"collectionId": "folder-2", "kind": "folder"}],
                                           "assets": []}}).encode()
         elif self.command == "POST" and path == route("materialize"):
             if json.loads(body) != {"relativeOutputPath": "output/fixture.iso", "purpose": "diagnostic"}:
@@ -856,7 +856,7 @@ class DriveReadTransport(unittest.TestCase):
         self.assertFalse(post("browse", {**location, "connectionId": "conn-1"})["isSuccess"])
         page = post("browse", {**location, "connectionId": "conn-2"})
         self.assertTrue(page["isSuccess"])
-        self.assertEqual(page["collections"][0]["collectionRef"], "folder-2")
+        self.assertEqual(page["collections"][0]["collectionId"], "folder-2")
         rebound = {**self.target, "connectionId": "conn-2"}
         current = post("verifiedReadBegin", rebound)
         self.assert_refused(self.wait_ui_read(post, {"readId": current["readId"]}))
