@@ -16,6 +16,11 @@ let cleanupPending = false;
 let checkStoppedRead = null;
 let localResetPending = false;
 let folderRecords = new Map();
+// Browser history records the route taken, including shortcuts. Never infer
+// parents from provider paths or keep page contents, tickets or cursors here.
+const folderTrail = [];
+const MAX_FOLDER_LOCATIONS = 128;
+let trailTruncated = false;
 let preparedGraph = null;
 let graphBrowsePage = null;
 const graphHistory = new Set();
@@ -154,6 +159,7 @@ function resetConnectionDrafts() {
   }
 }
 function resetFolders({clearResult: resetResult = false} = {}) {
+  clearFolderTrail();
   graphCancelLock = null;
   submittedMediaHint = null;
   if (!pendingGraphSubmission) setGraphCancelStatus("");
@@ -206,6 +212,7 @@ function invalidateBrowseContext() {
   clearResult();
 }
 function changeBrowseView() {
+  clearFolderTrail();
   // A folder reference is scoped to the previous view; retaining it would
   // send a valid opaque ID with the wrong location and create a stale listing.
   byId("folder").replaceChildren(new Option("Browse to load folders", ""));
@@ -222,6 +229,46 @@ const LOCATION_KINDS = {
   "shared-with-me": "shared_with_me",
   "shared-drives": "shared_drives"
 };
+const ROOT_LABELS = {
+  my_drive_root: "My Drive", shared_with_me: "Shared with me", shared_drives: "Shared drives"
+};
+function showFolderPath(text) {
+  const path = byId("folder-path");
+  path.textContent = text;
+  path.hidden = !text;
+}
+function clearFolderTrail() {
+  folderTrail.length = 0;
+  trailTruncated = false;
+  showFolderPath("");
+  byId("folder-back").hidden = true;
+}
+function recordFolder(location) {
+  if (!location?.connectionId || location.connectionId !== connectionId()) return clearFolderTrail();
+  const {connectionId: account, locationKind, locationRef, driveId} = location;
+  const current = folderTrail.at(-1)?.location;
+  if (!locationRef || current?.connectionId !== account) clearFolderTrail();
+  // Only Back passes the stored object itself. Following a shortcut to an
+  // earlier folder still counts as a new visit, even with an identical ID.
+  if (location === folderTrail.at(-2)?.location) {
+    folderTrail.pop();
+  } else if (!folderTrail.length || current.locationKind !== locationKind
+      || current.locationRef !== locationRef || current.driveId !== driveId) {
+    const folder = folderRecords.get(locationRef);
+    const label = ROOT_LABELS[locationKind] || folder?.displayName || folder?.name
+      || (locationKind === "shared_drive" ? "Shared drive" : "Folder");
+    const target = {connectionId: account, locationKind};
+    if (locationRef) target.locationRef = locationRef;
+    if (driveId) target.driveId = driveId;
+    folderTrail.push({location: target, label});
+    if (folderTrail.length > MAX_FOLDER_LOCATIONS) {
+      folderTrail.shift();
+      trailTruncated = true;
+    }
+  }
+  showFolderPath((trailTruncated ? "… › " : "") + folderTrail.map(row => row.label).join(" › "));
+  byId("folder-back").hidden = folderTrail.length < 2;
+}
 function publicationPayload() {
   const list = value => value.split(",").map(item => item.trim()).filter(Boolean);
   return {
@@ -438,6 +485,15 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
         clearGraphPages();
       }
     }
+    if (success) {
+      recordFolder(graphBrowse ? browseContext : payload);
+    } else if (retryToken || (payload === folderTrail.at(-2)?.location
+        && data.reasonCodes?.includes("diagnostic_transport_failed"))) {
+      // The failed request produced no listing. A retry must target the same parent.
+      showFolderPath("");
+    } else {
+      clearFolderTrail();
+    }
     const collections = success ? data.collections || [] : [];
     folderRecords = new Map(collections.map(item => [String(item.collectionRef || item.collectionId || ""), item]));
     const folderSelect = byId("folder");
@@ -454,10 +510,12 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
     if (!success && !retryToken) browseContext = null;
   }
   if (action === "collections") {
+    clearFolderTrail();
     clearFiles();
     fillSelect("folder", success ? data.collections || [] : [], "collectionId", "displayName");
   }
   if (action === "assets") {
+    clearFolderTrail();
     clearFiles({clearArtifact: true});
     renderAssets(success ? data.assets || [] : []);
   }
@@ -1067,6 +1125,17 @@ function openSelectedFolder() {
   return run("browse", payload);
 }
 byId("open-folder").addEventListener("click", openSelectedFolder);
+byId("folder-back").addEventListener("click", () => {
+  if (pendingActions || checkStoppedRead || cleanupPending || localResetPending) return;
+  const parent = folderTrail.at(-2)?.location;
+  if (!parent || parent.connectionId !== connectionId()) return;
+  if (preparedGraph) {
+    byId("status").textContent = "Submit the prepared graph or refresh connections before going back.";
+    return;
+  }
+  browseContext = parent;
+  return run("browse", parent);
+});
 byId("folders").addEventListener("click", () => {
   if (checkStoppedRead) return;
   browseContext = {

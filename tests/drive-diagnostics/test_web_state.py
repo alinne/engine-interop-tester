@@ -294,7 +294,12 @@ function checkReset(boundary) {
         result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True, timeout=10)
         self.assertEqual(0, result.returncode, result.stderr)
 
-    def test_browse_page_lifetime(self):
+    def test_folder_navigation(self):
+        self._run_browse_scenarios(("nav-my-drive", "nav-shared-with-me", "nav-shared-drives",
+                                    "nav-graph", "nav-retry", "nav-denied", "nav-reset", "nav-late",
+                                    "nav-depth", "nav-shortcut", "nav-root"))
+
+    def _run_browse_scenarios(self, scenarios):
         script = r"""
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -348,8 +353,135 @@ async function checkCannotContinue() {
   await click('next-page');
   assert.equal(requests.length, count);
 }
+async function navigation(scenario) {
+  const view = scenario === 'nav-shortcut' ? 'shared-with-me' : scenario.slice(4);
+  const [kind, label] = ({'my-drive':['my_drive_root', 'My Drive'],
+    'shared-with-me':['shared_with_me', 'Shared with me']})[view] || ['shared_drives', 'Shared drives'];
+  const drive = kind === 'shared_drives';
+  const scope = drive ? {driveId: 'opaque-drive'} : {};
+  const first = {collectionRef:'opaque-parent', displayName:'Archive', kind:drive ? 'shared_drive' : 'folder', ...scope};
+  const second = {collectionRef:'opaque-child', displayName:'Series <A>', kind:'folder', ...scope};
+  const listing = (folder, token = null) => ({...page(token), collections:folder ? [folder] : []});
+  const path = () => element('folder-path').textContent;
+  const back = element('folder-back');
+  function choose(folder) {
+    element('folder').value = folder.collectionRef;
+    element('folder').change();
+  }
+  element('view').value = drive ? 'shared-drives' : view;
+  element('view').change();
+  await click('folders', listing(null, 'root-cursor'));
+  await click('next-page', listing(first));
+  assert.equal(path(), label);
+  assert.equal(back.hidden, true);
+  choose(first);
+  assert.equal(path(), label);
+  await click('open-folder', listing(second, 'parent-cursor'));
+  const parent = {connectionId:'first', locationKind:first.kind, locationRef:first.collectionRef, ...scope};
+  assert.deepEqual(requests.at(-1), parent);
+  assert.equal(path(), label + ' › Archive');
+  assert.equal(element('folder-path').hidden, false);
+  assert.equal(back.hidden, false);
+  if (scenario === 'nav-depth') {
+    for (let n = 0; n < 132; n++) {
+      choose({...second, collectionRef:n ? 'f' + n : second.collectionRef});
+      await click('open-folder', listing({...second, collectionRef:'f' + (n + 1), displayName:'Level ' + (n + 1)}));
+    }
+    assert.ok(path().startsWith('… › '));
+    assert.ok(path().endsWith('Level 131'));
+    assert.ok(!path().includes('Archive'));
+    await click('folder-back', listing(null));
+    assert.equal(requests.at(-1).locationRef, 'f130');
+    return;
+  }
+  choose(second);
+  if (scenario === 'nav-graph') {
+    await click('graph-prepare-browse', ticket('a'));
+    const count = requests.length;
+    await click('folder-back');
+    assert.equal(requests.length, count, 'Back must preserve an unsubmitted ticket');
+    assert.equal(path(), label + ' › Archive');
+    await click('graph-submit', graphPage('a', 'cursor'));
+    await click('graph-next-page', ticket('b'));
+    await click('graph-submit', graphPage('b', 'more'));
+  } else {
+    await click('open-folder', listing(null, 'child-cursor'));
+    const shortcut = {...first, displayName:'Alias', isShortcut:true};
+    await click('next-page', listing(scenario === 'nav-shortcut' ? shortcut
+      : {collectionRef:'unopened', kind:'folder'}, 'more'));
+  }
+  assert.equal(path(), label + ' › Archive › Series <A>');
+  if (scenario === 'nav-shortcut') {
+    choose(first);
+    await click('open-folder', listing(null));
+    assert.equal(path(), label + ' › Archive › Series <A> › Alias');
+    await click('folder-back', listing(first));
+    assert.deepEqual(requests.at(-1), {connectionId:'first', locationKind:'folder',
+      locationRef:second.collectionRef, ...scope});
+    assert.equal(path(), label + ' › Archive › Series <A>');
+    return;
+  }
+  if (scenario === 'nav-root') {
+    await click('folders', listing(first));
+    assert.equal(path(), label);
+    assert.equal(back.hidden, true);
+    return;
+  }
+  if (scenario === 'nav-late' || scenario === 'nav-reset') {
+    if (scenario === 'nav-late') {
+      replies.push(listing(first));
+      back.click();
+      assert.deepEqual(requests.at(-1), parent);
+      for (const id of ['second', 'first']) {
+        element('connection').value = id;
+        element('connection').change();
+      }
+    } else {
+      element('view').value = 'my-drive';
+      element('view').change();
+    }
+    const count = requests.length;
+    await click('folder-back');
+    assert.equal(requests.length, count);
+    assert.equal(path(), '');
+    assert.equal(element('folder-path').hidden, true);
+    assert.equal(back.hidden, true);
+    assert.equal(element('folder').children.length, 1);
+    return;
+  }
+  if (scenario === 'nav-denied') {
+    await click('folder-back', {isSuccess:false, reasonCodes:['cloud_external_media_access_denied']});
+    checkStopped('cloud_external_media_access_denied');
+    assert.equal(path(), '');
+    assert.equal(back.hidden, true);
+    return;
+  }
+  if (scenario === 'nav-retry') {
+    await click('folder-back', new Error('offline'));
+    checkStopped('diagnostic_transport_failed');
+    assert.deepEqual(requests.at(-1), parent);
+    assert.equal(back.hidden, false);
+    assert.equal(path(), '');
+  } else if (scenario !== 'nav-graph') {
+    choose({collectionRef:'unopened'});
+  }
+  ui.render('acquire', {isSuccess:true, retainedArtifactId:'child-only'});
+  await click('folder-back', listing(second, 'fresh'));
+  assert.equal(requestedActions.at(-1), 'browse');
+  assert.deepEqual(requests.at(-1), parent);
+  assert.equal(element('artifact-id').value, '');
+  assert.equal(element('graph-next-page').hidden, true);
+  assert.equal(path(), label + ' › Archive');
+  await click('next-page', listing(null));
+  assert.deepEqual(requests.at(-1), {...parent, continuationToken:'fresh'});
+  await click('folder-back', listing(first));
+  assert.deepEqual(requests.at(-1), {connectionId:'first', locationKind:kind});
+  assert.equal(path(), label);
+  assert.equal(back.hidden, true);
+}
 (async () => {
   element('connection').value = 'first';
+  if (process.argv[2].startsWith('nav-')) return navigation(process.argv[2]);
   element('view').value = 'shared-with-me';
   await click('folders', page('A'));
   assert.equal(element('next-page').hidden, false);
@@ -425,6 +557,7 @@ async function checkCannotContinue() {
       const before = requests.length;
       const action = child ? 'folders' : 'open-folder';
       if (!element(action).disabled) await click(action);
+      if (child) await click('folder-back');
       assert.equal(requests.length, before, 'Wait for the existing frame read before browsing');
       assert.equal(cancel.hidden, false);
       assert.equal(cancel.disabled, false);
@@ -857,7 +990,16 @@ async function checkCannotContinue() {
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         app = Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js"
-        for scenario in ("repeat", "cycle", "retry", "expired", "reset", "late", "late-failure",
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                result = subprocess.run(
+                    ["node", "-e", script, str(app), scenario],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_browse_page_lifetime(self):
+        self._run_browse_scenarios(("repeat", "cycle", "retry", "expired", "reset", "late", "late-failure",
                          "folder-retry", "graph", "revoke", "bound", "last", "late-acquire",
                          "late-connections", "late-materialize", "late-graphStatus", "late-graphSubmitAcquire",
                          "stale-same-account", "graph-submit", "graph-watch-precision", "invalid-json", "http-error", "invalid-token",
@@ -867,13 +1009,7 @@ async function checkCannotContinue() {
                          "graph-frame", "graph-frame-mismatch", "graph-frame-retry",
                          "graph-bad-digest", "graph-bad-size", "graph-catalog-extra", "graph-catalog-binding",
                          "graph-pages", "graph-reset", "graph-error", "graph-cycle", "graph-edited",
-                         "duplicate-prepare", "frame-browse-recovery", "frame-folder-recovery"):
-            with self.subTest(scenario=scenario):
-                result = subprocess.run(
-                    ["node", "-e", script, str(app), scenario],
-                    capture_output=True, text=True, timeout=10,
-                )
-                self.assertEqual(0, result.returncode, result.stderr)
+                         "duplicate-prepare", "frame-browse-recovery", "frame-folder-recovery"))
 
     def test_browse_cursor_is_invalidated_when_view_changes(self):
         source = (Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js").read_text(encoding="utf-8")
@@ -882,6 +1018,8 @@ async function checkCannotContinue() {
         self.assertIn('byId("folder").replaceChildren(new Option("Browse to load folders", ""))', source)
         self.assertIn('byId("open-folder").addEventListener("click", openSelectedFolder)', source)
         self.assertIn('id="open-folder"', page)
+        self.assertIn('id="folder-back"', page)
+        self.assertIn('id="folder-path"', page)
         self.assertIn('id="graph-next-page"', page)
         self.assertNotIn('id="files"', page)
         self.assertNotIn('shared-drive-folder', page)

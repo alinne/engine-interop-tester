@@ -57,6 +57,13 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    `kind` of `folder` or `shared_drive`. One malformed row invalidates the page and its
    cursor. A legacy folder list alone cannot supply a browse handle. Engine checks
    that the selection is still valid and that the account still has access.
+   **Back one level** opens the first page of the previous location with a fresh
+   metadata request, including after a graph browse. It follows the route you took
+   through shortcuts. It never replays a graph or a page cursor. Submit any prepared
+   graph first. The tab remembers up to 128 locations and shows an ellipsis when
+   earlier entries fall off. **Browse selected view** returns to the root. Changing
+   accounts or views clears the path, as does a refusal from Engine. If a network
+   interruption prevents the return, choose **Back one level** again to retry.
    Switching connections, refreshing the list, starting or checking sign-in, and successful
    revocation also reset the file name, subject IDs, purposes, retention settings, output path,
    and action keys to their page defaults. Byte and time limits stay as entered. Browsing a

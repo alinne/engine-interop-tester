@@ -63,11 +63,13 @@
 </div>
 <p class="hint">Browse is metadata-only. The location and continuation cursor stay bound to the selected Engine connection; provider IDs and resource keys remain inside Engine.</p>
 <p class="hint">Any provider-downloadable binary file can be selected for retained acquisition. Google Workspace-native files (Docs, Sheets, Slides, and similar) are shown but remain unavailable because they are not opaque binary downloads. Files without a capability signal are checked by Engine during acquisition.</p>
+<div id="folder-path" class="artifact-status" role="status" dir="auto" hidden></div>
 <label for="folder">Folder returned by Engine</label>
 <select id="folder">
 <option value="">Choose a connection first</option>
 </select>
 <button id="open-folder">Open selected folder</button>
+<button id="folder-back" hidden>Back one level</button>
 <button id="next-page" hidden>Load next page</button>
 <div id="pagination" class="notice" hidden>Engine returned a continuation cursor. Continue only within this connection and view.</div>
 <div class="table-scroll">
