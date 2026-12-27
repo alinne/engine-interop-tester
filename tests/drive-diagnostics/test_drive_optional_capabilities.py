@@ -125,11 +125,58 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         self.assertEqual("opaque-cursor", request.call_args.kwargs["body"]["location"]["continuationToken"])
         self.assertEqual("shared_with_me", request.call_args.kwargs["body"]["location"]["locationKind"])
 
+    def test_location_must_come_from_this_accounts_browse_result(self):
+        c = self.client
+        c._connection_ids.add("conn-2")
+        ref = "cloud-selection:owned"
+        row = {"collectionId": ref, "kind": "shared_drive", "driveId": "drive-one"}
+        page = {"httpStatus": 200, "isSuccess": True, "connectionId": "conn-1",
+                "result": {"isSuccess": True, "collections": [row], "assets": []}}
+        root = {"connectionId": "conn-1", "locationKind": "shared_drives"}
+        selected = {"connectionId": "conn-1", "locationKind": "shared_drive",
+                    "locationRef": ref, "driveId": "drive-one"}
+        with mock.patch.object(c, "_request", return_value=page) as request:
+            self.assertTrue(c.execute("browse", root)["isSuccess"])
+            request.reset_mock()
+            for action in ("browse", "graphPrepareBrowse"):
+                for changes in ({"connectionId": "conn-2"}, {"locationRef": "cloud-selection:invented"},
+                                {"locationKind": "folder"}, {"locationKind": "my_drive_root"},
+                                {"driveId": "unrelated-drive"}):
+                    with self.subTest(action=action, changes=changes), self.assertRaisesRegex(
+                            DriveClientError, "browse_location_invalid"):
+                        c.execute(action, {**selected, **changes})
+            request.assert_not_called()
+            self.assertTrue(c.execute("browse", selected)["isSuccess"])
+            c._clear_connection_bindings()
+            c._connection_ids.add("conn-1")
+            with self.assertRaisesRegex(DriveClientError, "browse_location_invalid"):
+                c.execute("browse", selected)
+            self.assertEqual(1, request.call_count)
+
+    def test_legacy_or_conflicting_folders_cannot_authorize_graph_navigation(self):
+        c = self.client
+        location = {"connectionId": "conn-1", "locationKind": "folder", "locationRef": "opaque"}
+        row = {"collectionRef": "opaque", "kind": "folder"}
+        with mock.patch.object(c, "_request", return_value={"isSuccess": True, "collections": [row]}) as request:
+            self.assertTrue(c.execute("collections", {"connectionId": "conn-1"})["isSuccess"])
+            with self.assertRaisesRegex(DriveClientError, "browse_location_invalid"):
+                c.execute("graphPrepareBrowse", location)
+            for kind in ("folder", "shared_drive", "folder"):
+                request.return_value = {"httpStatus": 200, "isSuccess": True, "connectionId": "conn-1",
+                                        "result": {"isSuccess": True, "collections": [{**row, "kind": kind}],
+                                                   "assets": []}}
+                self.assertTrue(c.execute("browse", {"connectionId": "conn-1"})["isSuccess"])
+            with self.assertRaisesRegex(DriveClientError, "browse_location_invalid"):
+                c.execute("graphPrepareBrowse", location)
+            self.assertEqual(4, request.call_count)
+
     def test_page_cursor_stays_with_origin_and_expires_after_refresh(self):
         client = self.client
         client._connection_ids.add("conn-2")
         start = {"connectionId": "conn-1", "locationKind": "folder", "locationRef": "f1",
                  "driveId": "drive-1", "pageSize": 20}
+        client._remember_collections({"collections": [
+            {"collectionId": "f1", "kind": "folder", "driveId": "drive-1"}]}, "conn-1", browse=True)
         follow = {**start, "continuationToken": "opaque"}
         page = {"isSuccess": True, "assets": [], "collections": [], "continuationToken": "opaque"}
         with mock.patch.object(client, "_request", return_value=page) as request:
@@ -1771,6 +1818,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         self.assertEqual(["engine_response_invalid"], result["reasonCodes"])
 
     def test_graph_prepare_replaces_only_a_reconciled_terminal_ticket(self):
+        self.client._remember_collections({"collections": [
+            {"collectionId": "folder-new", "kind": "folder"}]}, "conn-1", browse=True)
         first_invocation = "a" * 64
         second_invocation = "b" * 64
         first_prepare = {
@@ -2403,6 +2452,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             self.client.execute("graphCancel", {"graphKind": "browse"})
 
     def test_page_graph_next_requires_new_ticket_and_exact_location(self):
+        self.client._remember_collections({"collections": [
+            {"collectionRef": "drive-ref", "kind": "shared_drive", "driveId": "drive-1"}]}, "conn-1", browse=True)
         start = {"connectionId": "conn-1", "locationKind": "shared_drive",
                  "locationRef": "drive-ref", "driveId": "drive-1"}
         ticket = {"httpStatus": 200, "invocationRef": "a" * 64, "scopeId": "scope-browse",
@@ -2538,6 +2589,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             result = self.client.execute("graphSubmitBrowse", {"graphKind": "browse"})
             self.assertTrue(result["isSuccess"])
             self.assertIn("folder-1", self.client._collection_ids["conn-1"])
+            self.assertEqual("folder-1", self.client._bound_body("browse", {
+                "connectionId": "conn-1", "locationKind": "folder", "locationRef": "folder-1",
+                "driveId": "drive-1"})["location"]["locationRef"])
             self.assertIn(cloud_selection, self.client._asset_ids["conn-1"])
             self.assertIn(cloud_selection, self.client._selection_refs["conn-1"])
 

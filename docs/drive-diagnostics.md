@@ -44,6 +44,10 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    with the same connection, location, page size and browse mode. The tester rejects repeated
    cursors and tracks at most 128 distinct continuation tokens per listing. Refreshing the
    connections clears the page and ticket bindings, even if you select the same account again.
+   Direct browsing and graph preparation accept a folder or shared drive only after a
+   successful browse for that connection returned the matching handle and location type.
+   A legacy folder list alone cannot supply that handle. Engine checks that the selection
+   is still valid and that the account still has access.
    Switching connections, refreshing the list, starting or checking sign-in, and successful
    revocation also reset the file name, subject IDs, purposes, retention settings, output path,
    and action keys to their page defaults. Byte and time limits stay as entered. Browsing a
@@ -56,6 +60,10 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    even when the same connection ID appears again. If an acquisition or revocation was in
    progress, check its outcome in Engine before retrying. Discarding the reply locally
    does not undo the operation.
+   A partial HTTP response cannot confirm consent, supply a page, or prove acquisition.
+   The tester rejects range replies, ambiguous framing and responses shorter than their
+   declared length, even if the received text looks complete. If the consent callback
+   was interrupted, check sign-in status before starting a new attempt.
 5. Select one ISO/DICOM candidate and explicitly acquire it through the retained-source operation,
    then inspect, verify, materialize, tombstone, or permanently delete the returned opaque artifact
    reference when those optional routes are projected. After a reload, the retained-artifact ID

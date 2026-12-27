@@ -93,7 +93,10 @@ class EngineHandler(BaseHTTPRequestHandler):
             self._reply(200, {"isSuccess": "false", "reasonCodes": ["permission_denied"]})
             return
         if EngineHandler.mode == "large":
-            self._reply(200, {"isSuccess": True, "padding": "x" * (1024 * 1024 + 4)})
+            # An oversized declaration is refused before any body is read.
+            self.send_response(200)
+            self.send_header("Content-Length", str(client_module._MAX_RESPONSE_BYTES + 1))
+            self.end_headers()
             return
         route = urlsplit(self.path).path
         if route == "/readiness":
@@ -147,6 +150,38 @@ class EngineHandler(BaseHTTPRequestHandler):
             self._reply(200, EngineHandler.assets_payload or {"isSuccess": True, "assets": [{"assetId": "asset-1", "displayName": "study.dcm", "mimeType": "application/dicom"}]})
         else:
             self._reply(404, {"message": "unknown"})
+
+
+class FramingHandler(BaseHTTPRequestHandler):
+    """Send a complete, parseable payload, varying only the HTTP envelope."""
+
+    def log_message(self, *_args):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.do_GET()
+
+    def do_GET(self):
+        mode, payload = self.server.reply
+        plain = isinstance(payload, bytes)
+        data = payload if plain else json.dumps(payload).encode()
+        self.send_response(206 if mode == "partial" else 200)
+        self.send_header("Content-Type", "text/plain" if plain else "application/json")
+        if mode == "range":
+            self.send_header("Content-Range", f"bytes 0-{len(data) - 1}/{len(data) + 1}")
+        if mode in ("chunked", "ambiguous"):
+            self.send_header("Transfer-Encoding", "chunked")
+        if mode == "duplicate":
+            self.send_header("Content-Length", str(len(data)))
+        if mode not in ("chunked", "close"):
+            declared = str(len(data) + int(mode == "short"))
+            self.send_header("Content-Length", "+" + declared if mode == "invalid" else declared)
+        self.end_headers()
+        if mode in ("chunked", "ambiguous"):
+            data = f"{len(data):x}\r\n".encode() + data + b"\r\n0\r\n\r\n"
+        self.wfile.write(data)
+        self.close_connection = True
 
 
 class BinaryResponse:
@@ -270,6 +305,69 @@ class DriveClientTests(unittest.TestCase):
             ["engine_verified_read_refused"],
             self._verified_read(b"not-media", "9", "application/json")["reasonCodes"],
         )
+
+    def test_incomplete_callback_never_confirms_or_replays_consent(self):
+        client = self.client()
+        self.assertTrue(client.execute("start")["isSuccess"])
+        self.server.RequestHandlerClass = FramingHandler
+        self.server.reply = ("short", b"Cloud sign-in complete\n\nYou can return to the app.\n")
+        attempt = {"state": "opaque-state", "code": "synthetic"}
+        self.assertEqual({"isSuccess": False}, client.complete_callback(attempt))
+        with self.assertRaisesRegex(DriveClientError, "callback_state_invalid"):
+            client.complete_callback(attempt)
+
+    def test_only_complete_unambiguous_rosters_can_authorize_connections(self):
+        client = self.client()
+        self.server.RequestHandlerClass = FramingHandler
+        roster = {"isSuccess": True, "connections": [READY]}
+        for mode in ("short", "invalid", "duplicate", "ambiguous", "range"):
+            with self.subTest(mode=mode):
+                self.server.reply = ("exact", roster)
+                self.assertTrue(client.execute("connections")["isSuccess"])
+                self.server.reply = (mode, roster)
+                self.assertFalse(client.execute("connections")["isSuccess"])
+                self.assertEqual(set(), client._connection_ids)
+        for mode in ("chunked", "close", "exact"):
+            with self.subTest(mode=mode):
+                self.server.reply = (mode, roster)
+                self.assertTrue(client.execute("connections")["isSuccess"])
+                self.assertEqual({"conn-1"}, client._connection_ids)
+
+    def test_incomplete_browse_and_acquire_cannot_publish_local_references(self):
+        self.server.RequestHandlerClass = FramingHandler
+        client = DriveClient(self.config)
+        self.server.reply = ("exact", {"isSuccess": True, "connections": [READY]})
+        self.assertTrue(client.execute("connections")["isSuccess"])
+        page = {"isSuccess": True, "connectionId": "conn-1", "result": {
+            "isSuccess": True, "collections": [], "assets": [{"selectionRef": "selection-1"}],
+            "continuationToken": "next", "hasMore": True}}
+        location = {"connectionId": "conn-1", "view": "shared-with-me"}
+        for mode in ("short", "partial", "range"):
+            with self.subTest(browse=mode):
+                self.server.reply = (mode, page)
+                self.assertFalse(client.execute("browse", location)["isSuccess"])
+                self.assertFalse(client._selection_refs)
+                self.assertIsNone(client._browse_chain)
+        self.server.reply = ("chunked", page)
+        self.assertTrue(client.execute("browse", location)["isSuccess"])
+        request = {"connectionId": "conn-1", "selectionRef": "selection-1", "artifactId": "artifact-1",
+                   "maximumBytes": 4096, "publication": {
+                       "fileName": "synthetic.dcm", "role": "source", "kind": "SourceMedia",
+                       "classification": "Restricted", "subjectIds": [], "allowedPurposes": ["diagnostic"],
+                       "consentRequiredPurposes": [], "retentionPolicyId": "policy:test",
+                       "retentionClass": "Tier1_Operational", "idempotencyKey": "synthetic-attempt"}}
+        publication = {"isSuccess": True, "connectionId": "conn-1", "publication": {"record": {
+            "artifactId": {"value": "artifact-1"}, "tenantId": {"value": "tenant"},
+            "state": "Published", "contentSha256": "a" * 64, "sizeBytes": 4096, "revision": 1}}}
+        for mode in ("short", "partial", "range"):
+            with self.subTest(acquire=mode):
+                self.server.reply = (mode, publication)
+                self.assertFalse(client.execute("acquire", request)["isSuccess"])
+                self.assertFalse(client._source_receipts)
+                self.assertFalse(client._artifact_ids)
+        self.server.reply = ("exact", publication)
+        self.assertTrue(client.execute("acquire", request)["isSuccess"])
+        self.assertIn("artifact-1", client._source_receipts)
 
     def test_callback_uses_published_plain_text_contract_and_keeps_secrets_private(self):
         client = self.client()
@@ -620,6 +718,9 @@ class DriveClientTests(unittest.TestCase):
         EngineHandler.mode = "large"
         limited = self.client().execute("readiness")
         self.assertEqual(limited["reasonCodes"], ["engine_response_too_large"])
+        self.server.RequestHandlerClass = FramingHandler
+        self.server.reply = ("close", b"x" * (client_module._MAX_RESPONSE_BYTES + 1))
+        self.assertEqual(["engine_response_too_large"], self.client().execute("readiness")["reasonCodes"])
 
     def test_http_error_projects_only_allowlisted_admission_reason_codes(self):
         for reason_code in sorted(client_module._PUBLIC_GRAPH_ADMISSION_REASON_CODES):

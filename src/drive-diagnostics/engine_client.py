@@ -490,6 +490,9 @@ class DriveClient:
         self._signed_in_id: str | None = None
         self._connection_ids: set[str] = set()
         self._collection_ids: dict[str, set[str]] = {}
+        # Canonical navigation requires a browse selection, not a legacy list
+        # identifier. None marks conflicting observations until the next refresh.
+        self._browse_locations: dict[tuple[str, str], tuple[str, str | None] | None] = {}
         self._asset_ids: dict[str, set[str]] = {}
         self._selection_refs: dict[str, set[str]] = {}
         self._artifact_ids: dict[str, set[str]] = {}
@@ -780,7 +783,7 @@ class DriveClient:
             self._remember_collections(result, selected_connection)
         elif action in {"assets", "browse"} and result.get("isSuccess"):
             if action == "browse":
-                self._remember_collections(result, selected_connection)
+                self._remember_collections(result, selected_connection, browse=True)
             self._remember_assets(
                 result,
                 selected_connection,
@@ -815,7 +818,7 @@ class DriveClient:
                     # the canonical cloud-selection asset handle. Keep folder
                     # refs as well so the next bounded folder listing can use
                     # the same account binding.
-                    self._remember_collections(result, connection_id)
+                    self._remember_collections(result, connection_id, browse=True)
                     self._remember_assets(result, connection_id, allow_cloud_selection_asset_id=True)
         elif action in {"graphStatus", "graphWatch"}:
             self._remember_graph_status(result)
@@ -1365,6 +1368,13 @@ class DriveClient:
             body = {"connectionId": connection_id, "location": location}
             if continuation is not None:
                 self._browse_chain_for(body, graph=graph_browse)
+            if location_kind in {"folder", "shared_drive"}:
+                seen = self._browse_locations.get((connection_id, location["locationRef"]))
+                if (not seen or seen[0] != location_kind
+                        or "driveId" in location and location["driveId"] != seen[1]):
+                    raise DriveClientError("browse_location_invalid")
+            elif "locationRef" in location or "driveId" in location:
+                raise DriveClientError("browse_location_invalid")
             return body
         if action == "revoke":
             return {"connectionId": connection_id}
@@ -1645,19 +1655,7 @@ class DriveClient:
                 if response.status >= 400:
                     return {"isSuccess": False, "reasonCodes": ["engine_http_error"], "httpStatus": response.status}
                 return self._read_verified_response(connection, response, read_control)
-            data = response.read(_MAX_RESPONSE_BYTES + 1)
-            if len(data) > _MAX_RESPONSE_BYTES:
-                return {"isSuccess": False, "reasonCodes": ["engine_response_too_large"]}
-            if response.status >= 400:
-                return _project_http_error(data, response.status)
-            if callback_text:
-                # The published callback returns fixed plain text. Never relay
-                # provider/Engine response bodies into the browser or logs.
-                valid = (response.status == 200
-                         and response.getheader("Content-Type", "").split(";", 1)[0] == "text/plain"
-                         and data == b"Cloud sign-in complete\n\nYou can return to the app.\n")
-                return {"isSuccess": valid}
-            return self._parse_response(data, response.status)
+            return self._read_control_response(response, callback_text)
         except DriveClientError:
             raise
         except (OSError, http.client.HTTPException) as exc:
@@ -1673,6 +1671,42 @@ class DriveClient:
             finally:
                 if connection is not None:
                     connection.close()
+
+    def _read_control_response(self, response: http.client.HTTPResponse, callback_text: bool) -> dict[str, Any]:
+        # A bounded HTTPResponse.read(n) can return a valid JSON prefix at
+        # early EOF without raising IncompleteRead. Check framing before a
+        # callback, page, or publication can authorize new local state.
+        invalid = {"isSuccess": False, "reasonCodes": ["engine_invalid_response"]}
+        oversized = {"isSuccess": False, "reasonCodes": ["engine_response_too_large"]}
+        if response.status == 206 or response.getheader("Content-Range") is not None:
+            return invalid
+        length = response.getheader("Content-Length")
+        transfer = response.getheader("Transfer-Encoding")
+        if transfer is not None and (length is not None or transfer.lower() != "chunked" or not response.chunked):
+            return invalid
+        if length is not None:
+            # Duplicate fields are comma-joined by http.client. Reject those
+            # and non-decimal lengths without converting unbounded integers.
+            length = length.strip(" \t")
+            if not re.fullmatch(r"[0-9]+", length):
+                return invalid
+            length = length.lstrip("0") or "0"
+            if len(length) > len(str(_MAX_RESPONSE_BYTES)) or int(length) > _MAX_RESPONSE_BYTES:
+                return oversized
+        data = response.read(_MAX_RESPONSE_BYTES + 1)
+        if len(data) > _MAX_RESPONSE_BYTES:
+            return oversized
+        if length is not None and length != str(len(data)):
+            return invalid
+        if response.status >= 400:
+            return _project_http_error(data, response.status)
+        if callback_text:
+            # Never relay provider or Engine bodies into the browser or logs.
+            valid = (response.status == 200
+                     and response.getheader("Content-Type", "").split(";", 1)[0] == "text/plain"
+                     and data == b"Cloud sign-in complete\n\nYou can return to the app.\n")
+            return {"isSuccess": valid}
+        return self._parse_response(data, response.status)
 
     def _read_bound_artifact(self, route: Mapping[str, Any], operation: Mapping[str, str],
                              query: Mapping[str, str], receipt: _SourceReceipt | None,
@@ -2026,6 +2060,7 @@ class DriveClient:
         # A refresh is an account/binding boundary even when a provider reuses
         # the same connection ID.  Never let collection refs cross that boundary.
         self._collection_ids = {}
+        self._browse_locations.clear()
         self._asset_ids = {}
         self._selection_refs = {}
         self._artifact_ids = {}
@@ -2364,7 +2399,8 @@ class DriveClient:
             if binding.get("submitted"):
                 binding["statusTerminal"] = _graph_result_terminal(result)
 
-    def _remember_collections(self, result: Mapping[str, Any], connection_id: str | None = None) -> None:
+    def _remember_collections(self, result: Mapping[str, Any], connection_id: str | None = None, *,
+                              browse: bool = False) -> None:
         if connection_id is None:
             connection_id = result.get("connectionId")
         if not isinstance(connection_id, str):
@@ -2375,6 +2411,19 @@ class DriveClient:
                 ref = item.get("collectionRef") or item.get("collectionId") or item.get("id")
                 if isinstance(ref, str):
                     refs.add(ref)
+                    if browse:
+                        key = (connection_id, ref)
+                        # Older folder projections omitted kind. Only an explicit
+                        # shared_drive row can authorize a shared drive root.
+                        kind = item.get("kind", "folder")
+                        drive = item.get("driveId")
+                        observed = (kind, drive)
+                        if (kind not in ("folder", "shared_drive") or item.get("collectionId", ref) != ref
+                                or drive is not None and not isinstance(drive, str)
+                                or self._browse_locations.get(key, observed) != observed):
+                            self._browse_locations[key] = None
+                        else:
+                            self._browse_locations[key] = observed
 
     def _remember_assets(self, result: Mapping[str, Any], connection_id: str | None, *,
                          allow_cloud_selection_asset_id: bool = False) -> None:
