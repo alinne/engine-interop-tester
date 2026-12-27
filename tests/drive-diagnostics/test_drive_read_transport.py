@@ -160,6 +160,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             data = json.dumps({"connectionId": "conn-2", "isSuccess": True,
                                "result": {"isSuccess": True, "collections": [{"collectionId": "folder-2", "kind": "folder"}],
                                           "assets": []}}).encode()
+        elif self.command == "POST" and path == route("verify"):
+            if json.loads(body) != {"purpose": "diagnostic"}:
+                raise AssertionError("unexpected verification request")
+            data = json.dumps({"artifactId": doc["artifactId"], "exists": True, "verified": True,
+                               "reasonCode": "media_artifact_integrity_verified"}).encode()
         elif self.command == "POST" and path == route("materialize"):
             if json.loads(body) != {"relativeOutputPath": "output/fixture.iso", "purpose": "diagnostic"}:
                 raise AssertionError("unexpected materialization request")
@@ -302,6 +307,31 @@ class DriveReadTransport(unittest.TestCase):
         with self.assertRaisesRegex(engine.DriveClientError, "pin_mismatch"):
             bad.execute("acquire", self.fixture._acquisition())
         self.assertEqual(self.srv.calls, [])
+
+    def test_retained_check_binds_four_field_verify_ack_to_same_revision_over_tls(self):
+        self.acquire()
+        for mode in ("normal", "changed", "revoked", "normal"):
+            with self.subTest(mode=mode):
+                self.srv.calls.clear()
+                self.srv.mode = mode
+                result = self.client.execute("verify", {**self.target, "purpose": "diagnostic"})
+                self.assertEqual(mode == "normal", result["isSuccess"])
+                if mode == "normal":
+                    self.assertTrue(result["verified"])
+                else:
+                    self.assertNotIn("verified", result)
+                    self.assertNotIn("artifactId", result)
+                self.assertEqual([route("inspect"), route("verify"), route("inspect")], self.srv.calls)
+                self.assertIsNone(self.client._active_read)
+
+    def test_retained_check_times_out_waiting_for_final_observation(self):
+        self.acquire()
+        self.srv.mode = "post-headers"
+        result = self.client.execute("verify", {**self.target, "purpose": "diagnostic"})
+        self.assertTrue(self.srv.entered.is_set())
+        self.assert_refused(result)
+        self.assertEqual(["engine_verified_read_timeout"], result["reasonCodes"])
+        self.assertIsNone(self.client._active_read)
 
     def test_wrong_and_incomplete_bytes(self):
         self.acquire()

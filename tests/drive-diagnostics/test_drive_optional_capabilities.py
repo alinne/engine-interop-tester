@@ -1336,6 +1336,122 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 self.assertEqual(0, calls)
                 self.assertEqual(["engine_verified_read_receipt_required"], read["reasonCodes"])
 
+    def test_retained_check_rejects_consistent_replacement_and_preserves_original(self):
+        for action in ("inspect", "verify"):
+            for change in ({"revision": 9007199254740992}, {"contentSha256": "e" * 64}, {"sizeBytes": 14}):
+                for explicit in (False, True):
+                    with self.subTest(action=action, change=list(change), explicit=explicit):
+                        client = DriveClient(self.client.config)
+                        self.assertTrue(self._publish_source(client)["isSuccess"])
+                        original = client._source_receipts["artifact-1"]
+                        target = {"artifactId": "artifact-1"} if explicit else self._catalog_target()
+                        def replaced(method, *args, **kwargs):
+                            if method == "GET":
+                                return {**self._inspection(), **change}
+                            return self._verified_ack()
+                        with mock.patch.object(client, "_request", side_effect=replaced) as request:
+                            out = client.execute(action, {**target, "purpose": "diagnostic"})
+                        self.assertEqual({"action": action, "isSuccess": False,
+                                          "reasonCodes": ["engine_verified_read_source_changed"]}, out)
+                        self.assertEqual(["GET"], [call.args[0] for call in request.call_args_list])
+                        self.assertIs(original, client._source_receipts["artifact-1"])
+                        self.assertIsNone(client._active_read)
+
+    @staticmethod
+    def _verified_ack():
+        return {"httpStatus": 200, "artifactId": "artifact-1", "exists": True, "verified": True,
+                "reasonCode": "media_artifact_integrity_verified"}
+
+    def test_retained_check_graph_verification_requires_two_observations_without_upgrading_proof(self):
+        for mode in ("stable", "changed", "digest", "late-retirement", "late-reset", "denied", "negative"):
+            with self.subTest(mode=mode):
+                client = DriveClient(self.client.config)
+                self.assertTrue(self._recover_source(client)["isSuccess"])
+                source = client._source_receipts["artifact-1"]
+                self.assertIsNone(source.revision)
+                def exchange(method, path, *, query, body, **kwargs):
+                    if method == "GET":
+                        self.assertEqual({"purpose": "diagnostic", "correlationId": "test"}, query)
+                        self.assertIsNone(body)
+                        doc = self._inspection()
+                        if request.call_count == 3:
+                            if mode == "changed":
+                                doc["revision"] += 1
+                            if mode == "denied":
+                                return {"httpStatus": 403, "isSuccess": False, "reasonCodes": ["engine_http_error"]}
+                        return doc
+                    ack = self._verified_ack()
+                    if mode == "digest":
+                        ack.update(expectedSha256="a" * 64, actualSha256="a" * 64)
+                    if mode == "late-retirement":
+                        client._retire_artifact("artifact-1", client._binding_epoch)
+                    if mode == "late-reset":
+                        client.clear_local_session()
+                    if mode == "negative":
+                        ack.update(verified=False, reasonCode="media_artifact_integrity_mismatch")
+                    return ack
+                with mock.patch.object(client, "_request", side_effect=exchange) as request:
+                    out = client.execute("verify", {**self._catalog_target(), "purpose": "diagnostic",
+                                                    "correlationId": "test"})
+                self.assertEqual(mode == "stable", out["isSuccess"])
+                self.assertIsNone(client._active_read)
+                self.assertIsNone(client._verified_graph_source)
+                self.assertIsNone(source.revision)
+                if mode in ("late-retirement", "late-reset"):
+                    self.assertFalse(client._source_receipts)
+                else:
+                    self.assertIs(client._source_receipts["artifact-1"], source)
+                if mode == "stable":
+                    self.assertTrue(out["verified"])
+                    self.assertEqual(["GET", "POST", "GET"], [call.args[0] for call in request.call_args_list])
+                    controls = [call.kwargs["read_control"] for call in request.call_args_list]
+                    self.assertIsNotNone(controls[0])
+                    self.assertTrue(all(control is controls[0] for control in controls))
+                elif mode == "negative":
+                    self.assertIs(out["verified"], False)
+                    self.assertEqual(["media_artifact_integrity_mismatch"], out["reasonCodes"])
+                else:
+                    self.assertNotIn("verified", out)
+                    self.assertNotIn("artifactId", out)
+
+    def test_retained_check_invalidates_graph_eligibility_even_on_transport_failure(self):
+        for action in ("inspect", "verify"):
+            for mode in ("changed", "denied", "lost"):
+                with self.subTest(action=action, mode=mode):
+                    client = DriveClient(self.client.config)
+                    self.assertTrue(self._recover_source(client)["isSuccess"])
+                    self.assertTrue(self._read_source(client, self._inspection())[0]["isSuccess"])
+                    self.assertIsNotNone(client._verified_graph_source)
+                    def reply(*args, **kwargs):
+                        if mode == "lost":
+                            raise DriveClientError("engine_unreachable")
+                        if mode == "denied":
+                            return {"httpStatus": 403, "isSuccess": False, "reasonCodes": ["engine_http_error"]}
+                        return {**self._inspection(), "sizeBytes": 12}
+                    with mock.patch.object(client, "_request", side_effect=reply):
+                        try:
+                            result = client.execute(action, {**self._catalog_target(), "purpose": "diagnostic"})
+                            self.assertFalse(result["isSuccess"])
+                        except DriveClientError as error:
+                            self.assertEqual("lost", mode)
+                            self.assertEqual("engine_unreachable", str(error))
+                    self.assertIsNone(client._verified_graph_source)
+                    self.assertIsNone(client._active_read)
+                    self.assertTrue(self._read_source(client, self._inspection())[0]["isSuccess"])
+                    self.assertIsNotNone(client._verified_graph_source)
+
+    def test_retained_check_refuses_wrong_connection_and_pending_verification_without_dispatch(self):
+        self.assertTrue(self._publish_source(self.client)["isSuccess"])
+        with mock.patch.object(self.client, "_request") as request:
+            for action in ("inspect", "verify"):
+                with self.subTest(action=action), self.assertRaisesRegex(DriveClientError, "unknown_artifact_reference"):
+                    self.client.execute(action, {"artifactId": "artifact-1", "connectionId": "conn-2",
+                                                 "purpose": "diagnostic"})
+            self.client._pending_receipts["pending"] = ("conn-1", "scope")
+            result = self.client.execute("verify", {"artifactId": "pending", "purpose": "diagnostic"})
+            self.assertEqual(["engine_verified_read_receipt_required"], result["reasonCodes"])
+            request.assert_not_called()
+
     def test_inspect_projects_published_record_without_rounding_or_private_metadata(self):
         record = {**self._inspection(), "metadata": {"ignored": "must-not-project"}}
         with mock.patch.object(self.client, "_request", return_value=record):
@@ -1590,7 +1706,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
     def test_revoke_and_artifact_routes_replace_only_bound_opaque_refs(self):
         self.client._artifact_ids = {"conn-1": {"artifact-1"}}
         with mock.patch.object(self.client, "_request", side_effect=[
-            {"isSuccess": True, "retainedArtifactId": "artifact-1"},
+            self._inspection(),
             {"isSuccess": True},
         ]) as request:
             inspected = self.client.execute("inspect", {"connectionId": "conn-1", "retainedArtifactId": "artifact-1"})
@@ -1646,7 +1762,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_artifact_inspect_uses_query_context_and_no_json_body(self):
         self.client._artifact_ids = {"conn-1": {"artifact-1"}}
-        with mock.patch.object(self.client, "_request", return_value={"isSuccess": True}) as request:
+        with mock.patch.object(self.client, "_request", return_value=self._inspection()) as request:
             result = self.client.execute("inspect", {
                 "connectionId": "conn-1",
                 "retainedArtifactId": "artifact-1",

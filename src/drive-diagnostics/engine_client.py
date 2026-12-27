@@ -731,6 +731,9 @@ class DriveClient:
                 binding["statusTerminal"] = False
 
         selected_connection = route_body.get("connectionId") if isinstance(route_body, Mapping) else None
+        if action in {"inspect", "verify"}:
+            return self._check_artifact(action, operation, route_body, query if action == "inspect" else request_body,
+                                        payload.get("connectionId"), epoch)
         if action == "verifiedRead":
             artifact_id = route_body["__routeArtifactId"]
             receipt = self._source_receipts.get(artifact_id)
@@ -790,15 +793,9 @@ class DriveClient:
                 if epoch != self._binding_epoch:
                     return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
                 return self._signin_result(action, result, query.get("state"))
-        expected_artifact_id = (
-            body.get("__routeArtifactId")
-            if action == "verify" and isinstance(body, Mapping)
-            else None
-        )
         result = self._normalize_published_shape(
             action,
             result,
-            expected_artifact_id=expected_artifact_id,
             request=route_body,
             tenant_id=self.config.tenant_id,
         )
@@ -927,7 +924,7 @@ class DriveClient:
                     or not isinstance(items, list) or not all(_matches_browse_owner(row, owner) for row in items)):
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
         if type(status) is not int or not 200 <= status < 300:
-            if action in {"acquire", "release", "delete"} and result.get("isSuccess") is not False:
+            if action in {"acquire", "inspect", "verify", "release", "delete"} and result.get("isSuccess") is not False:
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
             return normalized
         invalid = {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
@@ -1025,7 +1022,8 @@ class DriveClient:
             verified = result.get("verified")
             reason_code = result.get("reasonCode")
             if (
-                not isinstance(artifact_id, str)
+                status != 200
+                or not isinstance(artifact_id, str)
                 or not _valid_opaque_artifact_id(artifact_id)
                 or not isinstance(expected_artifact_id, str)
                 or not _valid_opaque_artifact_id(expected_artifact_id)
@@ -2608,6 +2606,93 @@ class DriveClient:
         self._pending_receipts.pop(artifact_id, None)
         self._artifact_ids.setdefault(receipt.connection, set()).add(artifact_id)
         return True
+
+    def _check_artifact(self, action: str, operation: Mapping[str, str], route: Mapping[str, Any],
+                        metadata: Mapping[str, str], connection: str | None, epoch: int) -> dict[str, Any]:
+        """Check one owner view under one deadline. Never promote metadata to a verified read."""
+        artifact = route["__routeArtifactId"]
+        changed = "engine_verified_read_source_changed"
+
+        def failure(reason: str) -> dict[str, Any]:
+            return {"action": action, "isSuccess": False, "reasonCodes": [reason]}
+
+        control = VerifiedReadControl()
+        with self._read_lock:
+            source = self._source_receipts.get(artifact)
+            pending = self._pending_receipts.get(artifact)
+            owner = source.connection if source else pending[0] if pending else None
+            if owner and connection not in (None, "", owner):
+                raise DriveClientError("unknown_artifact_reference")
+            if pending and action == "verify":
+                return failure("engine_verified_read_receipt_required")
+            refused = self._claim_read(control, epoch, self.timeout)
+            if refused:
+                return failure(refused)
+
+        def current() -> bool:
+            return (epoch == self._binding_epoch and self._source_receipts.get(artifact) is source
+                    and self._pending_receipts.get(artifact) is pending)
+
+        def send(kind: str, endpoint: Mapping[str, str]) -> dict[str, Any]:
+            with self._read_lock:
+                if not current():
+                    return failure(changed)
+            control._remaining()
+            reply = self._request(endpoint["method"], self._path(endpoint["path"], kind, route),
+                                  query=metadata if kind == "inspect" else {},
+                                  body=None if kind == "inspect" else metadata, read_control=control)
+            return self._normalize_published_shape(kind, reply, request=route, expected_artifact_id=artifact,
+                                                   tenant_id=self.config.tenant_id)
+
+        def check() -> dict[str, Any]:
+            # A typed ID without a receipt only diagnoses the current Engine record.
+            if source is None:
+                return self._sanitize(action, send(action, operation))
+            if not self._has_operation("inspect"):
+                return failure("capability_unavailable")
+            inspect = self._operation("inspect")
+            if inspect["method"] != "GET":
+                return failure("capability_unavailable")
+            before = send("inspect", inspect)
+            if before.get("isSuccess") is not True:
+                return self._sanitize(action, before)
+            if not source.matches(before):
+                return failure(changed)
+            if action == "inspect":
+                return self._sanitize(action, before)
+
+            # MediaArtifactConsumerVerification has no revision, digest or size.
+            # Bracket the acknowledgement with matching published records. Even
+            # a content-only graph receipt must see one revision throughout.
+            ack = send("verify", operation)
+            if ack.get("isSuccess") is not True:
+                return self._sanitize(action, ack)
+            for key in ("expectedSha256", "actualSha256"):
+                if ack.get(key) and ack[key].lower() != source.digest:
+                    return failure(changed)
+            after = send("inspect", inspect)
+            if after.get("isSuccess") is not True:
+                return self._sanitize(action, after)
+            if after != before:
+                return failure(changed)
+            return self._sanitize(action, ack)
+
+        result = None
+        try:
+            result = check()
+        except DriveClientError as error:
+            if str(error) not in {changed, "engine_unreachable", "engine_verified_read_timeout",
+                                  "engine_verified_read_cancelled"}:
+                raise
+            result = failure(str(error))
+        finally:
+            with self._read_lock:
+                stopped = self._close_read(control)
+                if stopped or not current():
+                    result = failure(stopped or changed)
+                if (not result or not result.get("isSuccess")) and self._verified_graph_source is source:
+                    self._verified_graph_source = None
+        return result
 
     def _materialize(self, operation: Mapping[str, str], route: Mapping[str, Any],
                      body: Mapping[str, Any], supplied: Mapping[str, Any], epoch: int) -> dict[str, Any]:

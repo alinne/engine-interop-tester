@@ -85,8 +85,21 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    reference when those optional routes are projected. After a reload, the retained-artifact ID
    field can be used to request the same lifecycle operations; the client validates the opaque ID
    before constructing a route, and Engine checks access against the authenticated owner scope.
-   The selected Drive connection is the browse/acquisition context, not a retained-artifact
-   authorization binding. Tombstone and delete require an explicit purpose and idempotency key;
+   Engine authorizes access. While a receipt is in memory, the tester also checks that
+   the selected connection matches the one that acquired the file. Re-entering the ID
+   cannot bypass that check.
+
+   **Inspect** compares the published size, SHA-256 and any known revision with the
+   receipt. **Verify** asks Engine to check integrity. Engine's acknowledgement omits
+   revision and content identity, so for a known receipt the tester also inspects the
+   source before and after that request. All three calls share one deadline and use
+   the same purpose. The two observations must match each other and the receipt.
+   These checks cannot establish an atomic read or open a file. Without a receipt,
+   Verify describes only the current Engine artifact. A pending graph must return
+   its retained handle before Verify can run. After a failed check, run **Verified
+   read** again before requesting an ISO catalog or frame.
+
+   Tombstone and delete require an explicit purpose and idempotency key;
    permanent delete additionally requires the fixed UI confirmation. The UI never auto-acquires,
    opens bytes, or falls back to the legacy public import path. Provider resource keys, raw refs,
    local paths and content are removed from the browser projection.
