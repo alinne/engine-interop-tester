@@ -52,7 +52,8 @@ class FrameCheckTests(unittest.TestCase):
         stream = io.BytesIO(raw)
         reply = mock.Mock(status=200)
         reply.getheader = {"Content-Type": content, "Content-Length": str(len(raw)),
-                           "Cache-Control": "no-store", **(headers or {})}.get
+                           "Cache-Control": "no-store", "Pragma": "no-cache",
+                           "X-Content-Type-Options": "nosniff", **(headers or {})}.get
         reply.read.side_effect = stream.read
         reply.read1.side_effect = stream.read1
         return reply
@@ -167,6 +168,7 @@ class FrameCheckTests(unittest.TestCase):
             self.assertNotEqual(raw, corrupt)
             self.refused(raw=corrupt)
         for headers in ({"Content-Type": "application/json"}, {"Cache-Control": "public"},
+                        {"Pragma": ""}, {"X-Content-Type-Options": "wrong"},
                         {"Content-Encoding": "gzip"}, {"Transfer-Encoding": "chunked"},
                         {"Content-Length": str(len(raw)-1)}, {"Content-Length": str(len(raw)+1)},
                         {"Content-Length": str(12*1024*1024+1)}):
@@ -192,3 +194,120 @@ class FrameCheckTests(unittest.TestCase):
         self.assertEqual(["engine_verified_read_timeout"], self.refused(interrupt=expire))
         self.refused(interrupt=lambda at, _: self.client._clear_connection_bindings() if at == 2 else None)
         self.assertEqual(1, len(self.posts))
+
+    def test_only_the_final_base64_block_may_be_padded(self):
+        prefix, suffix = bytes(49151), b'abc'
+        pixels = prefix + suffix
+        envelope = self.envelope()
+        envelope["descriptor"]["frame"].update(width=2, height=len(pixels)//2, rowStrideBytes=2,
+            pixelByteCount=len(pixels), pixelSha256=hashlib.sha256(pixels).hexdigest())
+        envelope["pixels"] = base64.b64encode(pixels).decode()
+        self.assertTrue(self.check(raw=json.dumps(envelope).encode())["isSuccess"])
+        envelope["pixels"] = (base64.b64encode(prefix) + base64.b64encode(suffix)).decode()
+        self.refused(raw=json.dumps(envelope).encode())
+
+    def test_first_member_refusal_cannot_silently_substitute_another(self):
+        from frame_check import FrameCheck
+        # The catalog has already passed the full correspondence check at this boundary.
+        first = {**self.instance, "path": "A.dcm", "reportedNumberOfFrames": 2}
+        self.catalog["inspection"]["discoveredInstances"].append(first)
+        self.catalog["inventory"]["entries"].append({"path": first["path"], "length": 4})
+        check = FrameCheck("tenant", "artifact", 1, "a"*64)
+        check.select(self.catalog)
+        self.assertIsNone(check.request())
+        first["reportedNumberOfFrames"] = 1
+        check.select(self.catalog)
+        self.assertEqual("A.dcm", check.request()["memberPath"])
+        check.close()
+        self.assertIsNone(check.request())
+
+    def test_browser_bridge_over_pinned_https_and_cancel_during_body(self):
+        import test_drive_read_transport as transport
+
+        case = transport.DriveReadTransport()
+        case.server_tls, case.client_tls, case.pin = transport.contexts()
+        case.addCleanup = self.addCleanup
+        case.setUp()
+        outer = self
+        class FrameHandler(transport.Handler):
+            def transfer(self):
+                is_frame = self.path == transport.route("dicomFrame")
+                if not is_frame and self.path != transport.route("dicomCatalog"):
+                    return super().transfer()
+                self.server.calls.append(self.path)
+                outer.assertEqual("POST", self.command)
+                outer.assertEqual("Bearer fixture-token", self.headers["Authorization"])
+                outer.assertEqual("no-store", self.headers["Cache-Control"])
+                media_type = FRAME_TYPE if is_frame else "application/vnd.verified-dicom-catalog.v1+json"
+                outer.assertEqual(media_type, self.headers["Accept"])
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                expected = {"revision": 9007199254740993, "sourceSha256": outer.catalog["source"]["sha256"]}
+                document = outer.catalog
+                if is_frame:
+                    generation = request["selectionGeneration"]
+                    outer.assertIs(type(generation), int)
+                    outer.assertTrue(0 < generation < 2**63)
+                    expected.update(memberPath=outer.instance["path"], selectionGeneration=generation)
+                    document = outer.envelope()
+                    document["descriptor"]["selectionGeneration"] = generation
+                    if self.server.mode == "substitution":
+                        document["descriptor"]["metadata"]["seriesInstanceUid"] = "1.2.3.9"
+                outer.assertEqual(expected, request)
+                data = json.dumps(document).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Type", media_type)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Pragma", "no-cache")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Connection", "close")
+                self.close_connection = True
+                self.end_headers()
+                if is_frame and self.server.mode == "hold":
+                    self.wfile.write(data[:10])
+                    self.server.entered.set()
+                    self.server.advance.wait(1.5)
+                    return
+                self.wfile.write(data)
+
+        case.srv.RequestHandlerClass = FrameHandler
+        post, server, _ = case.read_bridge("normal")
+        wanted = [transport.route(key) for key in ("inspect", "dicomCatalog", "inspect", "dicomFrame", "inspect")]
+        post("dicomFrameBegin", {**case.target, "memberPath": "injected"}, status=400)
+        for mode in ("normal", "substitution", "hold"):
+            with self.subTest(mode=mode):
+                case.srv.mode = mode
+                case.srv.calls.clear()
+                started = post("dicomFrameBegin", case.target)
+                self.assertEqual({"state", "readId"}, set(started))
+                handle = {"readId": started["readId"]}
+                if mode == "hold":
+                    self.assertTrue(case.srv.entered.wait(1))
+                    post("connections", {}, status=409)
+                    self.assertEqual({"state": "stopping"}, post("verifiedReadCancel", handle))
+                result = case.wait_ui_read(post, handle)
+                self.assertIsNone(server.current_read)
+                self.assertIsNone(case.client._active_read)
+                post("verifiedReadProgress", handle, status=404)
+                self.assertEqual("dicomFrame", result["action"])
+                self.assertEqual(wanted if mode == "normal" else wanted[:-1], case.srv.calls)
+                self.assertNotIn("private-member", str(result))
+                self.assertNotIn("pixels", str(result))
+                if mode == "normal":
+                    self.assertTrue(result["frameDeliveryVerified"])
+                    self.assertFalse(result["displayVerified"])
+                    self.assertFalse(result["openVerified"])
+                else:
+                    self.assertFalse(result["isSuccess"])
+                    reason = "frame_read_refused" if mode == "substitution" else "engine_verified_read_cancelled"
+                    self.assertEqual([reason], result["reasonCodes"])
+
+
+    def test_optional_modality_matches_only_an_unreported_catalog_value(self):
+        envelope = self.envelope()
+        del envelope["descriptor"]["metadata"]["reportedModality"]
+        self.refused(raw=json.dumps(envelope).encode())
+        del self.instance["reportedModality"]
+        self.assertTrue(self.check(raw=json.dumps(envelope).encode())["isSuccess"])
+        envelope["descriptor"]["metadata"]["reportedModality"] = None
+        self.assertTrue(self.check(raw=json.dumps(envelope).encode())["isSuccess"])

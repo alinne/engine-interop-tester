@@ -74,7 +74,7 @@ const ui = vm.createContext({
     if (reply === 'invalid-json') return {ok: true, json: async () => { throw new SyntaxError('bad'); }};
     if (reply === 'http-error') return {ok: false, json: async () => page('bad')};
     return {ok: true, json: async () => reply};
-  }, URL
+  }, URL, AbortSignal, setTimeout
 });
 vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), ui);
 const page = token => ({isSuccess: true, continuationToken: token,
@@ -325,6 +325,7 @@ async function checkCannotContinue() {
       break;
     case 'frame':
     case 'frame-late':
+    case 'frame-cancel':
     case 'frame-invalid': {
       const count = requests.length;
       assert.equal(element('iso-frame').disabled, true);
@@ -333,18 +334,37 @@ async function checkCannotContinue() {
       assert.equal(requests.length, count);
       ui.render('acquire', {isSuccess: true, retainedArtifactId: 'acquired-id'});
       assert.equal(element('iso-frame').disabled, false);
-      replies.push(process.argv[2] === 'frame-invalid' ? {isSuccess: true, pixels: 'private'} :
+      const stop = ['frame-cancel', 'frame-late'].includes(process.argv[2]);
+      const handle = {readId: '8'.repeat(32)};
+      replies.push({state: 'pending', ...handle});
+      if (process.argv[2] === 'frame-cancel') replies.push({state: 'pending', bytesRead: 0, totalBytes: 0});
+      if (stop) replies.push({state: 'stopping'});
+      const resultData = stop ? {action:'dicomFrame', isSuccess:false, reasonCodes:['engine_verified_read_cancelled']} :
+        process.argv[2] === 'frame-invalid' ? {isSuccess: true, pixels: 'private'} :
         {action: 'dicomFrame', isSuccess: true, reasonCodes: [], sourceBinding: 'publicationRevision',
-         frameDeliveryVerified: true, diagnosticOnly: true, openVerified: false, displayVerified: false});
+         frameDeliveryVerified: true, diagnosticOnly: true, openVerified: false, displayVerified: false};
+      replies.push({state: 'closed', result: resultData});
       const pending = element('iso-frame').click();
       if (process.argv[2] === 'frame-late') {
         element('connection').value = 'second';
         element('connection').change();
+      } else if (process.argv[2] === 'frame-cancel') {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        assert.equal(element('cancel-read').hidden, false);
+        assert.equal(element('cancel-read').disabled, false);
+        element('cancel-read').click();
       }
       await pending;
-      assert.equal(requestedActions.at(-1), 'dicomFrame');
-      assert.deepEqual(requests.at(-1), {connectionId: 'first', retainedArtifactId: 'acquired-id'});
-      if (process.argv[2] === 'frame-late') {
+      assert.equal(requestedActions[count], 'dicomFrameBegin');
+      assert.deepEqual(requests[count], {connectionId: 'first', retainedArtifactId: 'acquired-id'});
+      assert.deepEqual(requests.at(-1), handle);
+      assert.equal(requestedActions.at(-1), 'verifiedReadProgress');
+      assert.equal(requestedActions.filter(x => x === 'verifiedReadCancel').length, stop ? 1 : 0);
+      assert.equal(element('cancel-read').hidden, true);
+      assert.ok(!element('result').textContent.includes(handle.readId));
+      if (process.argv[2] === 'frame-cancel') {
+        assert.deepEqual(result().reasonCodes, ['engine_verified_read_cancelled']);
+      } else if (process.argv[2] === 'frame-late') {
         assert.equal(element('iso-frame').disabled, true);
         assert.ok(!element('result').textContent.includes('frameDeliveryVerified'));
       } else if (process.argv[2] === 'frame-invalid') {
@@ -422,7 +442,7 @@ async function checkCannotContinue() {
                          "late-connections", "late-materialize", "late-graphStatus", "late-graphSubmitAcquire",
                          "stale-same-account", "graph-submit", "invalid-json", "http-error", "invalid-token",
                          "overlong-token", "conflicting-token", "missing-token", "terminal-error", "failed-acquire",
-                         "catalog", "catalog-late", "catalog-manual", "frame", "frame-late", "frame-invalid",
+                         "catalog", "catalog-late", "catalog-manual", "frame", "frame-late", "frame-invalid", "frame-cancel",
                          "graph-pages", "graph-reset", "graph-error", "graph-cycle", "graph-edited",
                          "duplicate-prepare"):
             with self.subTest(scenario=scenario):

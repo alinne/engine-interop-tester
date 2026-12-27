@@ -64,7 +64,7 @@ class DiagnosticSchemaTests(unittest.TestCase):
             "verifiedReadCancel": {"readId": TICKET},
             "verifiedReadProgress": {"readId": TICKET},
         }
-        for name in ("inspect", "verifiedRead", "verifiedReadBegin", "verify", "materialize", "release", "dicomCatalog", "dicomFrame"):
+        for name in ("inspect", "verifiedRead", "verifiedReadBegin", "verify", "materialize", "release", "dicomCatalog", "dicomFrame", "dicomFrameBegin"):
             valid[name] = RETAINED
         cases = [(True, {"action": name, "payload": valid.get(name, {})}) for name in sorted(server.ACTIONS)]
         cases += [
@@ -87,6 +87,7 @@ class DiagnosticSchemaTests(unittest.TestCase):
             ("verifiedReadBegin", {**RETAINED, "purpose": "x" * 129}),
             ("verifiedReadBegin", {**RETAINED, "driveId": "unrelated"}),
             ("verifiedReadBegin", {**RETAINED, "artifactId": "other"}),
+            ("dicomFrameBegin", {**RETAINED, "purpose": "unexpected"}),
             ("dicomFrame", {**RETAINED, "memberPath": "unexpected"}),
             ("dicomFrame", {**RETAINED, "selectionGeneration": 1}),
             ("dicomFrame", {"retainedArtifactId": "artifact"}),
@@ -123,6 +124,9 @@ class DiagnosticSchemaTests(unittest.TestCase):
                    "openVerified": False, "sourceBinding": "publicationRevision", "artifactId": "artifact",
                    "acquisitionRevisionVerified": True, "revision": "9007199254740993",
                    "contentSha256": "b" * 64, "verifiedBytesRead": 13}
+        frame = {"action": "dicomFrame", "isSuccess": True, "reasonCodes": [], "diagnosticOnly": True,
+                 "openVerified": False, "sourceBinding": "publicationRevision",
+                 "frameDeliveryVerified": True, "displayVerified": False}
         # Probe both sides of each prefix of the signed maximum. Revisions
         # are text on the wire so a floating-point round trip cannot mask drift.
         maximum = (1 << 63) - 1
@@ -141,6 +145,10 @@ class DiagnosticSchemaTests(unittest.TestCase):
             (True, {"state": "pending", "bytesRead": 0, "totalBytes": 0}),
             (True, {"state": "stopping"}),
             (True, {"state": "closed", "result": failure}),
+            (True, {"state": "closed", "result": {**failure, "action": "dicomFrame"}}),
+            (True, {"state": "closed", "result": frame}),
+            (False, {"state": "closed", "result": {**frame, "displayVerified": True}}),
+            (False, {"state": "closed", "result": {**frame, "pixels": "private"}}),
             (True, {"state": "closed", "result": success}),
             (False, {"state": "pending", "readId": TICKET, "totalBytes": 1}),
             (False, {"state": "pending", "bytesRead": -1, "totalBytes": 1}),
