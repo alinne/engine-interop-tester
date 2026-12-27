@@ -3284,6 +3284,44 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 self.assertFalse(self.client._pending_receipts)
                 self.assertIsNone(self.client._inline_wait)
 
+    def test_graph_observation_only_after_recovery(self):
+        scope, invocation = "scope-recovered", "3" * 64
+        cursor = observation_cursor(scope)
+        handle = {"artifactId": "observed-only", "contentHash": "a" * 64, "byteSize": 4096}
+        for action in ("graphStatus", "graphWatch"):
+            with self.subTest(action=action):
+                client = DriveClient(self.client.config, self.contracts.name)
+                client._connection_ids.add("conn-1")
+                payload = {"graphKind": "acquire", "connectionId": "conn-1",
+                           "graphScopeId": scope, "graphInvocationRef": invocation}
+                artifact = {**handle, "payloadSchemaId": "external-media.retained-handle.v1",
+                            "hashAlgorithm": "sha256", "providerPath": "/must-not-escape"}
+                snapshot = {"contractVersion": 1, "nextCursor": cursor,
+                            "projection": observation_projection(scope, state="succeeded", artifacts=[artifact])}
+                response = {"contractVersion": 1, "httpStatus": 200, "invocationRef": invocation}
+                if action == "graphWatch":
+                    payload["graphCursor"] = cursor
+                    response["watch"] = {**snapshot, "cursor": cursor, "changedJobs": []}
+                else:
+                    response["status"] = {**snapshot, "status": "Completed"}
+                with mock.patch.object(client, "_request", return_value=response) as request:
+                    result = client.execute(action, payload)
+                    self.assertTrue(result["isSuccess"])
+                    self.assertEqual(handle, result.get("observedArtifact"))
+                    self.assertFalse({"retainedArtifact", "retainedArtifacts", "retainedArtifactId"} & result.keys())
+                    self.assertNotIn("must-not-escape", json.dumps(result))
+                    self.assertEqual(cursor, result["graphNextCursor"])
+                    self.assertTrue(client._graph_bindings["acquire"]["statusTerminal"])
+                    with self.assertRaisesRegex(DriveClientError, "unknown_artifact_reference"):
+                        client.execute("inspect", {"connectionId": "conn-1", "retainedArtifactId": handle["artifactId"]})
+                    self.assertEqual(1, request.call_count)
+                    artifact["contentHash"] = "b" * 64
+                    conflict = client.execute(action, payload)
+                    self.assertFalse(conflict["isSuccess"])
+                    self.assertEqual(["graph_binding_mismatch"], conflict["reasonCodes"])
+                    self.assertNotIn("observedArtifact", conflict)
+                    self.assertEqual(handle, client._graph_bindings["acquire"]["observedHandle"])
+
     def test_graph_status_recovers_bound_retained_handle_and_redacts_job_tree(self):
         invocation = "3" * 64
         self.client._graph_bindings["acquire"] = {"connectionId": "conn-1", "tenantId": "tenant",
@@ -3298,6 +3336,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             result = self.client.execute("graphStatus", {"graphKind": "acquire"})
         self.assertTrue(result["isSuccess"])
         self.assertEqual("recovered-artifact", result["retainedArtifactId"])
+        self.assertNotIn("observedArtifact", result)
         self.assertEqual(4096, result["retainedArtifact"]["byteSize"])
         self.assertNotIn("providerPath", json.dumps(result))
         with mock.patch.object(self.client, "_request", return_value={"isSuccess": True}):

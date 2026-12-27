@@ -800,6 +800,27 @@ async function navigation(scenario) {
       assert.ok(!requests.at(-1).retainedArtifactId);
       break;
     }
+    case 'observation-status':
+    case 'observation-watch': {
+      const action = process.argv[2] === 'observation-status' ? 'graphStatus' : 'graphWatch';
+      const observedArtifact = {artifactId:'observed-only', byteSize:13, contentHash:'b'.repeat(64)};
+      const count = requests.length;
+      ui.render(action, {isSuccess:true, observedArtifact});
+      assert.match(element('status').textContent, /observation only/i);
+      assert.equal(result().observedArtifact.artifactId, 'observed-only');
+      assert.equal(element('artifact-id').value, '');
+      assert.doesNotMatch(element('retained-artifact-status').textContent, /Bound artifact/);
+      assert.equal(element('iso-catalog').disabled, true);
+      assert.equal(element('iso-frame').disabled, true);
+      ui.render('acquire', {isSuccess:true, retainedArtifactId:'existing-id'});
+      const bound = element('retained-artifact-status').textContent;
+      ui.render(action, {isSuccess:true, observedArtifact});
+      assert.equal(element('artifact-id').value, 'existing-id');
+      assert.equal(element('retained-artifact-status').textContent, bound);
+      assert.equal(ui.retainedArtifactPayload().retainedArtifactId, 'existing-id');
+      assert.equal(requests.length, count);
+      break;
+    }
     case 'graph-materialize':
     case 'graph-materialize-mismatch':
     case 'graph-frame':
@@ -1029,6 +1050,9 @@ async function navigation(scenario) {
                     capture_output=True, text=True, timeout=10,
                 )
                 self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_graph_observation_only_keeps_current_selection(self):
+        self._run_browse_scenarios(("observation-status", "observation-watch"))
 
     def test_browse_page_lifetime(self):
         self._run_browse_scenarios(("repeat", "cycle", "retry", "expired", "reset", "late", "late-failure",

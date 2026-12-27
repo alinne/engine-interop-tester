@@ -2601,7 +2601,7 @@ class DriveClient:
 
     def _project_graph_status(self, raw: Mapping[str, Any], output: dict[str, Any],
                               binding: dict[str, Any], kind: str) -> bool:
-        """Recover only the bound retained-handle artifact from a status snapshot."""
+        """Keep observed handles separate from sources bound by a local acquisition."""
         status = raw.get("status")
         if not isinstance(status, Mapping):
             return False
@@ -2717,11 +2717,15 @@ class DriveClient:
                 receipt = _SourceReceipt(connection, recovered["contentHash"], recovered["byteSize"])
                 if not self._bind_source(recovered["artifactId"], receipt, binding.get("invocationRef")):
                     return False
+                output["retainedArtifacts"] = [recovered]
+                output["retainedArtifact"] = recovered
+                output["retainedArtifactId"] = recovered["artifactId"]
             elif recovered["artifactId"] in self._pending_receipts or recovered["artifactId"] in self._source_receipts:
                 return False
-            output["retainedArtifacts"] = [recovered]
-            output["retainedArtifact"] = recovered
-            output["retainedArtifactId"] = recovered["artifactId"]
+            else:
+                # A recovered invocation pins future observations but cannot
+                # grant the currently selected account a local source receipt.
+                output["observedArtifact"] = recovered
             binding["observedHandle"] = dict(recovered)
             binding["retainedArtifactId"] = recovered["artifactId"]
         commit_cursor()

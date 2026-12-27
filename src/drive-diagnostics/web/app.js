@@ -551,6 +551,10 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
     byId("status").textContent = action === "graphWatch"
       ? "Graph watch advanced. Reconcile the result before starting another attempt."
       : "Graph status inspected. Reconcile the result before starting another attempt.";
+    if (data.observedArtifact) {
+      byId("status").textContent = "Observation only. The acquisition finished, but this result is not linked to the selected account. " +
+        "To check access, enter the observed artifact ID under Retain & inspect.";
+    }
     if (savedCursor) byId("status").textContent += " Watch will use the exact position saved by the local tester.";
     const locked = graphCancelLock;
     if (locked && payload.connectionId === locked.ticket.connectionId

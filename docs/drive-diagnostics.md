@@ -141,6 +141,10 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    Recover the opaque retained artifact descriptor from durable job status. After a reload, status
    and watch require the saved scope and invocation handle. A recovered handle permits
    observation only, even with a connection selected. It cannot submit or cancel a job.
+   When a recovered acquisition finishes, the result lists the ID, hash and byte count
+   under `observedArtifact`. The tester leaves the current file selection unchanged.
+   To check access separately, enter that ID under **Retain & inspect** and choose
+   **Inspect retained artifact**. Engine checks access to the supplied ID.
    Watch uses the last position saved in the local tester. If the browser cannot represent
    a job sequence exactly, the cursor field stays blank. Leave it blank and choose **Watch from cursor**.
    After restarting the tester, use **Reconcile graph status** to recover the current position. A changed
