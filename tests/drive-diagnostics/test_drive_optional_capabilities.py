@@ -483,6 +483,88 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                                     c.execute(action, {**owner, "locationKind": "folder", "locationRef": handle})
                         send.assert_not_called()
 
+    def _file_selection_page(self, client, graph, rows):
+        owner = {"connectionId": "conn-1"}
+        ticket = {"invocationRef": "a" * 64, "scopeId": "scope", "rootJobId": "job",
+                  "graphHash": "c" * 64, "httpStatus": 200}
+        page = {"isSuccess": True, "continuationToken": "next", "assets": rows,
+                "collections": [{"collectionId": "cloud-selection:folder", "kind": "folder"}]}
+        envelope = {**owner, "isSuccess": True, "result": page}
+        replies = ([{**ticket, "expiresUtc": "2026-11-19T20:00:00Z"},
+                    {**ticket, "status": "Completed", "output": envelope}]
+                   if graph else [{**envelope, "httpStatus": 200}])
+        with mock.patch.object(client, "_request", side_effect=replies):
+            if graph:
+                client.execute("graphPrepareBrowse", owner)
+                return client.execute("graphSubmitBrowse", {"graphKind": "browse"})
+            return client.execute("browse", owner)
+
+    def test_file_selection_rejects_whole_ambiguous_page_before_installing_cursor_or_handles(self):
+        sibling = {"assetId": "cloud-selection:first", "displayName": "same.dcm"}
+        cases = [
+            {}, {"assetId": " "}, {"assetId": "cloud-selection:"}, {"assetId": "x" * 4097},
+            {"assetId": "cloud-selection:second", "selectionRef": "cloud-selection:first"},
+            {"assetId": "cloud-selection:second", "opaqueSelectionRef": "other"},
+            {"selectionRef": "first", "opaqueSelectionRef": "second"},
+            {"selectionRef": "first", "opaqueSelectionRef": None},
+            {"selectionRef": " first"}, {"selectionRef": "a\nb"}, {"selectionRef": ["first"]},
+            {"assetId": "cloud-selection:first"}, {"opaqueSelectionRef": "cloud-selection:first"},
+            {"assetId": "cloud-selection:folder"}, {"selectionRef": "cloud-selection:folder"},
+        ]
+        for graph in (False, True):
+            for index, row in enumerate(cases):
+                with self.subTest(graph=graph, case=index):
+                    c = DriveClient(self.client.config, self.contracts.name)
+                    c._connection_ids = {"conn-1"}
+                    result = self._file_selection_page(c, graph, [sibling, row])
+                    self.assertFalse(result["isSuccess"])
+                    self.assertNotIn("continuationToken", result)
+                    self.assertNotIn("assets", result)
+                    self.assertFalse(c._browse_chain or c._browse_locations or c._collection_ids
+                                     or c._asset_ids or c._selection_refs)
+
+    def test_file_selection_requires_one_observed_handle_even_when_aliases_are_supplied(self):
+        first, second = "cloud-selection:first", "cloud-selection:second"
+        rows = [{"assetId": first, "selectionRef": first, "displayName": "same.dcm"},
+                {"assetId": second, "displayName": "same.dcm"},
+                {"assetId": "metadata-only", "displayName": "another.dcm"},
+                {"assetId": "legacy-file", "opaqueSelectionRef": "opaque-file"}]
+        for graph in (False, True):
+            c = DriveClient(self.client.config, self.contracts.name)
+            c._connection_ids = {"conn-1"}
+            self.assertTrue(self._file_selection_page(c, graph, rows)["isSuccess"])
+            request = self._acquisition()
+            del request["selectionRef"]
+            for action in ("acquire", "graphPrepareAcquire"):
+                for ref in (first, second, "opaque-file"):
+                    body = c._bound_body(action, {**request, "selectionRef": ref, "opaqueSelectionRef": ref})
+                    self.assertEqual(ref, body["selectionRef"])
+                    self.assertNotIn("assetId", body)
+                for fields in ({"assetId": "metadata-only"}, {"selectionRef": "legacy-file"},
+                               {"opaqueSelectionRef": "metadata-only"}, {"selectionRef": first, "assetId": second},
+                               {"selectionRef": first, "opaqueSelectionRef": second},
+                               {"selectionRef": "", "opaqueSelectionRef": first},
+                               {"selectionRef": first, "opaqueSelectionRef": None}):
+                    with self.subTest(graph=graph, action=action, fields=fields), mock.patch.object(
+                            c, "_request", return_value={"isSuccess": False}) as send:
+                        with self.assertRaisesRegex(DriveClientError, "unknown_(asset|selection)_reference"):
+                            c.execute(action, {**request, **fields})
+                        send.assert_not_called()
+
+    def test_file_selection_legacy_list_cannot_promote_provider_ids_or_conflicting_aliases(self):
+        c = self.client
+        c._collection_ids["conn-1"] = {"folder"}
+        for key in ("assets", "items"):
+            for row in ({"assetId": "legacy"}, {"selectionRef": "a", "opaqueSelectionRef": "b"}):
+                with self.subTest(key=key, row=row):
+                    reply = {"httpStatus": 200, "isSuccess": True, key: [row]}
+                    with mock.patch.object(c, "_request", return_value=reply):
+                        result = c.execute("assets", {"connectionId": "conn-1", "collectionRef": "folder"})
+                    self.assertEqual("assetId" in row, result["isSuccess"])
+                    self.assertFalse(c._selection_refs.get("conn-1"))
+                    with self.assertRaisesRegex(DriveClientError, "unknown_selection_reference"):
+                        c._bound_body("acquire", {**self._acquisition(), "selectionRef": "legacy"})
+
     def test_direct_and_graph_browse_refuse_foreign_pages_before_saving_refs(self):
         for via_graph in (False, True):
             for scenario in ("outer", "missing", "asset", "folder", "provider", "failed", "inner", "long-token",
@@ -789,6 +871,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 interrupt()
             return reply
         def dispatch(method, path, **kw):
+            if kw.get("identity_only"):
+                self.assertEqual(("GET", c._operation("whoAmI")["path"]), (method, path))
+                return {"httpStatus": 200, "tenantId": "tenant"}
             seen.append((method, path, kw))
             if method == "POST":
                 return request(method, path, **kw)
@@ -973,6 +1058,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                     now[0] += 31.0 if scenario == name else 4.0
                 request = c._request
                 def dispatch(method, path, **kwargs):
+                    if kwargs.get("identity_only"):
+                        return {"httpStatus": 200, "tenantId": "tenant"}
                     return request(method, path, **kwargs) if method == "POST" else self._inspection()
                 with mock.patch.object(c, "_request", side_effect=dispatch), \
                         mock.patch.object(module.time, "monotonic", side_effect=lambda: now[0]), \
@@ -2103,6 +2190,279 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         self.assertIs(rebound, c._source_receipts["artifact-1"])
         self.assertIn("artifact-1", c._artifact_ids["conn-2"])
 
+    def _cleanup(self, client, action, reply, target=None):
+        payload = {**(target or self._catalog_target()), "purpose": "cleanup", "idempotencyKey": "cleanup-5"}
+        with mock.patch.object(client, "_request", return_value=reply) as send:
+            result = client.execute(action, payload)
+            send.assert_called_once()
+        return result
+
+    def test_cleanup_checks_content_and_newer_integer_revision_before_retirement(self):
+        for action, state in (("release", 2), ("delete", "Deleted")):
+            for change in ({"contentSha256": "c" * 64}, {"sizeBytes": 12},
+                           {"revision": 9007199254740993}, {"revision": 9007199254740992}):
+                with self.subTest(action=action, change=change):
+                    c = DriveClient(self.client.config)
+                    self.assertTrue(self._publish_source(c)["isSuccess"])
+                    source = c._source_receipts["artifact-1"]
+                    reply = {**self._inspection(), "state": state, "revision": 9007199254740994, **change}
+                    target = {"artifactId": "artifact-1"} if action == "delete" else self._catalog_target()
+                    result = self._cleanup(c, action, reply, target)
+                    self.assertFalse(result["isSuccess"])
+                    self.assertEqual(["engine_verified_read_source_changed"], result["reasonCodes"])
+                    self.assertNotIn(reply["contentSha256"], str(result))
+                    self.assertIs(source, c._source_receipts["artifact-1"])
+                    self.assertIn("artifact-1", c._artifact_ids["conn-1"])
+
+    def test_cleanup_checks_graph_content_without_inventing_a_revision(self):
+        c = DriveClient(self.client.config)
+        c._connection_ids = {"conn-1"}
+        response = {**self._inspection(), "state": "Tombstoned"}
+        source = module._SourceReceipt("conn-1", response["contentSha256"], 13)
+        self.assertTrue(c._bind_source("artifact-1", source))
+        c._verified_graph_source = source
+        ticket = {"retainedArtifactId": "artifact-1", "connectionId": "conn-1"}
+        c._graph_bindings["acquire"] = ticket
+        for change in ({"sizeBytes": 0}, {"contentSha256": "e" * 64}):
+            self.assertFalse(self._cleanup(c, "release", {**response, **change})["isSuccess"])
+            self.assertIs(source, c._source_receipts["artifact-1"])
+            self.assertIs(ticket, c._graph_bindings["acquire"])
+            self.assertIsNone(c._verified_graph_source)
+        response["contentSha256"] = source.digest.upper()
+        self.assertTrue(self._cleanup(c, "release", response)["isSuccess"])
+        self.assertNotIn("acquire", c._graph_bindings)
+
+    def test_cleanup_explicit_id_cannot_override_known_account(self):
+        for kind in ("published", "pending", "prepared"):
+            with self.subTest(kind=kind):
+                c = DriveClient(self.client.config)
+                c._connection_ids = {"conn-1", "conn-2"}
+                if kind == "published":
+                    self.assertTrue(self._publish_source(c)["isSuccess"])
+                elif kind == "pending":
+                    c._pending_receipts["artifact-1"] = ("conn-1", "attempt")
+                else:
+                    c._graph_bindings["acquire"] = {
+                        "connectionId": "conn-1", "requestBody": {"artifactId": {"value": "artifact-1"}}}
+                with mock.patch.object(c, "_request", return_value={}) as send:
+                    with self.assertRaisesRegex(DriveClientError, "unknown_artifact_reference"):
+                        c.execute("delete", {"artifactId": "artifact-1", "connectionId": "conn-2",
+                                             "purpose": "cleanup", "idempotencyKey": "cleanup-6"})
+                    send.assert_not_called()
+
+    def test_cleanup_reset_during_route_resolution_prevents_dispatch(self):
+        c = DriveClient(self.client.config)
+        self.assertTrue(self._publish_source(c)["isSuccess"])
+        resolve = c._path
+
+        def reset(*args, **kwargs):
+            c._clear_collection_bindings()
+            return resolve(*args, **kwargs)
+
+        with mock.patch.object(c, "_path", side_effect=reset), mock.patch.object(c, "_request", return_value={}) as send:
+            result = c.execute("release", {**self._catalog_target(), "purpose": "cleanup",
+                                           "idempotencyKey": "cleanup-7"})
+            self.assertFalse(result["isSuccess"])
+            send.assert_not_called()
+
+    def test_cleanup_late_reply_preserves_replacement_within_same_owner_view(self):
+        for kind in ("published", "pending", "prepared"):
+            with self.subTest(kind=kind):
+                c = DriveClient(self.client.config)
+                self.assertTrue(self._publish_source(c)["isSuccess"])
+                ticket = {"connectionId": "conn-1", "requestBody": {"artifactId": "artifact-1"}}
+                c._graph_bindings["acquire"] = ticket
+                replacement = module._SourceReceipt("conn-1", self._inspection()["contentSha256"], 13)
+
+                def replace_binding(*args, **kwargs):
+                    if kind == "published":
+                        c._source_receipts["artifact-1"] = replacement
+                    elif kind == "pending":
+                        c._pending_receipts["artifact-1"] = ("conn-1", "later")
+                    else:
+                        c._graph_bindings["acquire"] = dict(ticket)
+                    return {**self._inspection(), "state": 3, "revision": 9007199254740994}
+
+                with mock.patch.object(c, "_request", side_effect=replace_binding):
+                    result = c.execute("delete", {**self._catalog_target(), "purpose": "cleanup",
+                                                  "idempotencyKey": "cleanup-8"})
+                self.assertFalse(result["isSuccess"])
+                self.assertIn("artifact-1", c._artifact_ids["conn-1"])
+                self.assertIn("acquire", c._graph_bindings)
+                if kind == "published":
+                    self.assertIs(replacement, c._source_receipts["artifact-1"])
+                if kind == "pending":
+                    self.assertEqual(("conn-1", "later"), c._pending_receipts["artifact-1"])
+
+    def test_cleanup_tombstone_pins_followup_delete_without_granting_read_access(self):
+        c = DriveClient(self.client.config)
+        self.assertTrue(self._publish_source(c)["isSuccess"])
+        tombstone = {**self._inspection(), "state": 2, "revision": 9007199254740994}
+        explicit = {"artifactId": "artifact-1"}
+        self.assertTrue(self._cleanup(c, "release", tombstone)["isSuccess"])
+        self.assertTrue(self._cleanup(c, "release", tombstone, explicit)["isSuccess"])
+        self.assertNotIn("artifact-1", c._source_receipts)
+        self.assertNotIn("artifact-1", c._artifact_ids["conn-1"])
+        deleted = {**tombstone, "state": 3, "revision": 9007199254740995}
+        for change in ({"contentSha256": "d" * 64}, {"sizeBytes": 1}, {"revision": tombstone["revision"]}):
+            self.assertFalse(self._cleanup(c, "delete", {**deleted, **change}, explicit)["isSuccess"])
+        self.assertTrue(self._cleanup(c, "delete", deleted, explicit)["isSuccess"])
+
+    def test_cleanup_cannot_be_undone_by_replayed_graph_or_acquisition(self):
+        for action, state in (("release", 2), ("delete", 3)):
+            with self.subTest(action=action):
+                c = DriveClient(self.client.config)
+                self.assertTrue(self._publish_source(c)["isSuccess"])
+                terminal = {**self._inspection(), "state": state, "revision": 9007199254740994}
+                self.assertTrue(self._cleanup(c, action, terminal)["isSuccess"])
+                self.assertFalse(self._recover_source(c)["isSuccess"])
+                self.assertNotIn("artifact-1", c._source_receipts)
+                self.assertNotIn("artifact-1", c._artifact_ids["conn-1"])
+                with mock.patch.object(c, "_request") as send:
+                    with self.assertRaisesRegex(DriveClientError, "unknown_artifact_reference"):
+                        c.execute("acquire", self._acquisition())
+                    with self.assertRaisesRegex(DriveClientError, "unknown_artifact_reference"):
+                        c.execute("verifiedRead", {"artifactId": "artifact-1"})
+                    send.assert_not_called()
+
+    def test_cleanup_deleted_record_refuses_rollback_or_different_replay(self):
+        c = DriveClient(self.client.config)
+        self.assertTrue(self._publish_source(c)["isSuccess"])
+        terminal = {**self._inspection(), "state": 3, "revision": 9007199254740995}
+        self.assertTrue(self._cleanup(c, "delete", terminal)["isSuccess"])
+        explicit = {"artifactId": "artifact-1", "connectionId": "conn-1"}
+        self.assertTrue(self._cleanup(c, "delete", terminal, explicit)["isSuccess"])
+        self.assertFalse(self._cleanup(c, "delete", {**terminal, "sizeBytes": 12}, explicit)["isSuccess"])
+        with mock.patch.object(c, "_request") as send:
+            result = c.execute("release", {**explicit, "purpose": "cleanup", "idempotencyKey": "cleanup-9"})
+            self.assertFalse(result["isSuccess"])
+            send.assert_not_called()
+
+    def test_cleanup_invalidates_inflight_explicit_checks_even_without_a_source_receipt(self):
+        for action in ("inspect", "verify", "verifiedRead", "materialize"):
+            with self.subTest(action=action):
+                c = DriveClient(self.client.config)
+                record = self._inspection()
+                target = {"artifactId": "artifact-1"}
+                def exchange(*args, **kwargs):
+                    if action == "verifiedRead" and request.call_count == 1:
+                        return record
+                    if action == "verifiedRead" and request.call_count == 2:
+                        return {"isSuccess": True, "contentSha256": record["contentSha256"], "verifiedBytesRead": 13}
+                    self.assertTrue(self._cleanup(c, "delete", {**record, "state": 3}, target)["isSuccess"])
+                    if action == "materialize":
+                        return {"httpStatus": 200, **target, "sha256": record["contentSha256"], "sizeBytes": 13,
+                                "reasonCode": "media_artifact_integrity_verified"}
+                    return self._verified_ack() if action == "verify" else record
+
+                with mock.patch.object(c, "_request", side_effect=exchange) as request:
+                    result = c.execute(action, {**target, "purpose": "test", "relativeOutputPath": "synthetic.iso"})
+                self.assertFalse(result["isSuccess"])
+                self.assertEqual(["engine_verified_read_source_changed"], result["reasonCodes"])
+                self.assertIsNone(c._active_read)
+
+    def test_cleanup_barrier_discards_inflight_checks_even_if_the_reply_is_lost(self):
+        record = self._inspection()
+        for action in ("inspect", "verify", "verifiedRead", "materialize"):
+            for mutation in ("release", "delete"):
+                for retained in (True, False):
+                    with self.subTest(action=action, mutation=mutation, retained=retained):
+                        c = DriveClient(self.client.config)
+                        if retained:
+                            self.assertTrue(self._recover_source(c)["isSuccess"])
+                        target = self._catalog_target() if retained else {"artifactId": "artifact-1"}
+                        replies = [record]
+                        if action == "verifiedRead":
+                            replies += [{"isSuccess": True, "verifiedBytesRead": 13,
+                                         "contentSha256": record["contentSha256"]}, record]
+                        elif action == "verify":
+                            replies = [record, self._verified_ack(), record] if retained else [self._verified_ack()]
+                        elif action == "materialize":
+                            replies = [{"httpStatus": 200, "artifactId": "artifact-1", "sizeBytes": 13,
+                                        "sha256": record["contentSha256"],
+                                        "reasonCode": "media_artifact_integrity_verified"}]
+
+                        def exchange(*args, **kwargs):
+                            response = replies.pop(0)
+                            if not replies:
+                                with mock.patch.object(c, "_request", side_effect=DriveClientError("engine_unreachable")):
+                                    with self.assertRaisesRegex(DriveClientError, "engine_unreachable"):
+                                        c.execute(mutation, {**target, "purpose": "test", "idempotencyKey": "cleanup-1"})
+                            return response
+
+                        with mock.patch.object(c, "_request", side_effect=exchange):
+                            result = c.execute(action, {**target, "purpose": "test", "relativeOutputPath": "fixture.iso"})
+                        self.assertFalse(replies)
+                        self.assertFalse(result["isSuccess"])
+                        self.assertEqual(["engine_verified_read_source_changed"], result["reasonCodes"])
+                        self.assertIsNone(c._verified_graph_source)
+                        self.assertIsNone(c._active_read)
+                        self.assertNotIn("artifact-1", c._retired)
+                        # A fresh check can reconcile the original identity.
+                        self.assertTrue(self._read_source(c, record, alias=not retained)[0]["isSuccess"])
+
+    def test_cleanup_barrier_refuses_new_checks_until_all_matching_requests_finish(self):
+        c = DriveClient(self.client.config)
+        self.assertTrue(self._publish_source(c)["isSuccess"])
+        record = self._inspection()
+        cleanup = {**self._catalog_target(), "purpose": "test", "idempotencyKey": "cleanup-2"}
+
+        def while_pending(*args, **kwargs):
+            for action in ("inspect", "verify", "verifiedRead", "materialize"):
+                for target in (self._catalog_target(), {"artifactId": "artifact-1"}):
+                    with self.subTest(action=action, target=target), mock.patch.object(c, "_request") as send:
+                        result = c.execute(action, {**target, "purpose": "test", "relativeOutputPath": "fixture.iso"})
+                        send.assert_not_called()
+                        self.assertEqual(["engine_verified_read_source_changed"], result["reasonCodes"])
+                        self.assertIsNone(c._active_read)
+            with mock.patch.object(c, "_request", return_value={**record, "artifactId": "other"}):
+                self.assertTrue(c.execute("inspect", {"artifactId": "other"})["isSuccess"])
+            return {**record, "state": 2, "sizeBytes": 12, "revision": record["revision"] + 1}
+
+        def first(*args, **kwargs):
+            with mock.patch.object(c, "_request", side_effect=while_pending):
+                self.assertFalse(c.execute("delete", {**cleanup, "idempotencyKey": "cleanup-3"})["isSuccess"])
+            return while_pending()
+
+        with mock.patch.object(c, "_request", side_effect=first):
+            self.assertFalse(c.execute("release", cleanup)["isSuccess"])
+        self.assertTrue(self._read_source(c, record)[0]["isSuccess"])
+
+    def test_cleanup_barrier_checks_graph_identity_after_the_last_byte_observation(self):
+        for change in ("wrong-confirmation", "replacement", "other"):
+            c = DriveClient(self.client.config)
+            self.assertTrue(self._recover_source(c)["isSuccess"])
+            read = c._read_bound_artifact
+
+            def after_check(*args):
+                result, receipt = read(*args)
+                self.assertTrue(result["isSuccess"])
+                if change == "replacement":
+                    c._source_receipts["artifact-1"] = module._SourceReceipt(
+                        receipt.connection, receipt.digest, receipt.size, receipt.revision)
+                else:
+                    target = {"artifactId": "other"} if change == "other" else self._catalog_target()
+                    self.assertFalse(self._cleanup(c, "release", self._inspection(), target)["isSuccess"])
+                return result, receipt
+
+            with self.subTest(change=change), mock.patch.object(c, "_read_bound_artifact", side_effect=after_check):
+                result, calls = self._read_source(c, self._inspection())
+                self.assertEqual(3, calls)
+                self.assertIs(result["isSuccess"], change == "other")
+                self.assertIs(c._verified_graph_source is not None, change == "other")
+                if change != "other":
+                    self.assertEqual(["engine_verified_read_source_changed"], result["reasonCodes"])
+                    self.assertNotIn("verifiedBytesRead", result)
+
+    def test_cleanup_tombstone_comparison_ends_at_account_reset(self):
+        c = DriveClient(self.client.config)
+        self.assertTrue(self._publish_source(c)["isSuccess"])
+        tombstone = {**self._inspection(), "state": 2, "revision": 9007199254740994}
+        self.assertTrue(self._cleanup(c, "release", tombstone)["isSuccess"])
+        c._clear_collection_bindings()
+        deleted = {**tombstone, "state": 3, "revision": 7, "contentSha256": "a" * 64}
+        self.assertTrue(self._cleanup(c, "delete", deleted, {"artifactId": "artifact-1"})["isSuccess"])
+
     def test_explicit_artifact_id_supports_post_reload_access_without_in_process_binding(self):
         self.client._connection_ids.clear()
         reply = {**self._inspection(), "artifactId": "artifact-reloaded", "state": "Deleted"}
@@ -2882,20 +3242,85 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
         self.client = DriveClient(self.client.config, self.contracts.name)
         self.client._connection_ids = {"conn-1"}
-        self.client._graph_bindings["acquire"] = {"connectionId": "conn-1", "tenantId": "tenant",
-                                                   "scopeId": "scope-acquire", "invocationRef": invocation,
-                                                   "requestBody": {"connectionId": "conn-1", "maximumDurationSeconds": 60},
-                                                   "submitted": False, "statusTerminal": False}
+        self.client._selection_refs["conn-1"] = {"selection-graph"}
         mismatched = {"isSuccess": True, "invocationRef": "2" * 64, "scopeId": "scope-acquire",
                       "status": "Completed", "output": {"artifactId": "wrong-artifact"}}
-        with mock.patch.object(self.client, "_request", return_value=mismatched):
+        with mock.patch.object(self.client, "_request", side_effect=[prepare, mismatched]) as request:
+            self.assertTrue(self.client.execute("graphPrepareAcquire", payload)["isSuccess"])
             result = self.client.execute("graphSubmitAcquire", {"graphKind": "acquire"})
+            self.assertEqual(2, request.call_count)
         self.assertFalse(result["isSuccess"])
         self.assertEqual(["graph_binding_mismatch"], result["reasonCodes"])
         self.assertNotIn("retainedArtifactId", result)
         self.assertFalse(self.client._graph_bindings["acquire"]["statusTerminal"])
         with self.assertRaisesRegex(DriveClientError, "unknown_artifact_reference"):
             self.client.execute("inspect", {"connectionId": "conn-1", "retainedArtifactId": "wrong-artifact"})
+
+    def test_incomplete_graph_acquisition_cannot_reserve_or_dispatch(self):
+        for invalid in ("artifact", "owner", "tenant", "disconnected"):
+            with self.subTest(invalid=invalid):
+                payload = self._acquisition()
+                prepare = {"isSuccess": True, "invocationRef": "1" * 64, "scopeId": "scope-acquire",
+                           "rootJobId": "job-acquire", "graphHash": "b" * 64, "expiresUtc": "2099-01-01T00:00:00Z"}
+                self.client._connection_ids.add("conn-1")
+                self.client._selection_refs["conn-1"] = {"selection-1"}
+                self.client._graph_bindings.clear()
+                with mock.patch.object(self.client, "_request", return_value=prepare):
+                    self.assertTrue(self.client.execute("graphPrepareAcquire", payload)["isSuccess"])
+                binding = self.client._graph_bindings["acquire"]
+                if invalid == "artifact":
+                    del binding["requestBody"]["artifactId"]
+                elif invalid == "owner":
+                    binding["connectionId"] = "conn-2"
+                elif invalid == "tenant":
+                    binding["tenantId"] = "other"
+                else:
+                    self.client._connection_ids.clear()
+                with mock.patch.object(self.client, "_request", return_value={}) as request:
+                    with self.assertRaisesRegex(DriveClientError, "graph_binding_mismatch"):
+                        self.client.execute("graphSubmitAcquire", {"graphKind": "acquire"})
+                    request.assert_not_called()
+                self.assertFalse(binding["submitted"])
+                self.assertFalse(self.client._pending_receipts)
+                self.assertIsNone(self.client._inline_wait)
+
+    def test_graph_observation_only_after_recovery(self):
+        scope, invocation = "scope-recovered", "3" * 64
+        cursor = observation_cursor(scope)
+        handle = {"artifactId": "observed-only", "contentHash": "a" * 64, "byteSize": 4096}
+        for action in ("graphStatus", "graphWatch"):
+            with self.subTest(action=action):
+                client = DriveClient(self.client.config, self.contracts.name)
+                client._connection_ids.add("conn-1")
+                payload = {"graphKind": "acquire", "connectionId": "conn-1",
+                           "graphScopeId": scope, "graphInvocationRef": invocation}
+                artifact = {**handle, "payloadSchemaId": "external-media.retained-handle.v1",
+                            "hashAlgorithm": "sha256", "providerPath": "/must-not-escape"}
+                snapshot = {"contractVersion": 1, "nextCursor": cursor,
+                            "projection": observation_projection(scope, state="succeeded", artifacts=[artifact])}
+                response = {"contractVersion": 1, "httpStatus": 200, "invocationRef": invocation}
+                if action == "graphWatch":
+                    payload["graphCursor"] = cursor
+                    response["watch"] = {**snapshot, "cursor": cursor, "changedJobs": []}
+                else:
+                    response["status"] = {**snapshot, "status": "Completed"}
+                with mock.patch.object(client, "_request", return_value=response) as request:
+                    result = client.execute(action, payload)
+                    self.assertTrue(result["isSuccess"])
+                    self.assertEqual(handle, result.get("observedArtifact"))
+                    self.assertFalse({"retainedArtifact", "retainedArtifacts", "retainedArtifactId"} & result.keys())
+                    self.assertNotIn("must-not-escape", json.dumps(result))
+                    self.assertEqual(cursor, result["graphNextCursor"])
+                    self.assertTrue(client._graph_bindings["acquire"]["statusTerminal"])
+                    with self.assertRaisesRegex(DriveClientError, "unknown_artifact_reference"):
+                        client.execute("inspect", {"connectionId": "conn-1", "retainedArtifactId": handle["artifactId"]})
+                    self.assertEqual(1, request.call_count)
+                    artifact["contentHash"] = "b" * 64
+                    conflict = client.execute(action, payload)
+                    self.assertFalse(conflict["isSuccess"])
+                    self.assertEqual(["graph_binding_mismatch"], conflict["reasonCodes"])
+                    self.assertNotIn("observedArtifact", conflict)
+                    self.assertEqual(handle, client._graph_bindings["acquire"]["observedHandle"])
 
     def test_graph_status_recovers_bound_retained_handle_and_redacts_job_tree(self):
         invocation = "3" * 64
@@ -2911,6 +3336,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             result = self.client.execute("graphStatus", {"graphKind": "acquire"})
         self.assertTrue(result["isSuccess"])
         self.assertEqual("recovered-artifact", result["retainedArtifactId"])
+        self.assertNotIn("observedArtifact", result)
         self.assertEqual(4096, result["retainedArtifact"]["byteSize"])
         self.assertNotIn("providerPath", json.dumps(result))
         with mock.patch.object(self.client, "_request", return_value={"isSuccess": True}):

@@ -54,6 +54,12 @@
       "path": "/engine/v1/cloud/oauth/callback/{providerId}",
       "visibility": "stable"
     },
+    "whoAmI": {
+      "operationId": "auth.whoami",
+      "method": "GET",
+      "path": "/v1/auth/whoami",
+      "visibility": "stable"
+    },
     "dicomCatalog": {
       "operationId": "media.dicom.verified-catalog.read",
       "method": "POST",

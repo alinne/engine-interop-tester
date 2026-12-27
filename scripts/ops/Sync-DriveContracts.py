@@ -20,6 +20,7 @@ SELECTION = {
 # selected source determines availability; this table cannot manufacture
 # routes while a parent Engine change is uncommitted.
 OPTIONAL_SELECTION = {
+    "whoAmI": ("Auth", "WhoAmI", "auth.whoami"),
     "dicomCatalog": ("Media", "DicomCatalogRead", "media.dicom.verified-catalog.read"),
     "dicomFrame": ("Media", "DicomFrameRead", "media.dicom.verified-frame.read"),
     "graphPrepareBrowse": ("ExternalMediaGraph", "PrepareBrowseTemplate", "external-media.graph.prepare-browse"),

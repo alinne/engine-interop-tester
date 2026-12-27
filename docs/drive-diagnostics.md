@@ -55,8 +55,13 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    successful browse for that connection returned the matching handle and location type.
    Each folder or shared drive in the page must have a `collectionId` and an explicit
    `kind` of `folder` or `shared_drive`. One malformed row invalidates the page and its
-   cursor. A legacy folder list alone cannot supply a browse handle. Engine checks
-   that the selection is still valid and that the account still has access.
+   cursor. A legacy folder list alone cannot supply a browse handle.
+   Files may have the same display name. Select by the handle returned for that file.
+   The tester rejects a page if a file handle refers to two rows, also identifies a
+   folder, or conflicts with another selection field on the file. A plain provider
+   file ID can describe a row but cannot authorize a download. Direct acquisition
+   and graph preparation both require one selection from the current connection.
+   Engine checks that the selection is still valid and that the account still has access.
    **Back one level** opens the first page of the previous location with a fresh
    metadata request, including after a graph browse. It follows the route you took
    through shortcuts. It never replays a graph or a page cursor. Submit any prepared
@@ -64,6 +69,8 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    earlier entries fall off. **Browse selected view** returns to the root. Changing
    accounts or views clears the path, as does a refusal from Engine. If a network
    interruption prevents the return, choose **Back one level** again to retry.
+   If the next page fails to load over the network, the folder path stays visible.
+   Retry the same page with **Load next page**. A refused or expired cursor ends that listing.
    Switching connections, refreshing the list, starting or checking sign-in, and successful
    revocation also reset the file name, subject IDs, purposes, retention settings, output path,
    and action keys to their page defaults. Byte and time limits stay as entered. Browsing a
@@ -72,10 +79,14 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    the connection that requested it, even when two replies arrive out of order. The tester
    rejects incomplete search results and conflicting page identities before saving file
    choices or continuation tokens.
-   A late reply after an account refresh cannot add or remove references in the new session,
-   even when the same connection ID appears again. If an acquisition or revocation was in
-   progress, check its outcome in Engine before retrying. Discarding the reply locally
-   does not undo the operation.
+   The browser serializes account changes with active downloads. If a caller resets the
+   Python client during a direct or graph acquisition, the tester interrupts its local
+   wait and reports `connection_binding_changed`. A request validated before the reset
+   cannot claim a new download slot, consume the next account's prepared graph or discard
+   its page cursor, even when the same connection ID appears again. A late reply cannot
+   change the new session.
+   Check the original acquisition or revocation in Engine before retrying. Interrupting
+   the local wait does not cancel the Engine job or undo a publication.
    A partial HTTP response cannot confirm consent, supply a page, or prove acquisition.
    The tester rejects range replies, ambiguous framing and responses shorter than their
    declared length, even if the received text looks complete. If the consent callback
@@ -130,6 +141,10 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    Recover the opaque retained artifact descriptor from durable job status. After a reload, status
    and watch require the saved scope and invocation handle. A recovered handle permits
    observation only, even with a connection selected. It cannot submit or cancel a job.
+   When a recovered acquisition finishes, the result lists the ID, hash and byte count
+   under `observedArtifact`. The tester leaves the current file selection unchanged.
+   To check access separately, enter that ID under **Retain & inspect** and choose
+   **Inspect retained artifact**. Engine checks access to the supplied ID.
    Watch uses the last position saved in the local tester. If the browser cannot represent
    a job sequence exactly, the cursor field stays blank. Leave it blank and choose **Watch from cursor**.
    After restarting the tester, use **Reconcile graph status** to recover the current position. A changed
@@ -142,7 +157,7 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    preserves the original Engine reason instead of being rewritten as a local binding mismatch.
 7. Revoke a selected connection only after an explicit confirmation.
 
-The pinned Engine contract projects 25 operations, including graph prepare, submit, status,
+The pinned Engine contract projects 26 operations, including graph prepare, submit, status,
 watch, cancel, retained-artifact access and the DICOM catalog and frame routes. The tester offers separate checks for ISO metadata counts and a single published frame.
 Refresh the projection only from the reviewed
 committed Engine source and keep its source commit and hashes together. An unavailable host
@@ -185,6 +200,15 @@ include the verified DICOM frame feature and the caller must have catalog and fr
 access. The tester uses the configured Engine credential and never asks the browser for a
 member path, a hash, a generation or a revision. A denied request ends the check.
 
+Each ISO action checks the projected Engine `auth.whoami` path against its reviewed SHA-256
+before sending credentials. A route change requires review of the Engine projection, the
+shell guard and this runtime pin together. The action calls that route over pinned HTTPS with
+the same credential used for the catalog. The response must identify the configured tenant
+exactly. A missing route, ambiguous reply or tenant mismatch stops the check before artifact
+inspection. The tester discards session and principal details, never caches this result and
+offers no browser action to query the identity. Cancellation and the action deadline cover
+this request too. The broker still authorizes each medical read.
+
 The first verified DICOM instance in UTF-8 path order must be a Secondary Capture candidate
 with explicit VR little endian transfer syntax. A reported frame count other than one
 stops the check. If the count is absent, Engine decides whether it can deliver a single
@@ -196,6 +220,11 @@ limits. Both checks share the client's single read slot. Each action has one dea
 at most 30 seconds. Use **Cancel read** to stop a pending frame check. The browser
 uses a local ticket for progress, cancellation and recovery. The bridge reports closure
 only after the reader exits. Programmatic callers can pass the same read control.
+
+Before reporting either result, the tester rechecks the original source receipt as
+it closes the read. A release or delete request for that file during the check
+invalidates the result even if cleanup cannot be confirmed. While that request is
+pending, the tester refuses new ISO checks for the same file.
 
 The browser gets a verdict only. The tester never writes the frame to disk or presents it.
 The in-memory check drops sample buffers after use. Python cannot guarantee secure erasure.
@@ -496,14 +525,21 @@ add no Engine endpoint or compliance event.
   A successful receipt exposes the matching artifact ID, SHA-256 and byte count. The exact
   publication revision stays in the bridge. A lost poll can only repeat a status check.
   **Check wait status** uses the original local ticket. Changing the selection or settings
-  discards recovery. If the terminal reply was lost, use **Check cleanup** to check the worker
-  and inspect the original artifact in Engine. The tester never resubmits the acquisition.
+  discards recovery, even if you restore the same file or settings. A late reply cannot
+  bind the old download to the new selection. If the terminal reply was lost, use
+  **Check cleanup** to check the worker and inspect the original artifact in Engine.
+  The tester never resubmits the acquisition.
 - `verifiedReadBegin` takes a connection and one retained reference. After a reload, an explicitly
   entered artifact ID can use an empty connection field. Its inspection alone cannot establish
   which acquisition produced it.
-- `dicomFrameBegin` requires the original connection and a freshly acquired retained reference.
-  Progress counts frame response bytes only. A full count still requires a matching frame and
-  final source check.
+- **Inspect ISO metadata** starts `dicomCatalogBegin`. **Verify first ISO frame** starts
+  `dicomFrameBegin`. Both require the original connection and a retained reference bound to
+  the acquisition. Use **Cancel read** to stop either check. The 30-second maximum covers
+  source checks and the response body together.
+- Progress measures the requested response in bytes. Frame progress excludes the preliminary
+  catalog. Even at the full byte count, the tester waits for validation and a final check of
+  the source. A successful metadata check returns counts only. It does not open the ISO for
+  the app, decode pixels or display an image.
 - The browser polls `verifiedReadProgress` with the short-lived read ID. Only that ID is accepted
   for progress and cancellation. Keep it in memory. The reply shapes are in `$defs/readReply`.
 - `verifiedReadCancel` returns `stopping`. Wait for a `closed` result before treating a read as
@@ -527,10 +563,24 @@ add no Engine endpoint or compliance event.
   validation and the configured pin still precede any authenticated request. The tester uses
   CPython's per-connection `http.client` hook `_create_connection`. Controlled reads fail
   before dialing if that hook is unavailable. Run the transport suite on interpreter upgrades.
-- After Engine confirms a tombstone or deletion for this artifact, the tester forgets its retained
-  binding and any matching pending acquisition. A tombstone leaves the ID visible for explicit
-  deletion. A successful deletion clears the matching field. A failed or mismatched reply does
-  not authorize a change to the binding.
+- For a tombstone or deletion, the tester checks the selected account against any known owner
+  before sending the request. The reply must match the requested artifact and state, any known
+  hash and byte count, and the original account and acquisition. A state change must advance a
+  known revision. A repeat confirmation of the same state must match its revision exactly.
+  With only an explicit ID after reload, Engine checks owner access and the tester can check
+  only the returned record and request until it has a local reference for comparison.
+- Once confirmed, the tester retires the matching read and acquisition references. It keeps
+  the ID, known owner, hash, length, revision and state in memory to reject stale graph results
+  and check a later delete. Refreshing the connection list or clearing the session forgets
+  this comparison record. A tombstone leaves the ID visible for an explicit delete. Deletion
+  clears the matching field and confirms the Engine record state. Shared bytes may still exist.
+- A failed, lost or mismatched reply leaves cleanup unconfirmed. Engine may already have acted.
+  Reconcile the record before another manual attempt. The tester never retries cleanup automatically.
+  Starting cleanup invalidates overlapping inspection, verification, byte reads and server-copy
+  results for that file in the current account. It also clears eligibility for ISO checks.
+  The tester refuses new checks for that file until all matching cleanup requests have finished.
+  A fresh read can then verify a surviving source. It cannot confirm what happened to an earlier
+  cleanup or server copy.
 - A verified read checks the binding, byte count and hash. Revisions cross the browser boundary as
   positive decimal text from 1 through 9223372036854775807. ISO or DICOM opening needs its own
   reader result. A DICOM catalog describes metadata.

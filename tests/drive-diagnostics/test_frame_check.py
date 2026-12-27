@@ -6,6 +6,7 @@ import json
 import sys
 import time
 import unittest
+from dataclasses import replace
 from unittest import mock
 
 import test_drive_optional_capabilities as fixtures
@@ -67,8 +68,11 @@ class FrameCheckTests(unittest.TestCase):
         control = self.client.new_read_control()
 
         def dispatch(method, path, **kwargs):
-            self.calls.append(method)
             self.assertIs(kwargs["read_control"], control)
+            if kwargs.get("identity_only"):
+                self.assertEqual(("GET", self.client._operation("whoAmI")["path"]), (method, path))
+                return {"httpStatus": 200, "tenantId": "tenant"}
+            self.calls.append(method)
             if method == "POST":
                 return real(method, path, **kwargs)
             return (inspect or {}).get(len(self.calls), self.fixture._inspection())
@@ -156,6 +160,71 @@ class FrameCheckTests(unittest.TestCase):
                     self.assertEqual(["GET", "POST", "GET"], self.calls)
                 self.assertEqual(["catalog_publication_required"], self.refused())
                 self.assertEqual([], self.calls)
+
+    def test_iso_close_rechecks_the_original_source_after_last_inspection(self):
+        f = self.fixture
+        for graph in (False, True):
+            for action in ("dicomCatalog", "dicomFrame"):
+                for transition in ("release", "delete", "replacement", "unrelated", "unconfirmed"):
+                    with self.subTest(graph=graph, action=action, transition=transition):
+                        c = self.client = f._catalog_client()
+                        if graph:
+                            f._pending_submit(c)
+                            f._finish_source(c)
+                        else:
+                            self.assertTrue(f._publish_source(c)["isSuccess"])
+                        inspect = c._inspect_iso
+
+                        def change_before_close(*args, **kwargs):
+                            checked = inspect(*args, **kwargs)
+                            self.assertTrue(checked["isSuccess"])
+                            self.assertIsNotNone(c._active_read)
+                            if transition == "replacement":
+                                # A new receipt can have equal values without being the original read.
+                                source = c._source_receipts["artifact-1"]
+                                c._source_receipts["artifact-1"] = replace(source)
+                            elif transition == "unrelated":
+                                self.assertTrue(c._retire_artifact("other", c._binding_epoch))
+                            else:
+                                cleanup = "delete" if transition == "delete" else "release"
+                                state = "Deleted" if cleanup == "delete" else "Tombstoned"
+                                reply = {**f._inspection(), "state": state, "revision": 9007199254740994}
+                                if transition == "unconfirmed":
+                                    reply["sizeBytes"] += 1
+                                result = f._cleanup(c, cleanup, reply)
+                                self.assertEqual(transition != "unconfirmed", result["isSuccess"])
+                            return checked
+
+                        with mock.patch.object(c, "_inspect_iso", side_effect=change_before_close):
+                            result = self.check() if action == "dicomFrame" else f._catalog_call(c)[0]
+                        self.assertIsNone(c._active_read)
+                        if transition == "unrelated":
+                            self.assertTrue(result["isSuccess"])
+                        else:
+                            self.assertEqual({"action": action, "isSuccess": False,
+                                              "reasonCodes": ["catalog_source_unavailable"]}, result)
+                            self.assertIsNone(c._verified_graph_source)
+
+    def test_iso_close_blocks_new_checks_until_matching_cleanup_settles(self):
+        c, f = self.client, self.fixture
+        payload = {**f._catalog_target(), "purpose": "cleanup", "idempotencyKey": "cleanup-5"}
+        original = c._request
+
+        def delayed(*args, **kwargs):
+            with mock.patch.object(c, "_request", original):
+                result, calls, _, _ = f._catalog_call(c)
+                self.assertEqual(["catalog_source_unavailable"], result["reasonCodes"])
+                self.assertEqual([], calls)
+                self.assertEqual(["catalog_source_unavailable"], self.refused())
+                self.assertEqual([], self.calls)
+            raise module.DriveClientError("engine_request_interrupted")
+
+        with mock.patch.object(c, "_request", side_effect=delayed):
+            with self.assertRaises(module.DriveClientError):
+                c.execute("delete", payload)
+        # A later direct check must inspect the source afresh.
+        self.assertTrue(self.check()["isSuccess"])
+        self.assertEqual(["GET", "POST", "GET", "POST", "GET"], self.calls)
 
     def test_pinned_frame_only_projects_a_diagnostic_verdict(self):
         self.assertEqual({"action": "dicomFrame", "isSuccess": True, "reasonCodes": [],
@@ -327,7 +396,7 @@ class FrameCheckTests(unittest.TestCase):
                 self.send_header("Connection", "close")
                 self.close_connection = True
                 self.end_headers()
-                if is_frame and self.server.mode == "hold":
+                if self.server.mode == ("hold" if is_frame else "hold-catalog"):
                     self.wfile.write(data[:10])
                     self.server.entered.set()
                     self.server.advance.wait(1.5)
@@ -413,9 +482,13 @@ class FrameCheckTests(unittest.TestCase):
         self.assertFalse(verified["acquisitionRevisionVerified"])
         # The broker chooses the medical purpose. Neither an inspect permission
         # nor a verified byte stream overrides a medical route's refusal.
-        for mode, reason in (("deny-catalog", "catalog_read_refused"), ("deny-frame", "frame_read_refused")):
+        for mode, reason in (("identity-foreign", "catalog_source_unavailable"),
+                             ("deny-catalog", "catalog_read_refused"), ("deny-frame", "frame_read_refused")):
             case.srv.mode = mode
+            start = len(case.srv.calls)
             denied = read("dicomFrame", case.target)
+            if mode == "identity-foreign":
+                self.assertEqual([transport.route("whoAmI")], case.srv.calls[start:])
             self.assertEqual([reason], denied["reasonCodes"])
             self.assertFalse(denied["isSuccess"])
             calls = case.srv.calls.copy()
@@ -423,7 +496,7 @@ class FrameCheckTests(unittest.TestCase):
             self.assertEqual(calls, case.srv.calls)
             case.srv.mode = "normal"
             self.assertTrue(read("verifiedRead", target)["isSuccess"])
-        catalog = post("dicomCatalog", case.target)
+        catalog = read("dicomCatalog", case.target)
         self.assertEqual("graphContent", catalog["sourceBinding"])
         frame = read("dicomFrame", case.target)
         self.assertEqual("graphContent", frame["sourceBinding"])
@@ -435,10 +508,79 @@ class FrameCheckTests(unittest.TestCase):
         self.assertFalse(post("dicomCatalog", case.target)["isSuccess"])
         self.assertEqual(calls, case.srv.calls)
 
+    def test_catalog_ticket_cancels_stalled_body_before_slot_reuse(self):
+        case, transport = self._frame_server()
+        post, server, _ = case.read_bridge("hold-catalog")
+        case.srv.calls.clear()
+        for extra in ("purpose", "memberPath", "artifactId"):
+            post("dicomCatalogBegin", {**case.target, extra: "injected"}, status=400)
+        started = post("dicomCatalogBegin", case.target)
+        self.assertEqual({"state", "readId"}, set(started))
+        handle = {"readId": started["readId"]}
+        try:
+            self.assertTrue(case.srv.entered.wait(1))
+            until = time.monotonic() + 0.5
+            while True:
+                progress = post("verifiedReadProgress", handle)
+                if progress.get("bytesRead") == 10 or time.monotonic() >= until:
+                    break
+                time.sleep(0.005)
+            self.assertEqual({"state": "pending", "bytesRead": 10,
+                              "totalBytes": len(json.dumps(self.catalog).encode())}, progress)
+            post("connections", {}, status=409)
+            post("dicomCatalogBegin", case.target, status=409)
+            self.assertEqual({"state": "stopping"}, post("verifiedReadCancel", handle))
+            self.assertEqual({"action": "dicomCatalog", "isSuccess": False,
+                              "reasonCodes": ["engine_verified_read_cancelled"]}, case.wait_ui_read(post, handle))
+            self.assertIsNone(server.current_read)
+            self.assertIsNone(case.client._active_read)
+            self.assertEqual([transport.route(key) for key in ("whoAmI", "inspect", "dicomCatalog")], case.srv.calls)
+        finally:
+            case.srv.advance.set()
+        case.srv.mode = "normal"
+        case.srv.calls.clear()
+        retry = post("dicomCatalogBegin", case.target)
+        self.assertNotEqual(retry["readId"], handle["readId"])
+        post("verifiedReadCancel", handle, status=404)
+        result = case.wait_ui_read(post, {"readId": retry["readId"]})
+        self.assertEqual("dicomCatalog", result["action"])
+        self.assertTrue(result["isSuccess"] and result["reportedMetadataComplete"])
+        self.assertFalse(result["openVerified"] or result["pixelsDecoded"] or result["displayVerified"])
+        self.assertEqual({"action", "isSuccess", "reasonCodes", "sourceBinding", "diagnosticOnly", "openVerified",
+                          "pixelsDecoded", "displayVerified", "reportedMetadataComplete", "inventoryEntryCount",
+                          "memberCount", "instanceCount", "studyCount"}, set(result))
+        self.assertEqual([transport.route(key) for key in ("whoAmI", "inspect", "dicomCatalog", "inspect")], case.srv.calls)
+        self.assertTrue(post("connections", {})["isSuccess"])
+        post("verifiedReadProgress", {"readId": retry["readId"]}, status=404)
+
+    def test_catalog_timeout_and_frame_preparation_have_distinct_progress(self):
+        for action in ("dicomCatalog", "dicomFrame"):
+            with self.subTest(action=action):
+                case, transport = self._frame_server()
+                post, server, _ = case.read_bridge("hold-catalog")
+                case.client.timeout = 0.5
+                case.srv.calls.clear()
+                started = post(action + "Begin", case.target)
+                handle = {"readId": started["readId"]}
+                try:
+                    self.assertTrue(case.srv.entered.wait(1))
+                    worker = server.current_read
+                    self.assertTrue(worker.joined(1))
+                    expected = (10, len(json.dumps(self.catalog).encode())) if action == "dicomCatalog" else (0, 0)
+                    self.assertEqual(expected, worker.control.progress)
+                    result = case.wait_ui_read(post, handle)
+                    self.assertEqual({"action": action, "isSuccess": False,
+                                      "reasonCodes": ["engine_verified_read_timeout"]}, result)
+                    self.assertIsNone(case.client._active_read)
+                    self.assertIsNone(server.current_read)
+                    self.assertEqual([transport.route(key) for key in ("whoAmI", "inspect", "dicomCatalog")], case.srv.calls)
+                finally:
+                    case.srv.advance.set()
+
     def test_browser_bridge_over_pinned_https_and_cancel_during_body(self):
         case, transport = self._frame_server()
         post, server, _ = case.read_bridge("normal")
-        wanted = [transport.route(key) for key in ("inspect", "dicomCatalog", "inspect", "dicomFrame", "inspect")]
+        wanted = [transport.route(key) for key in ("whoAmI", "inspect", "dicomCatalog", "inspect", "dicomFrame", "inspect")]
         post("dicomFrameBegin", {**case.target, "memberPath": "injected"}, status=400)
         for mode in ("normal", "substitution", "hold"):
             with self.subTest(mode=mode):

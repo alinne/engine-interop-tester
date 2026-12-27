@@ -182,10 +182,10 @@ const button = el('clear-local-session');
   await button.click();
   assert.equal(requests.length, 0);
   assert.equal(el('connection').value, 'first');
-  evaluate('pendingActions = 0; checkStoppedRead = () => {};');
+  evaluate('pendingActions = 0; checkStoppedRead = {action:"acquire", resume() {}};');
   await button.click();
   assert.equal(requests.length, 0);
-  assert.equal(evaluate('typeof checkStoppedRead'), 'function');
+  assert.equal(evaluate('checkStoppedRead?.action'), 'acquire');
   evaluate('checkStoppedRead = null');
   const first = button.click();
   assert.ok(controls.every(element => element.disabled));
@@ -406,9 +406,19 @@ async function navigation(scenario) {
     await click('graph-submit', graphPage('b', 'more'));
   } else {
     await click('open-folder', listing(null, 'child-cursor'));
+    if (scenario === 'nav-shared-drives' || scenario === 'nav-shared-with-me') {
+      await click('next-page', new Error('offline'));
+      assert.deepEqual(result().reasonCodes, ['diagnostic_transport_failed']);
+      assert.equal(path(), label + ' › Archive › Series <A>');
+      assert.equal(element('folder-path').hidden, false);
+      assert.equal(back.hidden, false);
+      assert.equal(element('next-page').hidden, false);
+    }
     const shortcut = {...first, displayName:'Alias', isShortcut:true};
     await click('next-page', listing(scenario === 'nav-shortcut' ? shortcut
       : {collectionRef:'unopened', kind:'folder'}, 'more'));
+    assert.deepEqual(requests.at(-1), {connectionId:'first', locationKind:'folder',
+      locationRef:second.collectionRef, ...scope, continuationToken:'child-cursor'});
   }
   assert.equal(path(), label + ' › Archive › Series <A>');
   if (scenario === 'nav-shortcut') {
@@ -790,6 +800,27 @@ async function navigation(scenario) {
       assert.ok(!requests.at(-1).retainedArtifactId);
       break;
     }
+    case 'observation-status':
+    case 'observation-watch': {
+      const action = process.argv[2] === 'observation-status' ? 'graphStatus' : 'graphWatch';
+      const observedArtifact = {artifactId:'observed-only', byteSize:13, contentHash:'b'.repeat(64)};
+      const count = requests.length;
+      ui.render(action, {isSuccess:true, observedArtifact});
+      assert.match(element('status').textContent, /observation only/i);
+      assert.equal(result().observedArtifact.artifactId, 'observed-only');
+      assert.equal(element('artifact-id').value, '');
+      assert.doesNotMatch(element('retained-artifact-status').textContent, /Bound artifact/);
+      assert.equal(element('iso-catalog').disabled, true);
+      assert.equal(element('iso-frame').disabled, true);
+      ui.render('acquire', {isSuccess:true, retainedArtifactId:'existing-id'});
+      const bound = element('retained-artifact-status').textContent;
+      ui.render(action, {isSuccess:true, observedArtifact});
+      assert.equal(element('artifact-id').value, 'existing-id');
+      assert.equal(element('retained-artifact-status').textContent, bound);
+      assert.equal(ui.retainedArtifactPayload().retainedArtifactId, 'existing-id');
+      assert.equal(requests.length, count);
+      break;
+    }
     case 'graph-materialize':
     case 'graph-materialize-mismatch':
     case 'graph-frame':
@@ -840,7 +871,7 @@ async function navigation(scenario) {
           pixelsDecoded:false, displayVerified:false, diagnosticOnly:true, sourceBinding:'graphContent'};
         if (process.argv[2] === 'graph-catalog-extra') response.path = 'private-member';
         else response.sourceBinding = 'publicationRevision';
-        replies.push(response);
+        replies.push(start, {state:'closed', result:response});
         await element('iso-catalog').click();
         assert.equal(result().isSuccess, false);
         assert.equal(element('iso-frame').disabled, true);
@@ -928,6 +959,7 @@ async function navigation(scenario) {
       break;
     }
     case 'catalog':
+    case 'catalog-cancel':
     case 'catalog-late':
     case 'catalog-manual': {
       const count = requests.length;
@@ -942,18 +974,39 @@ async function navigation(scenario) {
       const response = {action:'dicomCatalog', isSuccess:true, reasonCodes:[], reportedMetadataComplete:true,
         inventoryEntryCount:2, memberCount:2, instanceCount:2, studyCount:1, openVerified:false,
         pixelsDecoded:false, displayVerified:false, diagnosticOnly:true, sourceBinding:'publicationRevision'};
-      replies.push(response);
+      const late = process.argv[2] === 'catalog-late';
+      const cancel = process.argv[2] === 'catalog-cancel';
+      const handle = {readId:'6'.repeat(32)};
+      replies.push({state:'pending', ...handle});
+      if (cancel) replies.push({state:'pending', bytesRead:10, totalBytes:100});
+      if (late || cancel) replies.push({state:'stopping'});
+      if (!late) replies.push({state:'closed', result:cancel ? {
+        action:'dicomCatalog', isSuccess:false, reasonCodes:['engine_verified_read_cancelled']
+      } : response});
       const pending = element('iso-catalog').click();
-      if (process.argv[2] === 'catalog-late') {
+      if (late) {
         element('connection').value = 'second';
         element('connection').change();
+      } else if (cancel) {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(element('read-progress').textContent, '10 of 100 bytes');
+        assert.equal(element('cancel-read').hidden, false);
+        assert.equal(element('cancel-read').disabled, false);
+        element('cancel-read').click();
       }
       await pending;
-      assert.equal(requests.length, count + 1);
-      assert.equal(requestedActions.at(-1), 'dicomCatalog');
-      assert.deepEqual(requests.at(-1), {connectionId: 'first', retainedArtifactId: 'acquired-id'});
-      if (process.argv[2] === 'catalog-late') {
+      assert.equal(requestedActions[count], 'dicomCatalogBegin');
+      assert.deepEqual(requests[count], {connectionId: 'first', retainedArtifactId: 'acquired-id'});
+      assert.deepEqual(requestedActions.slice(count + 1), late ? ['verifiedReadCancel'] :
+        cancel ? ['verifiedReadProgress', 'verifiedReadCancel', 'verifiedReadProgress'] : ['verifiedReadProgress']);
+      for (const query of requests.slice(count + 1)) assert.deepEqual(query, handle);
+      assert.ok(!element('result').textContent.includes(handle.readId));
+      if (cancel) {
+        assert.deepEqual(result().reasonCodes, ['engine_verified_read_cancelled']);
+        assert.equal(element('iso-frame').disabled, true);
+      } else if (late) {
         assert.equal(element('iso-catalog').disabled, true);
+        assert.equal(element('cancel-read').textContent, 'Check cleanup');
         assert.ok(!element('result').textContent.includes('instanceCount'));
       } else {
         assert.equal(result().instanceCount, 2);
@@ -998,13 +1051,16 @@ async function navigation(scenario) {
                 )
                 self.assertEqual(0, result.returncode, result.stderr)
 
+    def test_graph_observation_only_keeps_current_selection(self):
+        self._run_browse_scenarios(("observation-status", "observation-watch"))
+
     def test_browse_page_lifetime(self):
         self._run_browse_scenarios(("repeat", "cycle", "retry", "expired", "reset", "late", "late-failure",
                          "folder-retry", "graph", "revoke", "bound", "last", "late-acquire",
                          "late-connections", "late-materialize", "late-graphStatus", "late-graphSubmitAcquire",
                          "stale-same-account", "graph-submit", "graph-watch-precision", "invalid-json", "http-error", "invalid-token",
                          "overlong-token", "conflicting-token", "missing-token", "terminal-error", "failed-acquire",
-                         "catalog", "catalog-late", "catalog-manual", "frame", "frame-late", "frame-invalid", "frame-cancel",
+                         "catalog", "catalog-late", "catalog-cancel", "catalog-manual", "frame", "frame-late", "frame-invalid", "frame-cancel",
                          "materialize-typed", "materialize-spoof", "graph-materialize", "graph-materialize-mismatch",
                          "graph-frame", "graph-frame-mismatch", "graph-frame-retry",
                          "graph-bad-digest", "graph-bad-size", "graph-catalog-extra", "graph-catalog-binding",
@@ -1391,12 +1447,14 @@ function el(id) {
 }
 const ctx = vm.createContext({
   document:{getElementById:el, createElement:node, querySelectorAll:sel => sel === 'button, select'
-    ? ['iso-catalog','iso-frame','confirm-iso'].map(el) : []},
+    ? ['iso-catalog','iso-frame','confirm-iso'].map(el)
+    : sel.includes('publication-') ? [el('publication-idempotency')] : []},
   URL, AbortSignal, setTimeout, Option:function() {},
   async fetch(url, options) {
-    if (url === '/session') return {ok:true, json:async () => ({csrf:'test'})};
+    if (url === '/session') return {ok:true, json:async () => ({csrf:'test', readBusy:false})};
     requests.push(JSON.parse(options.body));
     const reply = replies.shift();
+    if (reply instanceof Error) throw reply;
     return {ok:true, json:async () => reply};
   }
 });
@@ -1440,9 +1498,78 @@ async function read(binding) {
   const which = {'direct-dicom':0, 'direct-extension':1, 'direct-iso':2, 'direct-mime':3,
     'direct-unknown':4, 'graph-dicom':1, 'graph-iso':2, 'graph-other-ticket':2,
     'graph-saved-watch':1, 'direct-late-catalog':2, 'direct-uncertain':4,
+    'switch-acquire':2, 'switch-frame':2, 'switch-folder':2, 'switch-recovery':2, 'switch-closed':2,
+    'switch-settings':2,
     'failed-verify':2, 'failed-catalog':2, 'failed-frame':2, 'failed-read':2,
     'failed-digest':2, 'failed-mode':2}[scenario];
   choose(which);
+  if (scenario.startsWith('switch-')) {
+    const frame = scenario === 'switch-frame';
+    if (frame) {
+      await acquire();
+      await read('publicationRevision');
+      controls(true);
+    }
+    const start = requests.length;
+    if (scenario === 'switch-closed') {
+      let finish;
+      replies.push(pending, new Promise(resolve => {finish = resolve;}));
+      const operation = el('acquire').click();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(requests.at(-1).action, 'verifiedReadProgress');
+      choose(1);
+      choose(which);
+      finish(closed({action:'acquire', retainedArtifactId:id, byteSize:13, contentSha256:sha}));
+      await operation;
+      assert.equal(el('result').textContent, 'No current result.');
+      assert.equal(requests.length, start + 2, 'A closed worker must not be cancelled');
+      assert.equal(el('cancel-read').hidden, true);
+      controls(false);
+      return;
+    }
+    if (scenario === 'switch-recovery' || scenario === 'switch-settings') {
+      replies.push(pending, ...Array.from({length:3}, () => new Error('offline')));
+      await el('acquire').click();
+      assert.equal(el('cancel-read').textContent, 'Check wait status');
+      if (scenario === 'switch-settings') {
+        const key = el('publication-idempotency');
+        for (const value of ['changed', '']) {
+          key.value = value;
+          key.input?.();
+        }
+      } else {
+        choose(1);
+        choose(which);
+      }
+      assert.doesNotMatch(el('status').textContent, /Choose Check wait status/);
+      assert.deepEqual(requests.slice(start).map(x => x.action),
+        ['acquireBegin', ...Array(3).fill('verifiedReadProgress')]);
+    } else {
+      let finish;
+      replies.push(new Promise(resolve => {finish = resolve;}), {state:'stopping'});
+      const operation = el(frame ? 'iso-frame' : 'acquire').click();
+      if (scenario === 'switch-folder') el('folder').change();
+      else {
+        choose(1);
+        choose(which); // Returning to the same file cannot restore an invalidated request.
+      }
+      finish(pending);
+      await operation;
+      assert.deepEqual(requests.slice(start).map(x => x.action),
+        [frame ? 'dicomFrameBegin' : 'acquireBegin', 'verifiedReadCancel']);
+      assert.deepEqual(requests.at(-1).payload, {readId:pending.readId});
+    }
+    controls(false);
+    assert.equal(el('cancel-read').textContent, 'Check cleanup');
+    const count = requests.length;
+    await el('acquire').click();
+    assert.equal(requests.length, count);
+    await el('cancel-read').click();
+    assert.equal(requests.length, count, 'Cleanup must not poll the discarded ticket');
+    assert.equal(el('cancel-read').hidden, true);
+    assert.doesNotMatch(el('result').textContent, /frameDeliveryVerified|retainedArtifactId/);
+    return;
+  }
   if (graph) {
     replies.push(ticket);
     await el('graph-prepare-acquire').click();
@@ -1479,7 +1606,7 @@ async function read(binding) {
       replies.push(changed);
       await el('verify').click();
     } else if (scenario === 'failed-catalog') {
-      replies.push({isSuccess:false, reasonCodes:['catalog_read_refused']});
+      replies.push(pending, closed({action:'dicomCatalog', isSuccess:false, reasonCodes:['catalog_read_refused']}));
       await el('iso-catalog').click();
     } else if (scenario === 'failed-frame') {
       replies.push(pending, closed({action:'dicomFrame', isSuccess:false, reasonCodes:['engine_verified_read_cancelled']}));
@@ -1506,18 +1633,19 @@ async function read(binding) {
   }
   if (scenario === 'direct-late-catalog') {
     let resolve;
-    replies.push(new Promise(done => {resolve = done;}));
+    replies.push(new Promise(done => {resolve = done;}), {state:'stopping'});
     const catalog = el('iso-catalog').click();
     choose(1);
-    resolve({isSuccess:false, reasonCodes:['catalog_read_refused']});
+    resolve(pending);
     await catalog;
+    assert.deepEqual(requests.at(-1), {action:'verifiedReadCancel', payload:{readId:pending.readId}});
     assert.equal(el('result').textContent, 'No current result.');
     controls(false);
     return;
   }
   if (scenario === 'direct-uncertain') {
     // Stand in for an unresolved original read without opening a second ticket.
-    vm.runInContext('checkStoppedRead = () => {}; syncCatalogButton()', ctx);
+    vm.runInContext('checkStoppedRead = {action:"verifiedRead", resume() {}}; syncCatalogButton()', ctx);
     assert.equal(el('confirm-iso').disabled, true);
     el('confirm-iso').click();
     vm.runInContext('checkStoppedRead = null; syncCatalogButton()', ctx);
@@ -1566,6 +1694,8 @@ async function read(binding) {
         for scenario in ("direct-dicom", "direct-extension", "direct-iso", "direct-mime",
                          "direct-unknown", "graph-dicom", "graph-iso", "graph-other-ticket",
                          "graph-saved-watch", "direct-late-catalog", "direct-uncertain",
+                         "switch-acquire", "switch-frame", "switch-folder", "switch-recovery", "switch-closed",
+                         "switch-settings",
                          "failed-verify", "failed-catalog", "failed-frame", "failed-read",
                          "failed-digest", "failed-mode"):
             with self.subTest(scenario=scenario):

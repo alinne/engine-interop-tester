@@ -165,6 +165,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise AssertionError("unexpected verification request")
             data = json.dumps({"artifactId": doc["artifactId"], "exists": True, "verified": True,
                                "reasonCode": "media_artifact_integrity_verified"}).encode()
+        elif self.command == "POST" and path == route("release") and mode == "invalidate":
+            self.close_connection = True  # Lose the reply after receiving the request.
+            return
         elif self.command == "POST" and path == route("materialize"):
             if json.loads(body) != {"relativeOutputPath": "output/fixture.iso", "purpose": "diagnostic"}:
                 raise AssertionError("unexpected materialization request")
@@ -176,6 +179,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif mode == "materialize-wrong-file":
                 reply["sha256"] = "0" * 64
             data = json.dumps(reply).encode()
+        elif self.command == "GET" and path == route("whoAmI"):
+            if body or self.path != path or self.headers["Accept"] != "application/json":
+                raise AssertionError("unexpected identity request")
+            if self.headers.get("Cache-Control") != "no-store":
+                raise AssertionError("identity must be fresh")
+            content = "application/json; charset=utf-8"
+            data = b'{"tenantId":"tenant","principal":"fixture-private","scopes":["private"]}'
+            if mode == "identity-foreign":
+                data = b'{"tenantId":"Tenant"}'
+            elif mode == "identity-duplicate":
+                data = b'{"tenantId":"other","tenan\\u0074Id":"tenant"}'
+            elif mode == "identity-unknown":
+                data = b'{"tenantId":"tenant","httpStatus":200}'
+            elif mode == "identity-missing":
+                data = b'{"principal":"fixture-private"}'
+            elif mode == "identity-denied":
+                status = 403
+            elif mode == "identity-media":
+                content = "text/html"
+            elif mode == "identity-oversized":
+                data += b" " * 1048576
         elif self.command == "GET" and path == route("inspect"):
             if srv.calls.count(path) == 2:
                 if mode == "changed":
@@ -214,12 +238,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if mode != "keep-alive":
             self.send_header("Connection", "close")
             self.close_connection = True
-        if read and mode == "encoded":
+        if (read and mode == "encoded") or mode == "identity-encoded":
             self.send_header("Content-Encoding", "gzip")
         if read and mode == "ambiguous":
             self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
-        if read and mode == "ambiguous":
+        if mode == "identity-slow" and path == route("whoAmI"):
+            self.wfile.write(data[:3])
+            srv.entered.set()
+            srv.done.wait(1.4)
+        elif read and mode == "ambiguous":
             self.wfile.write(b"d\r\n" + data + b"\r\n0\r\n\r\n")
         elif read and mode in {"cancel", "invalidate", "partial", "progress"}:
             self.wfile.write(data[:4])
@@ -362,8 +390,8 @@ class DriveReadTransport(unittest.TestCase):
         self.assertLess(elapsed, 0.85, mode)
         self.assert_refused(result)
         self.assertEqual(["engine_verified_read_timeout"], result["reasonCodes"])
-        self.assertEqual(self.srv.calls, [route("inspect")] if mode == "inspect-headers" else
-                         [route("inspect"), route("dicomCatalog" if mode == "catalog-headers" else "verifiedRead")])
+        expected = {"inspect-headers": ("inspect",), "catalog-headers": ("whoAmI", "inspect", "dicomCatalog")}
+        self.assertEqual(self.srv.calls, [route(k) for k in expected.get(mode, ("inspect", "verifiedRead"))])
 
     def test_catalog_headers(self):
         self.check_limit("catalog-headers")
@@ -376,6 +404,101 @@ class DriveReadTransport(unittest.TestCase):
 
     def test_binary_body(self):
         self.check_limit("slow-body")
+
+    def test_medical_identity_refusal_precedes_artifact_access(self):
+        self.acquire()
+        with mock.patch.dict(sys.modules):
+            load("catalog_cli", MODULE.with_name("catalog_cli.py"))
+            load("frame_check", MODULE.with_name("frame_check.py"))
+            for action in ("dicomCatalog", "dicomFrame"):
+                for mode in ("foreign", "missing", "duplicate", "unknown", "denied", "media", "encoded", "oversized"):
+                    with self.subTest(action=action, mode=mode):
+                        self.srv.calls.clear()
+                        self.srv.mode = "identity-" + mode
+                        out = self.client.execute(action, self.target)
+                        self.assert_refused(out)
+                        self.assertEqual(["catalog_source_unavailable"], out["reasonCodes"])
+                        self.assertEqual([route("whoAmI")], self.srv.calls)
+
+    def test_medical_identity_is_internal_and_never_cached(self):
+        self.acquire()
+        with self.assertRaisesRegex(engine.DriveClientError, "unsupported_drive_action"):
+            self.client.execute("whoAmI")
+        with mock.patch.dict(sys.modules):
+            load("catalog_cli", MODULE.with_name("catalog_cli.py"))
+            first = self.client.execute("dicomCatalog", self.target)
+            self.assertTrue(first["isSuccess"])
+            self.assertNotIn("private", json.dumps(first))
+            self.srv.mode = "identity-foreign"
+            self.assert_refused(self.client.execute("dicomCatalog", self.target))
+        self.assertEqual([route(key) for key in ("whoAmI", "inspect", "dicomCatalog", "inspect", "whoAmI")],
+                         self.srv.calls)
+
+    def test_medical_identity_missing_or_invalid_projection_disables_iso_only(self):
+        self.acquire()
+        real = self.client._operation
+        for change in (None, {"method": "POST"}, {"visibility": "internal"},
+                       {"operationId": "other"}, {"path": "/identity?tenant=other"},
+                       {"path": "/v1/auth/other"}, {"path": "/v1/auth/whoami/extra"}):
+            with self.subTest(change=change):
+                def lookup(action):
+                    if action != "whoAmI":
+                        return real(action)
+                    if change is None:
+                        raise engine.DriveClientError("engine_contract_unavailable")
+                    return {**real(action), **change}
+
+                with mock.patch.object(self.client, "_operation", side_effect=lookup):
+                    out = self.client.execute("dicomCatalog", self.target)
+                self.assert_refused(out)
+                self.assertEqual(["capability_unavailable"], out["reasonCodes"])
+                self.assertEqual([], self.srv.calls)
+        self.assertTrue(self.attempt("normal")["isSuccess"])
+
+    def test_medical_identity_restricts_tenant_wire_shape(self):
+        def parse(tenant):
+            document = {"tenantId": tenant, "principal": "private", "sessionId": "private"}
+            return engine.DriveClient._parse_response(json.dumps(document).encode(), 200, identity_only=True)
+
+        for bad in (None, True, {"value": "tenant"}, "", "team a", "tenant\x00", "\ud800", "é" * 129):
+            with self.subTest(kind=type(bad).__name__):
+                self.assertNotIn("tenantId", parse(bad))
+        self.assertEqual({"tenantId": "é" * 128, "httpStatus": 200}, parse("é" * 128))
+
+    def test_medical_identity_slow_body_uses_original_deadline(self):
+        self.acquire()
+        self.srv.mode = "identity-slow"
+        start = time.monotonic()
+        out = self.client.execute("dicomCatalog", self.target)
+        self.assertTrue(self.srv.entered.is_set())
+        self.assertLess(time.monotonic() - start, 0.85)
+        self.assert_refused(out)
+        self.assertEqual(["engine_verified_read_timeout"], out["reasonCodes"])
+        self.assertEqual([route("whoAmI")], self.srv.calls)
+        self.assertIsNone(self.client._active_read)
+
+    def test_medical_identity_slow_body_honors_read_cancellation(self):
+        self.acquire()
+        self.client.timeout = 2.0
+        self.srv.mode = "identity-slow"
+        read = self.client.new_read_control()
+        replies = []
+        worker = threading.Thread(target=lambda: replies.append(
+            self.client.execute("dicomCatalog", self.target, read_control=read)))
+        worker.start()
+        try:
+            self.assertTrue(self.srv.entered.wait(0.8))
+            read.cancel()
+            worker.join(0.55)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual([route("whoAmI")], self.srv.calls)
+            self.assert_refused(replies[0])
+            self.assertEqual(["engine_verified_read_cancelled"], replies[0]["reasonCodes"])
+            self.assertEqual((0, 0), read.progress)
+            self.assertIsNone(self.client._active_read)
+        finally:
+            self.srv.done.set()
+            worker.join(2)
 
     def test_catalog_complete(self):
         self.acquire()
@@ -461,6 +584,43 @@ class DriveReadTransport(unittest.TestCase):
     def test_cancel_during_read(self):
         self.running_read("cancel")
 
+    def test_cleanup_barrier_interrupts_a_partial_tls_body_despite_lost_release_reply(self):
+        self.acquire()
+        self.client.timeout = 3.0
+        control = engine.VerifiedReadControl()
+        results = []
+
+        def read():
+            try:
+                results.append(self.attempt("invalidate", read_control=control))
+            finally:
+                # The single-threaded peer cannot receive cleanup until this
+                # check closes or its finite fixture wait expires.
+                self.srv.advance.set()
+
+        worker = threading.Thread(target=read)
+        worker.start()
+        try:
+            self.assertTrue(self.srv.entered.wait(1))
+            until = time.monotonic() + 0.55
+            while control.progress[0] != 4 and time.monotonic() < until:
+                time.sleep(0.005)
+            self.assertEqual(control.progress, (4, len(PAYLOAD)))
+            with self.assertRaisesRegex(engine.DriveClientError, "engine_unreachable"):
+                self.client.execute("release", {**self.target, "purpose": "test", "idempotencyKey": "cleanup-1"})
+        finally:
+            self.srv.advance.set()
+            worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(len(results), 1)
+        self.assert_refused(results[0])
+        self.assertEqual(["engine_verified_read_source_changed"], results[0]["reasonCodes"])
+        self.assertEqual(control.progress, (4, len(PAYLOAD)))
+        self.assertEqual(self.srv.calls, [route("inspect"), route("verifiedRead"), route("release")])
+        self.assertIsNone(self.client._active_read)
+        self.assertNotIn("artifact-1", self.client._retired)
+        self.assertTrue(self.attempt("normal")["isSuccess"])
+
     def test_cancel_during_post_inspection(self):
         self.acquire()
         read = engine.VerifiedReadControl()
@@ -509,7 +669,7 @@ class DriveReadTransport(unittest.TestCase):
             self.assertEqual(len(values), 1)
             self.assert_refused(values[0])
             self.assertEqual(values[0]["reasonCodes"], ["engine_verified_read_source_changed"])
-            self.assertEqual(self.srv.calls, [route("inspect"), route("dicomCatalog")])
+            self.assertEqual(self.srv.calls, [route("whoAmI"), route("inspect"), route("dicomCatalog")])
         finally:
             self.srv.done.set()
             worker.join(2)
