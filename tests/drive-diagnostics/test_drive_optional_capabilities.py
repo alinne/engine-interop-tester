@@ -871,6 +871,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 interrupt()
             return reply
         def dispatch(method, path, **kw):
+            if kw.get("identity_only"):
+                self.assertEqual(("GET", c._operation("whoAmI")["path"]), (method, path))
+                return {"httpStatus": 200, "tenantId": "tenant"}
             seen.append((method, path, kw))
             if method == "POST":
                 return request(method, path, **kw)
@@ -1055,6 +1058,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                     now[0] += 31.0 if scenario == name else 4.0
                 request = c._request
                 def dispatch(method, path, **kwargs):
+                    if kwargs.get("identity_only"):
+                        return {"httpStatus": 200, "tenantId": "tenant"}
                     return request(method, path, **kwargs) if method == "POST" else self._inspection()
                 with mock.patch.object(c, "_request", side_effect=dispatch), \
                         mock.patch.object(module.time, "monotonic", side_effect=lambda: now[0]), \

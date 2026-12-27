@@ -1579,6 +1579,14 @@ class DriveClient:
                 or not self.config.certificate_sha256 or urllib.parse.urlsplit(self.config.base_url).scheme != "https"):
             return refused("capability_unavailable")
 
+        try:
+            identity = self._operation("whoAmI")
+        except DriveClientError:
+            return refused("capability_unavailable")
+        if (identity.get("operationId") != "auth.whoami" or identity.get("visibility") != "stable"
+                or identity["method"] != "GET" or not re.fullmatch(r"(/[A-Za-z0-9_-]+)+", identity["path"])):
+            return refused("capability_unavailable")
+
         route = {"__routeArtifactId": artifact}
         inspect = self._operation("inspect")
         def unchanged() -> bool:
@@ -1594,7 +1602,14 @@ class DriveClient:
         if action == "dicomFrame":
             check = FrameCheck(self.config.tenant_id, artifact, source.revision, source.digest)
         try:
-            if not unchanged():
+            # A retained revision identifies content, not the tenant of the current bearer.
+            # Use this client's immutable credentials and the same read slot and deadline.
+            if not self._iso_source_current():
+                return refused("catalog_source_unavailable")
+            identity_result = self._request("GET", identity["path"], body=None, query={},
+                                            read_control=control, identity_only=True)
+            if (identity_result.get("httpStatus") != 200 or not identity_result.get("tenantId")
+                    or identity_result.get("tenantId") != self.config.tenant_id or not unchanged()):
                 return refused("catalog_source_unavailable")
             received = self._request("POST", self._path(catalog["path"], "dicomCatalog", route),
                                      body={"revision": source.revision, "sourceSha256": source.digest},
@@ -1751,7 +1766,7 @@ class DriveClient:
     def _request(self, method: str, path: str, *, query: Mapping[str, str], body: Mapping[str, Any] | None,
                  callback_text: bool = False, expect_binary: bool = False,
                  catalog_source: tuple[str, _SourceReceipt] | None = None,
-                 select_member=None, frame_check=None,
+                 select_member=None, frame_check=None, identity_only: bool = False,
                  read_control: VerifiedReadControl | None = None) -> dict[str, Any]:
         # A socket timeout is an inactivity limit. Slow headers or body
         # fragments must not keep an ordinary JSON or callback request alive.
@@ -1765,7 +1780,7 @@ class DriveClient:
                 self._requests.add(read_control)
         try:
             return self._exchange(method, path, query=query, body=body, callback_text=callback_text,
-                                  expect_binary=expect_binary, catalog_source=catalog_source,
+                                  expect_binary=expect_binary, catalog_source=catalog_source, identity_only=identity_only,
                                   select_member=select_member, frame_check=frame_check, read_control=read_control)
         finally:
             if own_deadline:
@@ -1779,7 +1794,7 @@ class DriveClient:
     def _exchange(self, method: str, path: str, *, query: Mapping[str, str], body: Mapping[str, Any] | None,
                  callback_text: bool = False, expect_binary: bool = False,
                  catalog_source: tuple[str, _SourceReceipt] | None = None,
-                 select_member=None, frame_check=None,
+                 select_member=None, frame_check=None, identity_only: bool = False,
                  read_control: VerifiedReadControl | None = None) -> dict[str, Any]:
         watchdog = body_timer = None
         response = None
@@ -1839,6 +1854,7 @@ class DriveClient:
             }
             if catalog_source is not None:
                 headers["Accept"] = _FRAME_MEDIA_TYPE if frame_check else _CATALOG_MEDIA_TYPE
+            if catalog_source is not None or identity_only:
                 headers["Cache-Control"] = "no-store"
             if encoded is not None:
                 headers["Content-Type"] = "application/json"
@@ -1867,7 +1883,7 @@ class DriveClient:
                 if response.status >= 400:
                     return {"isSuccess": False, "reasonCodes": ["engine_http_error"], "httpStatus": response.status}
                 return self._read_verified_response(connection, response, read_control)
-            return self._read_control_response(response, callback_text)
+            return self._read_control_response(response, callback_text, identity_only=identity_only)
         except DriveClientError:
             raise
         except (OSError, http.client.HTTPException) as exc:
@@ -1887,12 +1903,17 @@ class DriveClient:
                 if connection is not None:
                     connection.close()
 
-    def _read_control_response(self, response: http.client.HTTPResponse, callback_text: bool) -> dict[str, Any]:
+    def _read_control_response(self, response: http.client.HTTPResponse, callback_text: bool, *,
+                               identity_only: bool = False) -> dict[str, Any]:
         # A bounded HTTPResponse.read(n) can return a valid JSON prefix at
         # early EOF without raising IncompleteRead. Check framing before a
         # callback, page, or publication can authorize new local state.
         invalid = {"isSuccess": False, "reasonCodes": ["engine_invalid_response"]}
         oversized = {"isSuccess": False, "reasonCodes": ["engine_response_too_large"]}
+        if identity_only and (response.status != 200 or response.getheader("Content-Encoding") is not None
+                              or not re.fullmatch(r'application/json(?:\s*;\s*charset=(?:utf-8|"utf-8"))?',
+                                                  response.getheader("Content-Type", "").strip().lower())):
+            return invalid
         if response.status == 206 or response.getheader("Content-Range") is not None:
             return invalid
         length = response.getheader("Content-Length")
@@ -1921,7 +1942,7 @@ class DriveClient:
                      and response.getheader("Content-Type", "").split(";", 1)[0] == "text/plain"
                      and data == b"Cloud sign-in complete\n\nYou can return to the app.\n")
             return {"isSuccess": valid}
-        return self._parse_response(data, response.status)
+        return self._parse_response(data, response.status, identity_only=identity_only)
 
     def _read_bound_artifact(self, route: Mapping[str, Any], operation: Mapping[str, str],
                              query: Mapping[str, str], receipt: _SourceReceipt | None,
@@ -2070,7 +2091,7 @@ class DriveClient:
         return {"isSuccess": True, "verifiedBytesRead": count, "contentSha256": digest.hexdigest()}
 
     @staticmethod
-    def _parse_response(data: bytes, status: int) -> dict[str, Any]:
+    def _parse_response(data: bytes, status: int, *, identity_only: bool = False) -> dict[str, Any]:
         if not data:
             return {"isSuccess": False, "reasonCodes": ["engine_empty_response"], "httpStatus": status}
         try:
@@ -2094,6 +2115,17 @@ class DriveClient:
             return {"isSuccess": False, "reasonCodes": ["engine_invalid_response"], "httpStatus": status}
         if not isinstance(parsed, dict):
             return {"isSuccess": False, "reasonCodes": ["engine_invalid_response"], "httpStatus": status}
+        if identity_only:
+            # Match the Engine SDK's closed WhoAmI response before adding transport fields.
+            # Drop all principal, session and role information at this boundary.
+            tenant = parsed.get("tenantId")
+            if (not parsed.keys() <= {"principal", "role", "scopes", "issuedAtUtc", "expiresAtUtc",
+                                      "lastUsedAtUtc", "instanceId", "sessionId", "tenantId"}
+                    or not isinstance(tenant, str) or not tenant
+                    or re.search(r"[\s\x00-\x1f\x7f-\x9f\ud800-\udfff]", tenant)
+                    or len(tenant.encode("utf-8")) > 256):
+                return {"isSuccess": False, "reasonCodes": ["engine_invalid_response"]}
+            return {"httpStatus": status, "tenantId": tenant}
         parsed["httpStatus"] = status
         return parsed
 

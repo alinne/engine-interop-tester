@@ -153,7 +153,7 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    preserves the original Engine reason instead of being rewritten as a local binding mismatch.
 7. Revoke a selected connection only after an explicit confirmation.
 
-The pinned Engine contract projects 25 operations, including graph prepare, submit, status,
+The pinned Engine contract projects 26 operations, including graph prepare, submit, status,
 watch, cancel, retained-artifact access and the DICOM catalog and frame routes. The tester offers separate checks for ISO metadata counts and a single published frame.
 Refresh the projection only from the reviewed
 committed Engine source and keep its source commit and hashes together. An unavailable host
@@ -195,6 +195,13 @@ catalog check and requests one frame through the projected Engine route. The bro
 include the verified DICOM frame feature and the caller must have catalog and frame read
 access. The tester uses the configured Engine credential and never asks the browser for a
 member path, a hash, a generation or a revision. A denied request ends the check.
+
+Each ISO action first calls the projected Engine `auth.whoami` route over pinned HTTPS with
+the same credential used for the catalog. The response must identify the configured tenant
+exactly. A missing route, ambiguous reply or tenant mismatch stops the check before artifact
+inspection. The tester discards session and principal details, never caches this result and
+offers no browser action to query the identity. Cancellation and the action deadline cover
+this request too. The broker still authorizes each medical read.
 
 The first verified DICOM instance in UTF-8 path order must be a Secondary Capture candidate
 with explicit VR little endian transfer syntax. A reported frame count other than one

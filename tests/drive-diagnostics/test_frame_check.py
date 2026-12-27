@@ -68,8 +68,11 @@ class FrameCheckTests(unittest.TestCase):
         control = self.client.new_read_control()
 
         def dispatch(method, path, **kwargs):
-            self.calls.append(method)
             self.assertIs(kwargs["read_control"], control)
+            if kwargs.get("identity_only"):
+                self.assertEqual(("GET", self.client._operation("whoAmI")["path"]), (method, path))
+                return {"httpStatus": 200, "tenantId": "tenant"}
+            self.calls.append(method)
             if method == "POST":
                 return real(method, path, **kwargs)
             return (inspect or {}).get(len(self.calls), self.fixture._inspection())
@@ -479,9 +482,13 @@ class FrameCheckTests(unittest.TestCase):
         self.assertFalse(verified["acquisitionRevisionVerified"])
         # The broker chooses the medical purpose. Neither an inspect permission
         # nor a verified byte stream overrides a medical route's refusal.
-        for mode, reason in (("deny-catalog", "catalog_read_refused"), ("deny-frame", "frame_read_refused")):
+        for mode, reason in (("identity-foreign", "catalog_source_unavailable"),
+                             ("deny-catalog", "catalog_read_refused"), ("deny-frame", "frame_read_refused")):
             case.srv.mode = mode
+            start = len(case.srv.calls)
             denied = read("dicomFrame", case.target)
+            if mode == "identity-foreign":
+                self.assertEqual([transport.route("whoAmI")], case.srv.calls[start:])
             self.assertEqual([reason], denied["reasonCodes"])
             self.assertFalse(denied["isSuccess"])
             calls = case.srv.calls.copy()
@@ -527,7 +534,7 @@ class FrameCheckTests(unittest.TestCase):
                               "reasonCodes": ["engine_verified_read_cancelled"]}, case.wait_ui_read(post, handle))
             self.assertIsNone(server.current_read)
             self.assertIsNone(case.client._active_read)
-            self.assertEqual([transport.route(key) for key in ("inspect", "dicomCatalog")], case.srv.calls)
+            self.assertEqual([transport.route(key) for key in ("whoAmI", "inspect", "dicomCatalog")], case.srv.calls)
         finally:
             case.srv.advance.set()
         case.srv.mode = "normal"
@@ -542,7 +549,7 @@ class FrameCheckTests(unittest.TestCase):
         self.assertEqual({"action", "isSuccess", "reasonCodes", "sourceBinding", "diagnosticOnly", "openVerified",
                           "pixelsDecoded", "displayVerified", "reportedMetadataComplete", "inventoryEntryCount",
                           "memberCount", "instanceCount", "studyCount"}, set(result))
-        self.assertEqual([transport.route(key) for key in ("inspect", "dicomCatalog", "inspect")], case.srv.calls)
+        self.assertEqual([transport.route(key) for key in ("whoAmI", "inspect", "dicomCatalog", "inspect")], case.srv.calls)
         self.assertTrue(post("connections", {})["isSuccess"])
         post("verifiedReadProgress", {"readId": retry["readId"]}, status=404)
 
@@ -566,14 +573,14 @@ class FrameCheckTests(unittest.TestCase):
                                       "reasonCodes": ["engine_verified_read_timeout"]}, result)
                     self.assertIsNone(case.client._active_read)
                     self.assertIsNone(server.current_read)
-                    self.assertEqual([transport.route(key) for key in ("inspect", "dicomCatalog")], case.srv.calls)
+                    self.assertEqual([transport.route(key) for key in ("whoAmI", "inspect", "dicomCatalog")], case.srv.calls)
                 finally:
                     case.srv.advance.set()
 
     def test_browser_bridge_over_pinned_https_and_cancel_during_body(self):
         case, transport = self._frame_server()
         post, server, _ = case.read_bridge("normal")
-        wanted = [transport.route(key) for key in ("inspect", "dicomCatalog", "inspect", "dicomFrame", "inspect")]
+        wanted = [transport.route(key) for key in ("whoAmI", "inspect", "dicomCatalog", "inspect", "dicomFrame", "inspect")]
         post("dicomFrameBegin", {**case.target, "memberPath": "injected"}, status=400)
         for mode in ("normal", "substitution", "hold"):
             with self.subTest(mode=mode):

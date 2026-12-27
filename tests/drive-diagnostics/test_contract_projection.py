@@ -60,6 +60,18 @@ class ContractProjectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Missing canonical operation'):
             projection.project(self.root)
 
+    def test_identity_route_requires_the_committed_auth_binding(self):
+        self.assertNotIn("whoAmI", projection.project(self.root)["operations"])
+        route = self.root / projection.SOURCE_FILES[2]
+        route.write_text('public static class Auth\n    {\n'
+                         '        public const string WhoAmI = "/from-engine/identity";\n    }')
+        self.catalog.write_text(self.catalog.read_text() +
+                                '\nStable("auth.whoami", "GET", EngineControlApiRoutes.Auth.WhoAmI),')
+        self.run_git("add", ".")
+        self.run_git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "identity")
+        self.assertEqual({"method": "GET", "operationId": "auth.whoami", "path": "/from-engine/identity",
+                          "visibility": "stable"}, projection.project(self.root)["operations"]["whoAmI"])
+
     def test_optional_drive_routes_are_projected_only_when_committed(self):
         self.catalog.write_text(self.catalog.read_text() + '\nInternal("cloud.media.browse", "POST", EngineControlApiRoutes.Cloud.MediaBrowse),')
         cloud = self.media.read_text().replace(
