@@ -342,6 +342,70 @@ async function checkCannotContinue() {
       assert.equal(element('next-page').hidden, true);
       await checkCannotContinue();
       break;
+    case 'graph-frame':
+    case 'graph-bad-digest':
+    case 'graph-bad-size':
+    case 'graph-catalog-extra':
+    case 'graph-catalog-binding':
+    case 'graph-frame-mismatch':
+    case 'graph-frame-retry': {
+      const id = 'graph-id';
+      ui.render('graphWatch', {isSuccess:true, retainedArtifact:{artifactId:id, byteSize:13, contentHash:'b'.repeat(64)}});
+      assert.equal(element('artifact-id').value, id);
+      assert.equal(element('iso-catalog').disabled, true);
+      assert.equal(element('iso-frame').disabled, true);
+      const start = {state:'pending', readId:'9'.repeat(32)};
+      const read = {action:'verifiedRead', isSuccess:true, reasonCodes:[], artifactId:id,
+        sourceBinding:'graphContent', openVerified:false, diagnosticOnly:true, acquisitionRevisionVerified:false,
+        revision:'9007199254740993', verifiedBytesRead:13, contentSha256:'b'.repeat(64)};
+      element('access-purpose').value = 'drive-diagnostics.inspect';
+      if (process.argv[2] === 'graph-bad-digest') read.contentSha256 = 'c'.repeat(64);
+      if (process.argv[2] === 'graph-bad-size') read.verifiedBytesRead = 14;
+      replies.push(start, {state:'closed', result:read});
+      await element('verified-read').click();
+      if (process.argv[2].startsWith('graph-bad-')) {
+        assert.equal(result().isSuccess, false);
+        assert.equal(element('iso-frame').disabled, true);
+        assert.equal(element('iso-catalog').disabled, true);
+        break;
+      }
+      assert.equal(result().sourceBinding, 'graphContent');
+      assert.equal(element('iso-catalog').disabled, false);
+      assert.equal(element('iso-frame').disabled, false);
+      if (process.argv[2].startsWith('graph-catalog-')) {
+        const response = {action:'dicomCatalog', isSuccess:true, reasonCodes:[], reportedMetadataComplete:true,
+          inventoryEntryCount:2, memberCount:1, instanceCount:1, studyCount:1, openVerified:false,
+          pixelsDecoded:false, displayVerified:false, diagnosticOnly:true, sourceBinding:'graphContent'};
+        if (process.argv[2] === 'graph-catalog-extra') response.path = 'private-member';
+        else response.sourceBinding = 'publicationRevision';
+        replies.push(response);
+        await element('iso-catalog').click();
+        assert.equal(result().isSuccess, false);
+        assert.equal(element('iso-frame').disabled, true);
+        assert.ok(!element('result').textContent.includes('private-member'));
+        break;
+      }
+      if (process.argv[2] === 'graph-frame-retry') {
+        replies.push(start, {state:'closed', result:{action:'verifiedRead', isSuccess:false,
+          reasonCodes:['engine_verified_read_cancelled']}});
+        await element('verified-read').click();
+        assert.equal(element('iso-frame').disabled, true);
+        assert.equal(element('iso-catalog').disabled, true);
+        break;
+      }
+      const mismatch = process.argv[2] === 'graph-frame-mismatch';
+      replies.push(start, {state:'closed', result:{action:'dicomFrame', isSuccess:true, reasonCodes:[],
+        sourceBinding:mismatch ? 'publicationRevision' : 'graphContent', frameDeliveryVerified:true,
+        diagnosticOnly:true, openVerified:false, displayVerified:false}});
+      await element('iso-frame').click();
+      assert.deepEqual(requests.at(-2), {connectionId:'first', retainedArtifactId:id});
+      assert.equal(result().isSuccess, !mismatch);
+      if (mismatch) assert.equal(element('iso-frame').disabled, true);
+      else assert.equal(result().sourceBinding, 'graphContent');
+      element('connection').change();
+      assert.equal(element('iso-catalog').disabled, true);
+      break;
+    }
     case 'frame':
     case 'frame-late':
     case 'frame-cancel':
@@ -409,8 +473,9 @@ async function checkCannotContinue() {
       if (process.argv[2] === 'catalog-manual') break;
       ui.render('acquire', {isSuccess: true, retainedArtifactId: 'acquired-id'});
       assert.equal(element('iso-catalog').disabled, false);
-      const response = {isSuccess: true, reportedMetadataComplete: true, instanceCount: 2,
-        openVerified: false, diagnosticOnly: true};
+      const response = {action:'dicomCatalog', isSuccess:true, reasonCodes:[], reportedMetadataComplete:true,
+        inventoryEntryCount:2, memberCount:2, instanceCount:2, studyCount:1, openVerified:false,
+        pixelsDecoded:false, displayVerified:false, diagnosticOnly:true, sourceBinding:'publicationRevision'};
       replies.push(response);
       const pending = element('iso-catalog').click();
       if (process.argv[2] === 'catalog-late') {
@@ -462,6 +527,8 @@ async function checkCannotContinue() {
                          "stale-same-account", "graph-submit", "graph-watch-precision", "invalid-json", "http-error", "invalid-token",
                          "overlong-token", "conflicting-token", "missing-token", "terminal-error", "failed-acquire",
                          "catalog", "catalog-late", "catalog-manual", "frame", "frame-late", "frame-invalid", "frame-cancel",
+                         "graph-frame", "graph-frame-mismatch", "graph-frame-retry",
+                         "graph-bad-digest", "graph-bad-size", "graph-catalog-extra", "graph-catalog-binding",
                          "graph-pages", "graph-reset", "graph-error", "graph-cycle", "graph-edited",
                          "duplicate-prepare"):
             with self.subTest(scenario=scenario):

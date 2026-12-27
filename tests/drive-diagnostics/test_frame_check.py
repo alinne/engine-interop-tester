@@ -101,6 +101,62 @@ class FrameCheckTests(unittest.TestCase):
         self.assertNotIn("private-member", str(result))
         return result["reasonCodes"]
 
+    def test_graph_acquisition_read_catalog_and_frame_keep_observed_revision_distinct(self):
+        f = self.fixture
+        self.client = f._catalog_client()
+        f._pending_submit(self.client)
+        self.assertEqual(["catalog_publication_required"], self.refused())
+        self.assertEqual([], self.calls)
+        f._finish_source(self.client)
+        result, calls, _, _ = f._catalog_call(self.client)
+        self.assertTrue(result["isSuccess"], result)
+        self.assertEqual("graphContent", result["sourceBinding"])
+        self.assertFalse(result["openVerified"])
+        self.assertEqual(["GET", "POST", "GET"], [call[0] for call in calls])
+        frame = self.check()
+        self.assertEqual({"action": "dicomFrame", "isSuccess": True, "reasonCodes": [],
+                          "sourceBinding": "graphContent", "diagnosticOnly": True,
+                          "frameDeliveryVerified": True, "displayVerified": False, "openVerified": False}, frame)
+        for post in self.posts:
+            body = json.loads(post.kwargs["body"])
+            self.assertEqual(9007199254740993, body["revision"])
+            self.assertEqual(self.catalog["source"]["sha256"], body["sourceSha256"])
+        self.client._clear_connection_bindings()
+        self.refused()
+        self.assertEqual([], self.calls)
+
+    def test_graph_only_completed_bound_stream_unlocks_iso_checks(self):
+        f = self.fixture
+        for case in ("unread", "typed", "failed", "cancel-at-close", "retired", "changed", "denied"):
+            with self.subTest(case=case):
+                self.client = f._catalog_client()
+                self.assertTrue(f._recover_source(self.client)["isSuccess"])
+                if case != "unread":
+                    read, _ = f._read_source(self.client, f._inspection(), alias=case == "typed")
+                    self.assertTrue(read["isSuccess"])
+                    self.assertFalse(read["acquisitionRevisionVerified"])
+                if case == "failed":
+                    read, _ = f._read_source(self.client, {**f._inspection(), "revision": 42})
+                    self.assertFalse(read["isSuccess"])
+                if case == "cancel-at-close":
+                    real = self.client._read_bound_artifact
+                    def cancel(*args, **kwargs):
+                        result = real(*args, **kwargs)
+                        self.client._active_read.cancel()
+                        return result
+                    with mock.patch.object(self.client, "_read_bound_artifact", side_effect=cancel):
+                        read, _ = f._read_source(self.client, f._inspection())
+                    self.assertEqual(["engine_verified_read_cancelled"], read["reasonCodes"])
+                if case == "retired":
+                    self.assertTrue(self.client._retire_artifact("artifact-1", self.client._binding_epoch))
+                    self.assertTrue(f._recover_source(self.client)["isSuccess"])
+                if case in ("changed", "denied"):
+                    observation = {"httpStatus": 403} if case == "denied" else {**f._inspection(), "revision": 42}
+                    self.assertEqual(["catalog_source_unavailable"], self.refused(inspect={3: observation}))
+                    self.assertEqual(["GET", "POST", "GET"], self.calls)
+                self.assertEqual(["catalog_publication_required"], self.refused())
+                self.assertEqual([], self.calls)
+
     def test_pinned_frame_only_projects_a_diagnostic_verdict(self):
         self.assertEqual({"action": "dicomFrame", "isSuccess": True, "reasonCodes": [],
                           "sourceBinding": "publicationRevision", "diagnosticOnly": True,
@@ -222,7 +278,7 @@ class FrameCheckTests(unittest.TestCase):
         check.close()
         self.assertIsNone(check.request())
 
-    def test_browser_bridge_over_pinned_https_and_cancel_during_body(self):
+    def _frame_server(self):
         import test_drive_read_transport as transport
 
         case = transport.DriveReadTransport()
@@ -254,6 +310,13 @@ class FrameCheckTests(unittest.TestCase):
                     if self.server.mode == "substitution":
                         document["descriptor"]["metadata"]["seriesInstanceUid"] = "1.2.3.9"
                 outer.assertEqual(expected, request)
+                if self.server.mode == ("deny-frame" if is_frame else "deny-catalog"):
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                    self.end_headers()
+                    return
                 data = json.dumps(document).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))
@@ -272,6 +335,108 @@ class FrameCheckTests(unittest.TestCase):
                 self.wfile.write(data)
 
         case.srv.RequestHandlerClass = FrameHandler
+        return case, transport
+
+    def test_graph_shared_selection_through_bridge_and_pinned_transport(self):
+        case, transport = self._frame_server()
+        case.client._clear_connection_bindings()
+        ticket = {"scopeId": "scope-status", "invocationRef": "6"*64, "graphHash": "a"*64, "rootJobId": "job-1"}
+        handle = {"payloadSchemaId": "external-media.retained-handle.v1", "artifactId": "artifact-1",
+                  "hashAlgorithm": "sha256", "contentHash": hashlib.sha256(transport.PAYLOAD).hexdigest(),
+                  "byteSize": len(transport.PAYLOAD)}
+        status = {"contractVersion": 1, "status": "Completed", "nextCursor": fixtures.observation_cursor("scope-status"),
+                  "projection": fixtures.observation_projection("scope-status", state="succeeded", artifacts=[handle])}
+        responses = {
+            "connections": {"connections": [{"providerId": "google-drive", "connectionId": "conn-1"}],
+                            "capturedAtUtc": "2026-11-19T20:00:00Z"},
+            "browse": {"isSuccess": True, "connectionId": "conn-1", "result": {
+                "isSuccess": True, "collections": [],
+                "assets": [{"assetId": "cloud-selection:fixture", "displayName": "fixture.iso"}]}},
+            "graphPrepareAcquire": {**ticket, "expiresUtc": "2026-11-19T20:00:00Z"},
+            "graphSubmitAcquire": {**ticket, "status": "Completed", "output": {"artifactId": "artifact-1"}},
+            "graphStatus": {"contractVersion": 1, "invocationRef": ticket["invocationRef"], "status": status},
+        }
+        paths = {transport.route(name).format(tenantId="tenant", **ticket): name for name in responses}
+        outer = self
+
+        class GraphHandler(case.srv.RequestHandlerClass):
+            def transfer(self):
+                path = self.path.split("?", 1)[0]
+                if path not in paths:
+                    return super().transfer()
+                self.server.calls.append(path)
+                name = paths[path]
+                outer.assertEqual(transport.OPS[name]["method"], self.command)
+                outer.assertEqual("Bearer fixture-token", self.headers["Authorization"])
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if name == "graphPrepareAcquire":
+                    outer.assertIn(b"cloud-selection:fixture", body)
+                data = json.dumps(responses[name]).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.close_connection = True
+                self.end_headers()
+                self.wfile.write(data)
+
+        case.srv.RequestHandlerClass = GraphHandler
+        post, server, _ = case.read_bridge("normal", acquire=False)
+
+        def read(action, payload):
+            start = post(action + "Begin", payload)
+            result = case.wait_ui_read(post, {"readId": start["readId"]})
+            self.assertIsNone(server.current_read)
+            self.assertIsNone(case.client._active_read)
+            return result
+
+        self.assertTrue(post("connections", {})["isSuccess"])
+        page = post("browse", {"connectionId": "conn-1", "locationKind": "shared_with_me"})
+        request = self.fixture._acquisition()
+        request["selectionRef"] = page["assets"][0]["assetId"]
+        request["publication"].update(fileName="fixture.iso", allowedPurposes=["storage", "drive-diagnostics.inspect", "production"])
+        self.assertTrue(post("graphPrepareAcquire", request)["isSuccess"])
+        self.assertTrue(post("graphSubmitAcquire", {"graphKind": "acquire"})["isSuccess"])
+        observed = post("graphStatus", {"graphKind": "acquire"})["retainedArtifact"]
+        for key in ("contentHash", "byteSize"):
+            self.assertEqual(handle[key], observed[key])
+        self.assertEqual(list(paths), case.srv.calls)
+        target = {**case.target, "purpose": "drive-diagnostics.inspect"}
+        case.srv.mode = "corrupt"
+        self.assertEqual(["engine_verified_read_integrity_mismatch"], read("verifiedRead", target)["reasonCodes"])
+        self.assertEqual(["catalog_publication_required"], post("dicomCatalog", case.target)["reasonCodes"])
+        self.assertNotIn(transport.route("dicomCatalog"), case.srv.calls)
+        case.srv.mode = "normal"
+        verified = read("verifiedRead", target)
+        self.assertEqual(handle["contentHash"], verified["contentSha256"])
+        self.assertFalse(verified["acquisitionRevisionVerified"])
+        # The broker chooses the medical purpose. Neither an inspect permission
+        # nor a verified byte stream overrides a medical route's refusal.
+        for mode, reason in (("deny-catalog", "catalog_read_refused"), ("deny-frame", "frame_read_refused")):
+            case.srv.mode = mode
+            denied = read("dicomFrame", case.target)
+            self.assertEqual([reason], denied["reasonCodes"])
+            self.assertFalse(denied["isSuccess"])
+            calls = case.srv.calls.copy()
+            self.assertEqual(["catalog_publication_required"], post("dicomCatalog", case.target)["reasonCodes"])
+            self.assertEqual(calls, case.srv.calls)
+            case.srv.mode = "normal"
+            self.assertTrue(read("verifiedRead", target)["isSuccess"])
+        catalog = post("dicomCatalog", case.target)
+        self.assertEqual("graphContent", catalog["sourceBinding"])
+        frame = read("dicomFrame", case.target)
+        self.assertEqual("graphContent", frame["sourceBinding"])
+        self.assertTrue(frame["frameDeliveryVerified"])
+        self.assertFalse(frame["displayVerified"] or frame["openVerified"])
+        self.assertNotIn(transport.route("acquire"), case.srv.calls)
+        self.assertTrue(post("connections", {})["isSuccess"])
+        calls = case.srv.calls.copy()
+        self.assertFalse(post("dicomCatalog", case.target)["isSuccess"])
+        self.assertEqual(calls, case.srv.calls)
+
+    def test_browser_bridge_over_pinned_https_and_cancel_during_body(self):
+        case, transport = self._frame_server()
         post, server, _ = case.read_bridge("normal")
         wanted = [transport.route(key) for key in ("inspect", "dicomCatalog", "inspect", "dicomFrame", "inspect")]
         post("dicomFrameBegin", {**case.target, "memberPath": "injected"}, status=400)

@@ -163,14 +163,19 @@ function render(action, data, retryToken = null, payload = {}) {
   }
   // Rebuild the verdict before rendering so an unexpected bridge payload
   // cannot put member identifiers, sample bytes or provider text on screen.
-  if (action === "dicomFrame") {
-    const verified = data.action === action && data.isSuccess === true && data.frameDeliveryVerified === true
-      && data.sourceBinding === "publicationRevision" && data.diagnosticOnly === true
+  if (action === "dicomFrame" || action === "dicomCatalog") {
+    const bound = data.action === action && data.isSuccess === true
+      && !!catalogBinding && data.sourceBinding === catalogBinding.sourceBinding && data.diagnosticOnly === true
       && data.openVerified === false && data.displayVerified === false
-      && Array.isArray(data.reasonCodes) && data.reasonCodes.length === 0 && Object.keys(data).length === 8;
+      && Array.isArray(data.reasonCodes) && data.reasonCodes.length === 0;
+    const verified = bound && (action === "dicomFrame"
+      ? data.frameDeliveryVerified === true && Object.keys(data).length === 8
+      : data.pixelsDecoded === false && data.reportedMetadataComplete === true && Object.keys(data).length === 13
+        && ["inventoryEntryCount", "memberCount", "instanceCount", "studyCount"].every(key =>
+          Number.isSafeInteger(data[key]) && data[key] >= 0 && data[key] <= 1_000_000));
     const reasons = ["frame_member_unavailable", "frame_read_refused", "frame_transport_failed",
       "capability_unavailable", "catalog_publication_required", "catalog_source_unavailable",
-      "catalog_read_refused", "engine_read_in_progress", "engine_verified_read_source_changed",
+      "catalog_read_refused", "catalog_transport_failed", "engine_read_in_progress", "engine_verified_read_source_changed",
       "engine_verified_read_cancelled", "engine_verified_read_timeout", "diagnostic_transport_failed",
       "diagnostic_configuration_required", "diagnostic_request_failed", "verified_read_expired",
       "verified_read_closure_unconfirmed"];
@@ -180,6 +185,21 @@ function render(action, data, retryToken = null, payload = {}) {
       data = {isSuccess: false, reasonCodes: [reason]};
     }
   }
+  if (action === "verifiedRead" && data.isSuccess && data.sourceBinding === "graphContent"
+      && payload.retainedArtifactId) {
+    // Only a completed read of the terminal graph handle can enable ISO checks.
+    // A typed ID may refer to the same bytes but cannot establish this binding.
+    if (payload.connectionId && payload.connectionId === connectionId()
+        && payload.retainedArtifactId === retainedArtifact && data.artifactId === retainedArtifact
+        && retainedArtifactDetails?.contentHash === data.contentSha256
+        && retainedArtifactDetails?.byteSize === data.verifiedBytesRead) {
+      catalogBinding = {id: retainedArtifact, connection: payload.connectionId, sourceBinding: "graphContent"};
+    } else {
+      data = {isSuccess: false, reasonCodes: ["diagnostic_response_invalid"]};
+    }
+  }
+  if (["dicomCatalog", "dicomFrame"].includes(action) && !data.isSuccess
+      && catalogBinding?.sourceBinding === "graphContent") catalogBinding = null;
   // HTTP success is transport evidence only; Engine's result controls the status.
   const success = data.isSuccess === true;
   // An Int64 sequence may already have rounded during response.json(). The
@@ -198,6 +218,9 @@ function render(action, data, retryToken = null, payload = {}) {
   }
   if (action === "verifiedRead" && success) {
     byId("status").textContent = "Verified " + data.verifiedBytesRead + " bytes. The file was not opened.";
+    if (catalogBinding?.sourceBinding === "graphContent") {
+      byId("status").textContent += " Graph content matched. You can now check ISO metadata or a frame.";
+    }
   }
   if (action === "dicomFrame" && success) {
     byId("status").textContent = "Verified one ISO frame delivery. The tester discarded the pixels without displaying them.";
@@ -265,12 +288,9 @@ function render(action, data, retryToken = null, payload = {}) {
     const id = data.retainedArtifactId || data.artifactId || publicationArtifact || data.artifacts?.[0]?.retainedArtifactId || data.artifacts?.[0]?.artifactId || null;
     if (id) renderRetainedArtifact({artifactId: id});
     if (id && action === "acquire" && connectionId()) {
-      catalogBinding = {id, connection: connectionId()};
+      catalogBinding = {id, connection: connectionId(), sourceBinding: "publicationRevision"};
       syncCatalogButton();
     }
-  }
-  if (["graphSubmitAcquire", "graphStatus"].includes(action) && success && data.retainedArtifact) {
-    renderRetainedArtifact(data.retainedArtifact);
   }
   if (action === "graphPrepareBrowse" && !success) clearGraphPages();
   if (["graphPrepareBrowse", "graphPrepareAcquire"].includes(action) && success) {
@@ -508,7 +528,8 @@ async function run(action, payload = {}, recovery = null) {
     return;
   }
   forgetRecovery();
-  if (["acquire", "release", "delete", "revoke", "graphSubmitAcquire"].includes(action)) {
+  if (["acquire", "release", "delete", "revoke", "graphSubmitAcquire"].includes(action)
+      || (action === "verifiedRead" && catalogBinding?.sourceBinding === "graphContent")) {
     catalogBinding = null;
     syncCatalogButton();
   }

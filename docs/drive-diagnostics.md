@@ -85,7 +85,20 @@ implements ISO/DICOM parsing; those remain consumer application responsibilities
 
 ## Verify first ISO frame
 
-Use an authorized synthetic ISO. Acquire it directly in this session over pinned HTTPS.
+Use an authorized synthetic ISO over pinned HTTPS. The Engine broker chooses the
+`production` purpose for both medical routes. These requests accept no purpose override.
+The tester leaves it out of the publication defaults. Include it in the allowed purposes
+only when authorized. Keep `drive-diagnostics.inspect` for the separate source checks.
+
+Acquire directly for a publication revision, or prepare and submit the acquisition
+graph. For the graph, use Status or Watch to obtain the terminal content hash and byte
+count, then run **Verified read** on that retained item in the same connection. The
+tester compares both values with the full stream and checks the observed revision
+before and after reading. A successful result remains `graphContent`. The acquisition
+revision is unknown. A typed ID, a pending graph or inspection alone cannot enable
+these checks. After a failed check or cancelled read, verify the bytes again. After
+an account reset, start a fresh acquisition.
+
 **Inspect ISO metadata** returns counts only. **Verify first ISO frame** starts a fresh
 catalog check and requests one frame through the projected Engine route. The broker must
 include the verified DICOM frame feature and the caller must have catalog and frame read

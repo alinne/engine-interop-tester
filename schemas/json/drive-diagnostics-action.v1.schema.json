@@ -231,15 +231,19 @@
       "required": ["action", "isSuccess", "reasonCodes"]
     },
     "frameSucceeded": {
-      "const": {
-        "action": "dicomFrame",
-        "isSuccess": true,
-        "reasonCodes": [],
-        "diagnosticOnly": true,
-        "openVerified": false,
-        "sourceBinding": "publicationRevision",
-        "frameDeliveryVerified": true,
-        "displayVerified": false
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "isSuccess", "reasonCodes", "diagnosticOnly", "openVerified",
+                   "sourceBinding", "frameDeliveryVerified", "displayVerified"],
+      "properties": {
+        "action": {"const": "dicomFrame"},
+        "isSuccess": {"const": true},
+        "reasonCodes": {"const": []},
+        "diagnosticOnly": {"const": true},
+        "openVerified": {"const": false},
+        "sourceBinding": {"enum": ["publicationRevision", "graphContent"]},
+        "frameDeliveryVerified": {"const": true},
+        "displayVerified": {"const": false}
       }
     },
     "readSucceeded": {

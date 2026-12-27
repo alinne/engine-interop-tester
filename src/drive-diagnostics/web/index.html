@@ -109,7 +109,8 @@
 <label for="publication-subject-ids">Subject IDs (comma-separated, optional)</label>
 <input id="publication-subject-ids" placeholder="">
 <label for="publication-allowed-purposes">Allowed purposes</label>
-<input id="publication-allowed-purposes" value="storage,vault-diagnostics.inspect">
+<input id="publication-allowed-purposes" value="storage,drive-diagnostics.inspect">
+<small>Engine also requires the production purpose for ISO checks. Include it only when authorized for this file.</small>
 <label for="publication-consent-purposes">Consent-required purposes (optional)</label>
 <input id="publication-consent-purposes" placeholder="">
 <label for="publication-retention-policy">Retention policy ID</label>
@@ -128,11 +129,12 @@
 <output id="read-progress" aria-live="polite"></output>
 <button id="iso-catalog" disabled>Inspect ISO metadata</button>
 <button id="iso-frame" disabled>Verify first ISO frame</button>
-<small>Both checks require a fresh direct acquisition and pinned HTTPS. Metadata shows counts only.
+<small>Use pinned HTTPS. Acquire directly or complete the acquisition graph and run Verified read in this session.
+Metadata shows counts only.
 Frame verification asks Engine for the first DICOM member in path order. The tester checks and discards
 one frame without displaying it. An unsupported first member stops the check.</small>
 <label for="access-purpose">Access purpose</label>
-<input id="access-purpose" value="vault-diagnostics.inspect" maxlength="128">
+<input id="access-purpose" value="drive-diagnostics.inspect" maxlength="128">
 <button id="materialize">Materialize verified artifact</button>
 <label for="relative-output-path">Relative output path (Engine-approved root)</label>
 <input id="relative-output-path" placeholder="diagnostics/study.dcm" maxlength="4096">

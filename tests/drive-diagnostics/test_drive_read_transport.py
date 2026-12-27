@@ -510,9 +510,10 @@ class DriveReadTransport(unittest.TestCase):
         self.assertEqual(read.progress, (len(PAYLOAD), len(PAYLOAD)))
         self.assertEqual(self.srv.calls, [route("inspect"), route("verifiedRead"), route("inspect")])
 
-    def read_bridge(self, mode):
+    def read_bridge(self, mode, *, acquire=True):
         from http.client import HTTPConnection
-        self.acquire()
+        if acquire:
+            self.acquire()
         self.client.timeout = 2.0
         self.srv.mode = mode
         bridge = load("drive_loopback_bridge", MODULE.with_name("server.py"))
