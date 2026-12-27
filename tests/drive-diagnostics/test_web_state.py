@@ -209,6 +209,20 @@ async function checkCannotContinue() {
       assert.equal(element('result').textContent, 'No current result.');
       break;
     }
+    case 'duplicate-prepare': {
+      await click('graph-prepare-browse', ticket('a'));
+      const count = requests.length;
+      for (const other of ['graph-prepare-browse', 'graph-prepare-acquire']) {
+        await click(other);
+        assert.equal(requests.length, count);
+        assert.deepEqual(result().reasonCodes, ['graph_already_prepared']);
+      }
+      await click('graph-submit', graphPage('a', 'next'));
+      assert.equal(requests.length, count + 1);
+      assert.equal(requests.at(-1).graphInvocationRef, 'a'.repeat(64));
+      assert.equal(element('graph-next-page').hidden, false);
+      break;
+    }
     case 'graph-edited': {
       await click('graph-prepare-browse', ticket('a'));
       const count = requests.length;
@@ -373,7 +387,8 @@ async function checkCannotContinue() {
                          "stale-same-account", "graph-submit", "invalid-json", "http-error", "invalid-token",
                          "overlong-token", "conflicting-token", "missing-token", "terminal-error", "failed-acquire",
                          "catalog", "catalog-late", "catalog-manual",
-                         "graph-pages", "graph-reset", "graph-error", "graph-cycle", "graph-edited"):
+                         "graph-pages", "graph-reset", "graph-error", "graph-cycle", "graph-edited",
+                         "duplicate-prepare"):
             with self.subTest(scenario=scenario):
                 result = subprocess.run(
                     ["node", "-e", script, str(app), scenario],
@@ -681,13 +696,17 @@ const context = vm.createContext({
   Option: function(text, value) { this.text = text; this.value = value; },
   fetch: (url, options) => url === '/session'
     ? Promise.resolve({ok: true, json: async () => ({csrf: 'test'})})
-    : (requests.push(JSON.parse(options.body)), Promise.resolve({ok: true, json: async () => ({isSuccess: false})})),
+    : (requests.push(JSON.parse(options.body)), Promise.resolve({ok: true, json: async () =>
+        JSON.parse(options.body).action === 'graphPrepareAcquire'
+          ? {isSuccess: true, scopeId: 'scope', invocationRef: 'a'.repeat(64)} : {isSuccess: false}})),
   URL,
 });
 vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
 (async () => {
   const cloudSelection = 'cloud-selection:connection-1:asset-1';
-  context.renderAssets([{assetId: cloudSelection, displayName: 'study.dcm', mimeType: 'application/dicom'}]);
+  element('connection').value = 'connection-1';
+  context.renderAssets([{assetId: cloudSelection, displayName: 'study.dcm', mimeType: 'application/dicom'},
+    {assetId: 'cloud-selection:connection-1:asset-2', displayName: 'second.iso'}]);
   const choose = element('assets').children[0].children[0].children[0];
   choose.listener();
   await listeners.get('acquire:click')();
@@ -695,11 +714,34 @@ vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
   assert.equal(requests[0].payload.selectionRef, cloudSelection);
   assert.equal(requests[1].payload.selectionRef, cloudSelection);
 
+  // A different selection or publication intent must never silently
+  // dispatch the request prepared for the original file.
+  const submit = listeners.get('graph-submit:click');
+  const refused = async () => {
+    await submit();
+    assert.equal(requests.length, 2);
+    assert.deepEqual(JSON.parse(element('result').textContent).reasonCodes, ['graph_binding_mismatch']);
+  };
+  element('assets').children.at(-1).children[0].children[0].listener();
+  await refused();
+  choose.listener();
+  for (const id of ['artifact-id', 'maximum-bytes', 'maximum-duration',
+                    'publication-consent-purposes', 'publication-retention-policy', 'publication-idempotency']) {
+    element(id).value = '42';
+    await refused();
+    element(id).value = '';
+  }
+  await submit();
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].action, 'graphSubmitAcquire');
+  assert.deepEqual(Object.keys(requests[2].payload).sort(),
+    ['connectionId', 'graphInvocationRef', 'graphKind', 'graphScopeId']);
+
   element('assets').replaceChildren();
   context.renderAssets([{assetId: 'provider-file-id', displayName: 'raw.bin', mimeType: 'application/octet-stream'}]);
   element('assets').children[0].children[0].children[0].listener();
   await listeners.get('acquire:click')();
-  assert.equal(requests[2].payload.selectionRef, '');
+  assert.equal(requests[3].payload.selectionRef, '');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         app = Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js"

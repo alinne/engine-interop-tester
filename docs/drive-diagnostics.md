@@ -54,7 +54,10 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    When a browse graph returns another page, choose **Prepare next browse page** and then
    **Submit prepared graph**. Each page requires a fresh ticket. Direct browsing and graph
    observation use separate cursors. Keep the displayed graph kind, scope and invocation
-   unchanged when submitting a prepared ticket.
+   unchanged when submitting a prepared ticket. For acquisition, the selected file, artifact
+   ID, transfer limits and publication settings must still match. A second prepare leaves
+   the original ticket available. To discard an unsubmitted selection, refresh connections.
+   Refreshing does not cancel a running Engine job.
    Reconcile status, watch from an Engine cursor, request cancellation with an idempotency key, and
    recover the opaque retained artifact descriptor from durable job status. After a reload, status
    and watch require the saved scope and invocation handle. A recovered handle permits

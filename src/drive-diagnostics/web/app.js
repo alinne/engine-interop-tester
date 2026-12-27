@@ -238,9 +238,14 @@ function render(action, data, retryToken = null, payload = {}) {
   }
   if (action === "graphPrepareBrowse" && !success) clearGraphPages();
   if (["graphPrepareBrowse", "graphPrepareAcquire"].includes(action) && success) {
-    preparedGraph = {graphKind: action === "graphPrepareBrowse" ? "browse" : "acquire",
-      connectionId: payload.connectionId, graphScopeId: data.scopeId, graphInvocationRef: data.invocationRef};
-    byId("graph-kind").value = preparedGraph.graphKind;
+    // Both snapshots use graphAcquirePayload's fixed order and normalization.
+    // Keep the original intent local. Only the opaque ticket goes to submit.
+    preparedGraph = {
+      ticket: {graphKind: action === "graphPrepareBrowse" ? "browse" : "acquire",
+        connectionId: payload.connectionId, graphScopeId: data.scopeId, graphInvocationRef: data.invocationRef},
+      acquisition: action === "graphPrepareAcquire" ? JSON.stringify(payload) : null
+    };
+    byId("graph-kind").value = preparedGraph.ticket.graphKind;
     byId("graph-cursor").value = "";
     if (action === "graphPrepareBrowse") graphBrowsePage = payload;
   }
@@ -449,6 +454,11 @@ async function readWithProgress(payload, isCurrent, recovery) {
 }
 
 async function run(action, payload = {}, recovery = null) {
+  if (preparedGraph && (action === "graphPrepareBrowse" || action === "graphPrepareAcquire")) {
+    render("graphPrepare", {isSuccess: false, reasonCodes: ["graph_already_prepared"]});
+    byId("status").textContent = "A graph is ready. Submit it or refresh connections to clear this local selection.";
+    return;
+  }
   forgetRecovery();
   if (["acquire", "release", "delete", "revoke", "graphSubmitAcquire"].includes(action)) {
     catalogBinding = null;
@@ -463,19 +473,16 @@ async function run(action, payload = {}, recovery = null) {
   if (action === "browse") {
     if (!payload.continuationToken) browseHistory.clear();
     clearGraphPages();
-    if (preparedGraph?.graphKind === "browse") preparedGraph = null;
+    if (preparedGraph?.ticket.graphKind === "browse") preparedGraph = null;
   }
-  if (action === "graphPrepareBrowse" || action === "graphPrepareAcquire") {
-    preparedGraph = null;
-    if (action === "graphPrepareBrowse") {
-      if (!payload.continuationToken) clearGraphPages();
-      graphBrowsePage = null;
-      byId("graph-next-page").hidden = true;
-      continuationToken = null;
-      browseHistory.clear();
-      byId("pagination").hidden = true;
-      byId("next-page").hidden = true;
-    }
+  if (action === "graphPrepareBrowse") {
+    if (!payload.continuationToken) clearGraphPages();
+    graphBrowsePage = null;
+    byId("graph-next-page").hidden = true;
+    continuationToken = null;
+    browseHistory.clear();
+    byId("pagination").hidden = true;
+    byId("next-page").hidden = true;
   }
   // A reset invalidates even a later selection of the same account. Never
   // rebind artifacts, graph recovery fields or pages from an older request.
@@ -703,14 +710,17 @@ byId("graph-next-page").addEventListener("click", () => {
 });
 byId("graph-prepare-acquire").addEventListener("click", () => run("graphPrepareAcquire", graphAcquirePayload()));
 byId("graph-submit").addEventListener("click", () => {
-  const ticket = preparedGraph;
+  const ticket = preparedGraph?.ticket;
   if (!ticket || ticket.connectionId !== connectionId()) {
     return render("graphSubmit", {isSuccess: false, reasonCodes: ["graph_not_prepared"]});
   }
   if (ticket.graphKind !== byId("graph-kind").value
       || ticket.graphScopeId !== byId("graph-scope-id").value.trim()
-      || ticket.graphInvocationRef !== byId("graph-invocation-ref").value.trim()) {
-    return render("graphSubmit", {isSuccess: false, reasonCodes: ["graph_binding_mismatch"]});
+      || ticket.graphInvocationRef !== byId("graph-invocation-ref").value.trim()
+      || (ticket.graphKind === "acquire" && preparedGraph.acquisition !== JSON.stringify(graphAcquirePayload()))) {
+    render("graphSubmit", {isSuccess: false, reasonCodes: ["graph_binding_mismatch"]});
+    byId("status").textContent = "The selection or settings changed. Restore the prepared values or refresh connections to start over.";
+    return;
   }
   preparedGraph = null;
   return run(ticket.graphKind === "browse" ? "graphSubmitBrowse" : "graphSubmitAcquire", ticket);
