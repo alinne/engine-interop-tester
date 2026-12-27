@@ -127,8 +127,8 @@
 <button id="verified-read">Verified read (discard bytes)</button>
 <button id="cancel-read" hidden>Cancel read</button>
 <output id="read-progress" aria-live="polite"></output>
-<small>During a direct download, Stop waiting ends the local wait. Engine may still finish.
-Check the artifact in Engine before retrying. Use the acquisition graph if you need to request cancellation in Engine.</small>
+<small>Cancel download request closes the connection and may interrupt the download.
+Engine may still finish. Check the artifact in Engine before retrying.</small>
 <button id="iso-catalog" disabled>Inspect ISO metadata</button>
 <button id="iso-frame" disabled>Verify first ISO frame</button>
 <small>Use pinned HTTPS. Acquire directly or complete the acquisition graph and run Verified read in this session.

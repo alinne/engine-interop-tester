@@ -312,7 +312,7 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
   if (action === "acquire" && !success) {
     byId("status").textContent = checkStoppedRead
       ? "Choose Check wait status to recover the original request. Check Engine before retrying."
-      : "Check the artifact in Engine before retrying. Stopping the local wait does not confirm cancellation in Engine.";
+      : "Check the artifact in Engine before retrying. Engine may have finished the download even if the request was interrupted.";
   } else if (isTicketedRead(action) && data.reasonCodes?.includes("verified_read_closure_unconfirmed")) {
     byId("status").textContent = "Read may still be stopping. Choose Check read status before starting another action.";
   }
@@ -670,10 +670,10 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
     stop = true;
     end = Math.min(end, Date.now() + 15000);
     readCancel.disabled = true;
-    readProgress.textContent = acquiring ? "Stopping local wait…" : "Stopping read…";
+    readProgress.textContent = acquiring ? "Cancelling download request…" : "Stopping read…";
   };
   stopRead = cancel;
-  readCancel.textContent = acquiring ? "Stop waiting" : "Cancel read";
+  readCancel.textContent = acquiring ? "Cancel download request" : "Cancel read";
   readCancel.hidden = observeOnly || !isCurrent();
   readCancel.disabled = observeOnly || stop || !isCurrent();
   try {

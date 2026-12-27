@@ -77,9 +77,10 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    opens bytes, or falls back to the legacy public import path. Provider resource keys, raw refs,
    local paths and content are removed from the browser projection.
    A direct acquisition can take the selected transfer time plus a short wait for the receipt.
-   **Stop waiting** ends the local wait. Engine may still publish the artifact. If the result
+   **Cancel download request** closes the connection to Engine. This can interrupt the download,
+   but Engine may still publish the artifact. If the result
    is uncertain, choose **Check wait status** when available and inspect the original artifact
-   in Engine before retrying. Use the acquisition graph to request cancellation in Engine.
+   in Engine before retrying. The acquisition graph offers a separate Engine cancellation operation.
    **Materialize verified artifact** asks Engine to copy the file under its approved output
    root. The tester checks the returned artifact ID, SHA-256, byte count and integrity verdict.
    It compares the content with the acquisition receipt when available and refuses a pending

@@ -1474,10 +1474,11 @@ async function check() {
     () => terminal({action:'acquire', isSuccess:false, reasonCodes:['engine_request_interrupted']}));
   const acquiring = ctx.run('acquire', acquisition);
   for (let i=0; i<120 && cancel.hidden; i++) await wait();
-  assert.equal(cancel.textContent, 'Stop waiting');
+  assert.equal(cancel.textContent, 'Cancel download request');
   assert.equal(cancel.disabled, false);
   assert.match(element('read-progress').textContent, /Waiting for Engine/);
   cancel.click();
+  assert.match(element('read-progress').textContent, /Cancelling download request/);
   await acquiring;
   assert.deepEqual(calls.splice(0), ['acquireBegin','verifiedReadProgress','verifiedReadCancel','verifiedReadProgress']);
   assert.match(element('status').textContent, /Check.*Engine.*before retrying/);
@@ -1497,6 +1498,13 @@ async function check() {
   assert.deepEqual(calls.splice(0), ['acquireBegin','verifiedReadProgress','verifiedReadProgress']);
   assert.equal(cancel.textContent, 'Check cleanup');
   assert.match(element('status').textContent, /Check.*Engine.*before retrying/);
+  await ctx.run('acquire', acquisition);
+  assert.deepEqual(calls, []);
+  sessions.push({csrf:'test',readBusy:true});
+  await cancel.click();
+  assert.equal(cancel.hidden, false);
+  await ctx.run('acquire', acquisition);
+  assert.deepEqual(calls, []);
   sessions.push({csrf:'test',readBusy:false});
   await cancel.click();
   assert.equal(cancel.hidden, true);
