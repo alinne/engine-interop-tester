@@ -323,6 +323,42 @@ async function checkCannotContinue() {
       assert.equal(element('next-page').hidden, true);
       await checkCannotContinue();
       break;
+    case 'frame':
+    case 'frame-late':
+    case 'frame-invalid': {
+      const count = requests.length;
+      assert.equal(element('iso-frame').disabled, true);
+      element('artifact-id').value = 'manual-id';
+      await click('iso-frame');
+      assert.equal(requests.length, count);
+      ui.render('acquire', {isSuccess: true, retainedArtifactId: 'acquired-id'});
+      assert.equal(element('iso-frame').disabled, false);
+      replies.push(process.argv[2] === 'frame-invalid' ? {isSuccess: true, pixels: 'private'} :
+        {action: 'dicomFrame', isSuccess: true, reasonCodes: [], sourceBinding: 'publicationRevision',
+         frameDeliveryVerified: true, diagnosticOnly: true, openVerified: false, displayVerified: false});
+      const pending = element('iso-frame').click();
+      if (process.argv[2] === 'frame-late') {
+        element('connection').value = 'second';
+        element('connection').change();
+      }
+      await pending;
+      assert.equal(requestedActions.at(-1), 'dicomFrame');
+      assert.deepEqual(requests.at(-1), {connectionId: 'first', retainedArtifactId: 'acquired-id'});
+      if (process.argv[2] === 'frame-late') {
+        assert.equal(element('iso-frame').disabled, true);
+        assert.ok(!element('result').textContent.includes('frameDeliveryVerified'));
+      } else if (process.argv[2] === 'frame-invalid') {
+        assert.equal(result().isSuccess, false);
+        assert.ok(!element('result').textContent.includes('private'));
+      } else {
+        assert.equal(result().frameDeliveryVerified, true);
+        assert.match(element('status').textContent, /frame delivery/i);
+        element('artifact-id').value = 'typed-id';
+        element('artifact-id').input();
+        assert.equal(element('iso-frame').disabled, true);
+      }
+      break;
+    }
     case 'catalog':
     case 'catalog-late':
     case 'catalog-manual': {
@@ -386,7 +422,7 @@ async function checkCannotContinue() {
                          "late-connections", "late-materialize", "late-graphStatus", "late-graphSubmitAcquire",
                          "stale-same-account", "graph-submit", "invalid-json", "http-error", "invalid-token",
                          "overlong-token", "conflicting-token", "missing-token", "terminal-error", "failed-acquire",
-                         "catalog", "catalog-late", "catalog-manual",
+                         "catalog", "catalog-late", "catalog-manual", "frame", "frame-late", "frame-invalid",
                          "graph-pages", "graph-reset", "graph-error", "graph-cycle", "graph-edited",
                          "duplicate-prepare"):
             with self.subTest(scenario=scenario):

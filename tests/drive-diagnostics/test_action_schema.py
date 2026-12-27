@@ -64,7 +64,7 @@ class DiagnosticSchemaTests(unittest.TestCase):
             "verifiedReadCancel": {"readId": TICKET},
             "verifiedReadProgress": {"readId": TICKET},
         }
-        for name in ("inspect", "verifiedRead", "verifiedReadBegin", "verify", "materialize", "release", "dicomCatalog"):
+        for name in ("inspect", "verifiedRead", "verifiedReadBegin", "verify", "materialize", "release", "dicomCatalog", "dicomFrame"):
             valid[name] = RETAINED
         cases = [(True, {"action": name, "payload": valid.get(name, {})}) for name in sorted(server.ACTIONS)]
         cases += [
@@ -87,6 +87,9 @@ class DiagnosticSchemaTests(unittest.TestCase):
             ("verifiedReadBegin", {**RETAINED, "purpose": "x" * 129}),
             ("verifiedReadBegin", {**RETAINED, "driveId": "unrelated"}),
             ("verifiedReadBegin", {**RETAINED, "artifactId": "other"}),
+            ("dicomFrame", {**RETAINED, "memberPath": "unexpected"}),
+            ("dicomFrame", {**RETAINED, "selectionGeneration": 1}),
+            ("dicomFrame", {"retainedArtifactId": "artifact"}),
             ("dicomCatalog", {**RETAINED, "purpose": "unexpected"}),
             ("dicomCatalog", {**RETAINED, "connectionId": ""}),
             ("dicomCatalog", {"artifactId": "id", "connectionId": "a"}),

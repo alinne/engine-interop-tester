@@ -1,0 +1,194 @@
+"""Synthetic correspondence checks. No media, Engine runtime or external account needed."""
+import base64
+import hashlib
+import io
+import json
+import sys
+import unittest
+from unittest import mock
+
+import test_drive_optional_capabilities as fixtures
+
+
+module = fixtures.module
+GENERATION = 2**63 - 1
+SOP = "1.2.840.10008.5.1.4.1.1.7"
+SYNTAX = "1.2.840.10008.1.2.1"
+FRAME_TYPE = "application/vnd.verified-dicom-frame.v1+json"
+PIXELS = bytes([0, 1, 254, 255])
+
+
+class FrameCheckTests(unittest.TestCase):
+    def setUp(self):
+        self.enter_path = mock.patch.object(sys, "path", [str(fixtures.MODULE.parent), *sys.path])
+        self.enter_path.start()
+        self.addCleanup(self.enter_path.stop)
+        f = self.fixture = fixtures.OptionalDriveCapabilityTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        self.client = f._catalog_client()
+        self.assertTrue(f._publish_source(self.client)["isSuccess"])
+        self.catalog = f._catalog_document()
+        self.instance = self.catalog["inspection"]["discoveredInstances"][0]
+        self.instance.update(sopClassUid=SOP, transferSyntaxUid=SYNTAX, reportedModality="OT",
+                             reportedNumberOfFrames=1)
+
+    def envelope(self):
+        metadata = {k: v for k, v in self.instance.items() if k != "reportedNumberOfFrames"}
+        metadata["disposition"] = 0
+        frame = {"schemaVersion": 1, "profileId": "dicom-part10-evrle-sc-uint8-mono2-single-frame-v1",
+                 "selection": {"memberPath": metadata["path"], "memberSha256": metadata["sha256"],
+                               "studyInstanceUid": "1.2.3", "seriesInstanceUid": "1.2.3.4",
+                               "sopInstanceUid": "1.2.3.4.5", "frameIndex": 0},
+                 "sopClassUid": SOP, "transferSyntaxUid": SYNTAX, "width": 2, "height": 2,
+                 "rowStrideBytes": 2, "pixelByteCount": 4, "pixelSha256": hashlib.sha256(PIXELS).hexdigest()}
+        return {"contractVersion": "dicom-verified-local-frame-delivery-v1",
+                "descriptor": {"schemaVersion": 1, "source": {"tenantId": "tenant", **self.catalog["source"]},
+                               "selectionGeneration": GENERATION, "metadata": metadata, "frame": frame},
+                "pixels": base64.b64encode(PIXELS).decode()}
+
+    @staticmethod
+    def response(raw, content, headers=None):
+        stream = io.BytesIO(raw)
+        reply = mock.Mock(status=200)
+        reply.getheader = {"Content-Type": content, "Content-Length": str(len(raw)),
+                           "Cache-Control": "no-store", **(headers or {})}.get
+        reply.read.side_effect = stream.read
+        reply.read1.side_effect = stream.read1
+        return reply
+
+    def check(self, *, raw=None, headers=None, inspect=None, interrupt=None):
+        replies = [self.response(json.dumps(self.catalog).encode(), "application/vnd.verified-dicom-catalog.v1+json"),
+                   self.response(json.dumps(self.envelope()).encode() if raw is None else raw, FRAME_TYPE, headers)]
+        real = self.client._request
+        self.calls = []
+        control = self.client.new_read_control()
+
+        def dispatch(method, path, **kwargs):
+            self.calls.append(method)
+            self.assertIs(kwargs["read_control"], control)
+            if method == "POST":
+                return real(method, path, **kwargs)
+            return (inspect or {}).get(len(self.calls), self.fixture._inspection())
+
+        def response():
+            if interrupt:
+                interrupt(len(self.calls), control)
+            return replies[self.calls.count("POST") - 1]
+
+        with mock.patch.object(self.client, "_request", side_effect=dispatch), \
+                mock.patch.object(module.http.client, "HTTPSConnection") as tls, \
+                mock.patch.object(module.secrets, "randbelow", return_value=GENERATION - 1):
+            transport = tls.return_value
+            transport.sock.getpeercert.return_value = b"test-cert"
+            transport.getresponse.side_effect = response
+            result = self.client.execute("dicomFrame", self.fixture._catalog_target(), read_control=control)
+        self.posts = transport.request.call_args_list
+        self.assertEqual(len(self.posts), transport.close.call_count)
+        for reply in replies[:len(self.posts)]:
+            reply.close.assert_called_once_with()
+        self.assertIsNone(self.client._active_read)
+        self.assertTrue(control._closed)
+        return result
+
+    def refused(self, **kwargs):
+        result = self.check(**kwargs)
+        self.assertIs(result["isSuccess"], False)
+        self.assertEqual({"isSuccess", "action", "reasonCodes"}, set(result))
+        self.assertEqual("dicomFrame", result["action"])
+        self.assertNotIn("private-member", str(result))
+        return result["reasonCodes"]
+
+    def test_pinned_frame_only_projects_a_diagnostic_verdict(self):
+        self.assertEqual({"action": "dicomFrame", "isSuccess": True, "reasonCodes": [],
+                          "sourceBinding": "publicationRevision", "diagnosticOnly": True,
+                          "frameDeliveryVerified": True, "displayVerified": False, "openVerified": False},
+                         self.check())
+        self.assertEqual(["GET", "POST", "GET", "POST", "GET"], self.calls)
+        operation = json.loads(fixtures.MODULE.with_name("contracts.json").read_text())["operations"]["dicomFrame"]
+        sent = self.posts[1]
+        self.assertEqual(("POST", operation["path"].replace("{artifactId}", "artifact-1")), sent.args)
+        self.assertEqual(FRAME_TYPE, sent.kwargs["headers"]["Accept"])
+        self.assertEqual({"memberPath": self.instance["path"], "selectionGeneration": GENERATION,
+                          "revision": 9007199254740993, "sourceSha256": self.catalog["source"]["sha256"]},
+                         json.loads(sent.kwargs["body"]))
+
+    def test_no_member_or_generation_from_the_browser_and_no_foreign_receipt(self):
+        target = self.fixture._catalog_target()
+        with mock.patch.object(self.client, "_request") as call:
+            for changes in ({"memberPath": "untrusted"}, {"selectionGeneration": 1}, {"connectionId": "conn-2"}):
+                result = self.client.execute("dicomFrame", {**target, **changes})
+                self.assertFalse(result["isSuccess"])
+            self.client._clear_connection_bindings()
+            self.assertFalse(self.client.execute("dicomFrame", target)["isSuccess"])
+            call.assert_not_called()
+
+    def test_unsupported_or_incomplete_catalog_never_dispatches_frame(self):
+        for changes in ({"sopClassUid": "1.2"}, {"transferSyntaxUid": "1.2"}, {"reportedNumberOfFrames": 2},
+                        {"reportedNumberOfFrames": True}, {"disposition": "Refused"}, {"sha256": "b"*64},
+                        {"reportedModality": "bad\n"}):
+            with self.subTest(changes=changes), mock.patch.dict(self.instance, changes):
+                self.refused()
+                self.assertEqual(1, len(self.posts))
+        with mock.patch.dict(self.catalog["acceptance"], metadataComplete=False):
+            self.refused()
+            self.assertEqual(1, len(self.posts))
+
+    def test_unchanged_pixels_cannot_substitute_a_different_source_or_member(self):
+        for path, value in (("source.tenantId", "foreign"), ("source.artifactId", "other"),
+                            ("source.revision", 9007199254740992), ("source.sha256", "f"*64),
+                            ("selectionGeneration", GENERATION - 1), ("schemaVersion", True),
+                            ("metadata.disposition", False), ("metadata.reportedModality", "CT"),
+                            ("metadata.seriesInstanceUid", "1.2.3.9"), ("frame.selection.memberPath", "another"),
+                            ("frame.selection.frameIndex", False), ("frame.selection.memberSha256", "b"*64),
+                            ("frame.selection.sopInstanceUid", "1.2.3.4.9"), ("frame.sopClassUid", "1.2"),
+                            ("frame.profileId", "other"), ("frame.width", 1.0), ("frame.height", -2),
+                            ("frame.rowStrideBytes", 3), ("frame.pixelByteCount", 5),
+                            ("frame.pixelSha256", "a"*64), ("frame.extra", "private-member")):
+            with self.subTest(path=path):
+                envelope = self.envelope()
+                target = envelope["descriptor"]
+                *parts, key = path.split(".")
+                for part in parts:
+                    target = target[part]
+                target[key] = value
+                self.refused(raw=json.dumps(envelope).encode())
+                self.assertEqual(2, len(self.posts))
+        envelope = self.envelope()
+        envelope["descriptor"]["metadata"]["sha256"] = "d"*64
+        envelope["descriptor"]["frame"]["selection"]["memberSha256"] = "d"*64
+        self.refused(raw=json.dumps(envelope).encode())
+
+    def test_envelope_encoding_declared_size_and_transport_guards(self):
+        raw = json.dumps(self.envelope()).encode()
+        for corrupt in (raw.replace(b"AAH+/w==", b"AAH+/x=="), raw.replace(b"AAH+/w==", b"AAA+/w=="),
+                        raw.replace(b"AAH+/w==", b"AAH+\\/w=="), raw.replace(b"AAH+/w==", b"/w=="),
+                        raw.replace(b'"width":', b'"width": 2, "width":'), raw + b"{}"):
+            self.assertNotEqual(raw, corrupt)
+            self.refused(raw=corrupt)
+        for headers in ({"Content-Type": "application/json"}, {"Cache-Control": "public"},
+                        {"Content-Encoding": "gzip"}, {"Transfer-Encoding": "chunked"},
+                        {"Content-Length": str(len(raw)-1)}, {"Content-Length": str(len(raw)+1)},
+                        {"Content-Length": str(12*1024*1024+1)}):
+            with self.subTest(headers=headers):
+                self.refused(headers=headers)
+
+    def test_recheck_between_posts_and_before_return(self):
+        for index in (1, 3, 5):
+            for changed in ({"httpStatus": 403}, {**self.fixture._inspection(), "revision": 9007199254740994}):
+                self.refused(inspect={index: changed})
+                self.assertEqual(index // 2, len(self.posts))
+
+    def test_cancellation_timeout_and_account_change_withhold_the_verdict(self):
+        for index in (2, 4):
+            def cancel(at, control):
+                if at == index:
+                    control.cancel()
+            self.assertEqual(["engine_verified_read_cancelled"], self.refused(interrupt=cancel))
+            self.assertEqual(index // 2, len(self.posts))
+        def expire(at, control):
+            if at == 4:
+                control._deadline = 0
+        self.assertEqual(["engine_verified_read_timeout"], self.refused(interrupt=expire))
+        self.refused(interrupt=lambda at, _: self.client._clear_connection_bindings() if at == 2 else None)
+        self.assertEqual(1, len(self.posts))
