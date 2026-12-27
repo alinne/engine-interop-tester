@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import importlib.util
 import json
 from pathlib import Path
 import sys
 import tempfile
+from threading import Event
 import unittest
 from unittest import mock
 
@@ -178,6 +180,86 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 self.client.execute("browse", {**start, "continuationToken": "late"})
             self.assertEqual(1, request.call_count)
 
+    def test_response_isolation_after_refresh_reuses_connection_id(self):
+        target = {"connectionId": "conn-1"}
+        record = {**self._inspection(), "tenantId": {"value": "tenant"}, "artifactId": {"value": "artifact-1"}}
+        del record["httpStatus"]
+        for action, payload, reply in (
+            ("collections", target, {"collections": [{"collectionId": "old-folder"}]}),
+            ("assets", {**target, "collectionRef": "old-folder"}, {"assets": [{"selectionRef": "old-file"}]}),
+            ("acquire", self._acquisition(), {"publication": {"record": record}}),
+            ("revoke", target, {}),
+        ):
+            with self.subTest(action=action):
+                c = DriveClient(self.client.config)
+                c._connection_ids.add("conn-1")
+                c._selection_refs["conn-1"] = {"selection-1"}
+                c._collection_ids["conn-1"] = {"old-folder"}
+                waiting, resume = Event(), Event()
+
+                def transport(method, path, **kwargs):
+                    if method == "GET":
+                        ready = {**target, "providerId": "google-drive", "ownerScope": c.config.owner_scope,
+                                 "mode": "user_oauth", "credentialState": "configured", "state": "ready",
+                                 "hasCredentialRef": True}
+                        return {"httpStatus": 200, "isSuccess": True, "connections": [ready]}
+                    waiting.set()
+                    self.assertTrue(resume.wait(5))
+                    return {"httpStatus": 200, "isSuccess": True, **reply}
+
+                with mock.patch.object(c, "_request", side_effect=transport), ThreadPoolExecutor(1) as worker:
+                    old = worker.submit(c.execute, action, payload)
+                    try:
+                        self.assertTrue(waiting.wait(5))
+                        self.assertEqual("conn-1", c.execute("connections")["connections"][0]["connectionId"])
+                        c._collection_ids["conn-1"] = {"new-folder"}
+                    finally:
+                        resume.set()
+                    result = old.result(timeout=5)
+                self.assertEqual({"action": action, "isSuccess": False,
+                                  "reasonCodes": ["connection_binding_changed"]}, result)
+                self.assertEqual({"conn-1"}, c._connection_ids)
+                self.assertEqual({"conn-1": {"new-folder"}}, c._collection_ids)
+                self.assertEqual(({}, {}, {}, {}), (c._asset_ids, c._selection_refs, c._source_receipts, c._artifact_ids))
+
+    def test_response_isolation_for_two_overlapping_folder_lists(self):
+        c = self.client
+        c._connection_ids.add("conn-2")
+
+        def transport(method, path, *, body, **kwargs):
+            owner = body["connectionId"]
+            if owner == "conn-1":
+                second = c.execute("collections", {"connectionId": "conn-2"})
+                self.assertEqual("conn-2", second["connectionId"])
+            return {"httpStatus": 200, "isSuccess": True, "collections": [{"collectionId": owner + "-folder"}]}
+
+        with mock.patch.object(c, "_request", side_effect=transport):
+            first = c.execute("collections", {"connectionId": "conn-1"})
+            self.assertEqual("conn-1", first["connectionId"])
+            with self.assertRaisesRegex(DriveClientError, "unknown_collection_reference"):
+                c.execute("assets", {"connectionId": "conn-2", "collectionRef": "conn-1-folder"})
+        self.assertEqual({"conn-1": {"conn-1-folder"}, "conn-2": {"conn-2-folder"}}, c._collection_ids)
+
+    def test_response_isolation_rejects_conflicting_legacy_pages(self):
+        for action, page in (
+            ("collections", {"connectionId": "conn-2", "collections": [{"collectionId": "foreign"}]}),
+            ("assets", {"providerId": "other", "assets": [{"selectionRef": "foreign"}]}),
+            ("assets", {"items": [{"connectionId": "conn-2", "selectionRef": "foreign"}]}),
+            ("assets", {"items": [{"providerId": "other", "assetId": "foreign"}]}),
+            ("assets", {"incompleteSearch": True, "assets": [{"assetId": "foreign"}]}),
+        ):
+            with self.subTest(action=action, page=page):
+                c = DriveClient(self.client.config)
+                c._connection_ids.add("conn-1")
+                c._collection_ids["conn-1"] = {"local"}
+                reply = {"httpStatus": 200, "isSuccess": True, **page}
+                with mock.patch.object(c, "_request", return_value=reply):
+                    result = c.execute(action, {"connectionId": "conn-1", "collectionRef": "local"})
+                self.assertFalse(result["isSuccess"])
+                self.assertNotIn("foreign", json.dumps(result))
+                self.assertEqual({"conn-1": {"local"}}, c._collection_ids)
+                self.assertEqual(({}, {}), (c._asset_ids, c._selection_refs))
+
     def test_browse_projects_only_canonical_download_capability_from_metadata(self):
         response = {
             "isSuccess": True,
@@ -254,6 +336,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             "connectionId": "conn-1",
             "result": {
                 "isSuccess": True,
+                "incompleteSearch": False,
                 "collections": [{"collectionRef": "folder-direct", "displayName": "Shared"}],
                 "assets": [{"assetId": cloud_selection, "displayName": "study.dcm"}],
             },
@@ -312,7 +395,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_direct_and_graph_browse_refuse_foreign_pages_before_saving_refs(self):
         for via_graph in (False, True):
-            for scenario in ("outer", "missing", "asset", "folder", "provider", "failed", "inner", "long-token", "token-alias", "null-row"):
+            for scenario in ("outer", "missing", "asset", "folder", "provider", "failed", "inner", "long-token",
+                             "token-alias", "incomplete", "incomplete-envelope", "invalid-completeness", "null-row",
+                             *(("incomplete-job",) if via_graph else ())):
                 with self.subTest(graph=via_graph, scenario=scenario):
                     c = DriveClient(self.client.config, self.contracts.name)
                     c._connection_ids = {"conn-1", "conn-2"}
@@ -339,13 +424,21 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                         page["continuationToken"] = "x" * 4097
                     elif scenario == "token-alias":
                         page["nextPageToken"] = "different"
-                    else:
+                    elif scenario == "incomplete":
+                        page["incompleteSearch"] = True
+                    elif scenario == "incomplete-envelope":
+                        envelope["incompleteSearch"] = True
+                    elif scenario == "invalid-completeness":
+                        page["incompleteSearch"] = 0
+                    elif scenario == "null-row":
                         page["assets"].append(None)
                     if via_graph:
                         ticket = {"invocationRef": "a" * 64, "scopeId": "scope", "rootJobId": "job",
                                   "graphHash": "c" * 64, "httpStatus": 200}
                         replies = [{**ticket, "expiresUtc": "2026-11-19T20:00:00Z"},
                                    {**ticket, "status": "Completed", "output": envelope}]
+                        if scenario == "incomplete-job":
+                            replies[1]["incompleteSearch"] = True
                         with mock.patch.object(c, "_request", side_effect=replies):
                             c.execute("graphPrepareBrowse", {"connectionId": "conn-1"})
                             result = c.execute("graphSubmitBrowse", {"graphKind": "browse"})

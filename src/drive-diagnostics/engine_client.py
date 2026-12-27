@@ -499,7 +499,6 @@ class DriveClient:
         # the diagnostic. A revision observed before a failed stream cannot.
         self._verified_graph_source: _SourceReceipt | None = None
         self._pending_receipts: dict[str, tuple[str, str]] = {}
-        self._last_collection_connection: str | None = None
         # A graph ticket is short-lived Engine state.  Keep the canonical
         # request and route binding together so a UI cannot mix an invocation
         # with another account, location, or acquisition request.
@@ -725,8 +724,6 @@ class DriveClient:
                 if epoch != self._binding_epoch:
                     return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
                 return self._signin_result(action, result, query.get("state"))
-        if (action == "browse" or action.startswith("graph")) and epoch != self._binding_epoch:
-            return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
         expected_artifact_id = (
             body.get("__routeArtifactId")
             if action == "verify" and isinstance(body, Mapping)
@@ -741,11 +738,29 @@ class DriveClient:
         )
         raw_result = result
         result = self._sanitize(action, result, selected_connection=selected_connection)
+        # Transport and DTO validation must not block a sign-in or read cancellation.
+        # Publish the verdict and its references in the same critical section as
+        # the epoch check, even when a refreshed account reuses a connection ID.
+        with self._read_lock:
+            if action != "readiness" and epoch != self._binding_epoch:
+                reason = ("engine_verified_read_source_changed" if action in {"release", "delete"}
+                          else "connection_binding_changed")
+                return {"action": action, "isSuccess": False, "reasonCodes": [reason]}
+            return self._apply_response(
+                action, raw_result, result, epoch=epoch, route_body=route_body, chain=chain,
+                graph_kind=payload.get("graphKind") if isinstance(payload, Mapping) else None,
+                requested_cursor=request_body if action == "graphWatch" else None,
+            )
+
+    def _apply_response(self, action: str, raw_result: Mapping[str, Any], result: dict[str, Any], *,
+                        epoch: int, route_body: Mapping[str, Any] | None, chain: _BrowseChain | None,
+                        graph_kind: str | None, requested_cursor: Mapping[str, Any] | None) -> dict[str, Any]:
+        """Apply a sanitized response to the current owner view under _read_lock. No I/O."""
+        selected_connection = route_body.get("connectionId") if route_body is not None else None
         if action in {"graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse", "graphSubmitAcquire", "graphStatus", "graphWatch", "graphCancel"}:
-            graph_kind = payload.get("graphKind") if isinstance(payload, Mapping) else None
             result = self._project_graph_result(
                 action, raw_result, result, graph_kind=graph_kind,
-                requested_cursor=request_body if action == "graphWatch" else None,
+                requested_cursor=requested_cursor,
             )
         if action in {"browse", "graphSubmitBrowse"} and chain is not None and result.get("isSuccess"):
             problem = chain.advance(result)
@@ -761,8 +776,8 @@ class DriveClient:
             self._state = self._callback_state = self._signed_in_id = None
             self._clear_connection_bindings()
         elif action == "collections" and result.get("isSuccess"):
-            result = {**result, "connectionId": self._last_collection_connection}
-            self._remember_collections(result, self._last_collection_connection)
+            result = {**result, "connectionId": selected_connection}
+            self._remember_collections(result, selected_connection)
         elif action in {"assets", "browse"} and result.get("isSuccess"):
             if action == "browse":
                 self._remember_collections(result, selected_connection)
@@ -787,7 +802,7 @@ class DriveClient:
             if not self._retire_artifact(route_body["__routeArtifactId"], epoch):
                 return {"action": action, "isSuccess": False, "reasonCodes": ["engine_verified_read_source_changed"]}
         elif action in {"graphPrepareBrowse", "graphPrepareAcquire"} and result.get("isSuccess"):
-            self._remember_graph_prepare(action, result, body)
+            self._remember_graph_prepare(action, result, route_body)
             if action == "graphPrepareBrowse" and "browse" in self._graph_bindings:
                 self._graph_bindings["browse"]["pages"] = chain
         elif action in {"graphSubmitBrowse", "graphSubmitAcquire"}:
@@ -837,6 +852,15 @@ class DriveClient:
         """Normalize published DTOs before their safe consumer projection."""
         normalized = dict(result)
         status = result.get("httpStatus")
+        if action in {"collections", "assets"} and result.get("isSuccess") is True:
+            # Legacy items can also supply selection references. Reject an
+            # inconsistent page before projection can discard its provenance.
+            owner = request.get("connectionId") if request else None
+            items = result.get("items", [])
+            if (not isinstance(owner, str) or not _matches_browse_owner(result, owner)
+                    or result.get("incompleteSearch", False) is not False
+                    or not isinstance(items, list) or not all(_matches_browse_owner(row, owner) for row in items)):
+                return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
         if type(status) is not int or not 200 <= status < 300:
             if action in {"acquire", "release", "delete"} and result.get("isSuccess") is not False:
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
@@ -1298,7 +1322,6 @@ class DriveClient:
             raise DriveClientError("unknown_connection_reference")
         body: dict[str, Any] = {"connectionId": connection_id, "ownerScope": self.config.owner_scope}
         if action == "collections":
-            self._last_collection_connection = connection_id
             return body
         if action == "browse":
             # The UI may use friendly labels, but the wire contract is the
@@ -2009,7 +2032,6 @@ class DriveClient:
         self._source_receipts.clear()
         self._verified_graph_source = None
         self._pending_receipts.clear()
-        self._last_collection_connection = None
         self._graph_bindings = {}
         self._browse_chain = None
 
@@ -2146,7 +2168,8 @@ class DriveClient:
         if kind == "browse":
             connection_id = binding.get("connectionId")
             # Pagination belongs exclusively to the connection-bound result.
-            if (any(key in raw or key in graph_output for key in ("continuationToken", "nextPageToken", "hasMore"))
+            if (raw.get("incompleteSearch", False) is not False
+                    or any(key in raw or key in graph_output for key in ("continuationToken", "nextPageToken", "hasMore"))
                     or not _bound_browse_page(graph_output, connection_id)):
                 return self._graph_binding_failure(output)
             page = graph_output["result"]
@@ -2493,6 +2516,11 @@ def _has_artifact_alias(item: Mapping[str, Any]) -> bool:
     ))
 
 
+def _matches_browse_owner(item: Any, connection_id: str) -> bool:
+    return (isinstance(item, Mapping) and item.get("connectionId", connection_id) == connection_id
+            and item.get("providerId", _PROVIDER_ID) == _PROVIDER_ID)
+
+
 def _bound_browse_page(envelope: Mapping[str, Any], connection_id: Any) -> bool:
     """Accept the whole page or none of it. Dropped rows would make a cursor ambiguous."""
     if (not isinstance(connection_id, str) or envelope.get("connectionId") != connection_id
@@ -2502,16 +2530,13 @@ def _bound_browse_page(envelope: Mapping[str, Any], connection_id: Any) -> bool:
     if not isinstance(page, Mapping) or page.get("isSuccess") is not True:
         return False
 
-    def matches(item: Any) -> bool:
-        return (isinstance(item, Mapping) and item.get("connectionId", connection_id) == connection_id
-                and item.get("providerId", _PROVIDER_ID) == _PROVIDER_ID)
-
     cursor = page.get("continuationToken")
-    if (not matches(page) or "nextPageToken" in page
+    if (not _matches_browse_owner(page, connection_id) or "nextPageToken" in page
+            or any(part.get("incompleteSearch", False) is not False for part in (envelope, page))
             or cursor is not None and (not isinstance(cursor, str) or not cursor.strip() or len(cursor) > 4096)
             or "hasMore" in page and page["hasMore"] is not bool(cursor)):
         return False
-    return all(isinstance(page.get(key), list) and all(matches(row) for row in page[key])
+    return all(isinstance(page.get(key), list) and all(_matches_browse_owner(row, connection_id) for row in page[key])
                for key in ("collections", "assets"))
 
 

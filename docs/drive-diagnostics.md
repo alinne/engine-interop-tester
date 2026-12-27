@@ -48,7 +48,14 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    revocation also reset the file name, subject IDs, purposes, retention settings, output path,
    and action keys to their page defaults. Byte and time limits stay as entered. Browsing a
    different location on the same connection keeps the publication draft.
-   The legacy folder/file routes remain available for comparison.
+   The legacy folder/file routes remain available for comparison. Each folder list keeps
+   the connection that requested it, even when two replies arrive out of order. The tester
+   rejects incomplete search results and conflicting page identities before saving file
+   choices or continuation tokens.
+   A late reply after an account refresh cannot add or remove references in the new session,
+   even when the same connection ID appears again. If an acquisition or revocation was in
+   progress, check its outcome in Engine before retrying. Discarding the reply locally
+   does not undo the operation.
 5. Select one ISO/DICOM candidate and explicitly acquire it through the retained-source operation,
    then inspect, verify, materialize, tombstone, or permanently delete the returned opaque artifact
    reference when those optional routes are projected. After a reload, the retained-artifact ID
