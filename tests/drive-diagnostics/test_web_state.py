@@ -139,6 +139,79 @@ async function begin() {
         result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True, timeout=10)
         self.assertEqual(0, result.returncode, result.stderr)
 
+    def test_connection_boundaries_clear_file_policy_and_action_drafts(self):
+        script = r"""
+const assert = require('node:assert/strict'), vm = require('node:vm'), fs = require('node:fs');
+const controls = new Map();
+function element(id) {
+  if (!controls.has(id)) controls.set(id, {
+    value: '', defaultValue: '', dataset: {}, children: [],
+    addEventListener(type, fn) { this[type] = fn; }, add(child) { this.children.push(child); },
+    replaceChildren(...children) { this.children = children; this.value = ''; },
+    removeAttribute(name) { delete this[name]; }
+  });
+  return controls.get(id);
+}
+const ui = vm.createContext({
+  document: {getElementById: element, querySelectorAll: () => []},
+  Option: function(text, value) { this.text = text; this.value = value; },
+  fetch: async url => {
+    if (url === '/session') return {ok:true, json:async () => ({csrf:'test'})};
+    throw new Error('offline');
+  }, URL
+});
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), ui);
+const fields = {
+  'publication-file-name':'', 'publication-role':'source', 'publication-subject-ids':'',
+  'publication-allowed-purposes':'storage,drive-diagnostics.inspect', 'publication-consent-purposes':'',
+  'publication-retention-policy':'', 'publication-idempotency':'', 'access-purpose':'drive-diagnostics.inspect',
+  'relative-output-path':'', 'release-idempotency':'', 'delete-purpose':'vault-diagnostics.cleanup',
+  'delete-idempotency':'', 'graph-cancel-idempotency':'', 'graph-cursor':'',
+  'graph-scope-id':'', 'graph-invocation-ref':'', 'artifact-id':''
+};
+const choices = ['publication-classification', 'publication-retention-class', 'graph-kind'];
+function seed() {
+  element('connection').value = 'first';
+  element('maximum-bytes').value = '4096';
+  element('maximum-duration').value = '30';
+  for (const [id, value] of Object.entries(fields)) {
+    element(id).defaultValue = value;
+    element(id).value = 'previous-' + id;
+  }
+  for (const id of choices) element(id).selectedIndex = 1;
+}
+function checkReset(boundary) {
+  for (const [id, value] of Object.entries(fields)) assert.equal(element(id).value, value, boundary+' '+id);
+  for (const id of choices) assert.equal(element(id).selectedIndex, 0, boundary+' '+id);
+  assert.equal(element('maximum-bytes').value, '4096');
+  assert.equal(element('maximum-duration').value, '30');
+}
+(async () => {
+  seed();
+  element('view').change();
+  assert.equal(element('publication-file-name').value, 'previous-publication-file-name');
+  ui.render('revoke', {isSuccess:false});
+  assert.equal(element('publication-subject-ids').value, 'previous-publication-subject-ids');
+  element('connection').value = 'second';
+  element('connection').change();
+  assert.equal(element('connection').value, 'second');
+  checkReset('switch');
+  for (const action of ['revoke', 'connections']) {
+    seed();
+    ui.render(action, {isSuccess:true, connections:[]});
+    checkReset(action);
+  }
+  for (const action of ['start', 'status', 'connections']) {
+    seed();
+    await ui.run(action);
+    checkReset('offline '+action);
+  }
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        app = Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js"
+        result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
+
     def test_browse_page_lifetime(self):
         script = r"""
 const assert = require('node:assert/strict');
@@ -1130,6 +1203,7 @@ const elements = new Map();
 function element(id) {
   if (!elements.has(id)) elements.set(id, {
     value: '', textContent: '', hidden: false, disabled: false, dataset: {},
+    defaultValue: id === 'access-purpose' ? 'drive-diagnostics.inspect' : '',
     addEventListener(name, callback) { this[name] = callback; },
     replaceChildren() { this.value = ''; }, removeAttribute(name) { delete this[name]; }
   });

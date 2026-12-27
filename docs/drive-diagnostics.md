@@ -44,6 +44,10 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    with the same connection, location, page size and browse mode. The tester rejects repeated
    cursors and tracks at most 128 distinct continuation tokens per listing. Refreshing the
    connections clears the page and ticket bindings, even if you select the same account again.
+   Switching connections, refreshing the list, starting or checking sign-in, and successful
+   revocation also reset the file name, subject IDs, purposes, retention settings, output path,
+   and action keys to their page defaults. Byte and time limits stay as entered. Browsing a
+   different location on the same connection keeps the publication draft.
    The legacy folder/file routes remain available for comparison.
 5. Select one ISO/DICOM candidate and explicitly acquire it through the retained-source operation,
    then inspect, verify, materialize, tombstone, or permanently delete the returned opaque artifact

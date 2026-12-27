@@ -63,7 +63,25 @@ function clearFiles({resetBrowse = true, clearArtifact = false} = {}) {
     clearGraphPages();
   }
 }
+function resetConnectionDrafts() {
+  // Restore the page defaults only at an account boundary. A location change
+  // keeps the draft, and switching accounts must never widen the read limits.
+  for (const id of [
+    "publication-file-name", "publication-role", "publication-subject-ids",
+    "publication-allowed-purposes", "publication-consent-purposes",
+    "publication-retention-policy", "publication-idempotency", "access-purpose",
+    "relative-output-path", "release-idempotency", "delete-purpose",
+    "delete-idempotency", "graph-cancel-idempotency"
+  ]) {
+    const field = byId(id);
+    field.value = field.defaultValue;
+  }
+  for (const id of ["publication-kind", "publication-classification", "publication-retention-class", "graph-kind"]) {
+    byId(id).selectedIndex = 0;
+  }
+}
 function resetFolders({clearResult: resetResult = false} = {}) {
+  resetConnectionDrafts();
   byId("folder").replaceChildren(new Option("Load folders for this connection", ""));
   folderRecords = new Map();
   clearFiles({clearArtifact: true});
@@ -770,7 +788,7 @@ function runRetained(action, extra = {}) {
 document.querySelectorAll("[data-action]").forEach(button => button.addEventListener("click", () => run(button.dataset.action)));
 byId("connection").addEventListener("change", () => {
   resetFolders({clearResult: true});
-  byId("connection-hint").textContent = "Changing the connection clears the current folder and file selection.";
+  byId("connection-hint").textContent = "Changing the connection clears the selection, file details, and action settings.";
 });
 function invalidatePendingRead() {
   forgetRecovery();
