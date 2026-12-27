@@ -55,8 +55,13 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    successful browse for that connection returned the matching handle and location type.
    Each folder or shared drive in the page must have a `collectionId` and an explicit
    `kind` of `folder` or `shared_drive`. One malformed row invalidates the page and its
-   cursor. A legacy folder list alone cannot supply a browse handle. Engine checks
-   that the selection is still valid and that the account still has access.
+   cursor. A legacy folder list alone cannot supply a browse handle.
+   Files may have the same display name. Select by the handle returned for that file.
+   The tester rejects a page if a file handle refers to two rows, also identifies a
+   folder, or conflicts with another selection field on the file. A plain provider
+   file ID can describe a row but cannot authorize a download. Direct acquisition
+   and graph preparation both require one selection from the current connection.
+   Engine checks that the selection is still valid and that the account still has access.
    **Back one level** opens the first page of the previous location with a fresh
    metadata request, including after a graph browse. It follows the route you took
    through shortcuts. It never replays a graph or a page cursor. Submit any prepared

@@ -28,7 +28,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 
 _MAX_RESPONSE_BYTES = 1024 * 1024
@@ -923,6 +923,12 @@ class DriveClient:
         """Normalize published DTOs before their safe consumer projection."""
         normalized = dict(result)
         status = result.get("httpStatus")
+        if (action == "assets" or action == "browse" and status is None) and result.get("isSuccess") is True:
+            # Flat compatibility responses can carry explicit selectors too.
+            # Check aliases before projection drops non-scalar fields.
+            if not all(_valid_file_rows(result.get(key, []), require_identity=False)
+                       for key in ("assets", "items")):
+                return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
         if action in {"collections", "assets"} and result.get("isSuccess") is True:
             # Legacy items can also supply selection references. Reject an
             # inconsistent page before projection can discard its provenance.
@@ -1458,14 +1464,12 @@ class DriveClient:
         if action == "revoke":
             return {"connectionId": connection_id}
         if action == "acquire":
-            selection_ref = payload.get("selectionRef") or payload.get("opaqueSelectionRef")
-            # Keep the legacy fixture alias input-compatible, but never emit
-            # the provider-facing asset id on the canonical wire contract.
-            if selection_ref is None:
-                selection_ref = payload.get("assetId")
-            if not isinstance(selection_ref, str) or selection_ref not in (
-                self._selection_refs.get(connection_id, set()) | self._asset_ids.get(connection_id, set())
-            ):
+            # Request aliases must all name one observed selector. A provider
+            # asset ID seen in a listing grants no acquisition authority.
+            aliases = [payload[key] for key in ("selectionRef", "opaqueSelectionRef", "assetId") if key in payload]
+            selection_ref = aliases[0] if aliases else None
+            if (not isinstance(selection_ref, str) or any(ref != selection_ref for ref in aliases)
+                    or selection_ref not in self._selection_refs.get(connection_id, set())):
                 raise DriveClientError("unknown_asset_reference" if payload.get("assetId") is not None else "unknown_selection_reference")
             maximum_bytes = payload.get("maximumBytes")
             if maximum_bytes is None:
@@ -2700,11 +2704,8 @@ class DriveClient:
                 if isinstance(selection, str):
                     selections.add(selection)
                 elif allow_cloud_selection_asset_id and isinstance(ref, str) and _valid_cloud_selection_ref(ref):
-                    # The graph browse projection intentionally exposes only
-                    # the opaque cloud-selection assetId. Treating that
-                    # Engine-issued handle as a selection ref is safe only for
-                    # this successful, connection-bound graph response; do
-                    # not infer it from ordinary provider browse records.
+                    # Only direct and graph browse project an Engine selection
+                    # in assetId. Legacy asset lists carry provider IDs here.
                     selections.add(ref)
 
     def _bind_source(self, artifact_id: str, receipt: _SourceReceipt,
@@ -2932,6 +2933,33 @@ def _valid_browse_collection(row: Mapping[str, Any]) -> bool:
             and (drive is None or isinstance(drive, str) and 0 < len(drive) <= 4096 and drive == drive.strip()))
 
 
+def _valid_file_rows(rows: Any, *, require_identity: bool, folder_ids: Iterable[str] = ()) -> bool:
+    """Reject ambiguous handles before exposing any row or advancing the cursor."""
+    if not isinstance(rows, list):
+        return False
+    seen = set(folder_ids)
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return False
+        refs = [row[key] for key in ("selectionRef", "opaqueSelectionRef", "assetId") if key in row]
+        if not refs and require_identity:
+            return False
+        for ref in refs:
+            if (not isinstance(ref, str) or not 0 < len(ref) <= 4096 or ref != ref.strip()
+                    or not ref.isprintable() or ref in seen
+                    or ref.startswith("cloud-selection:") and not _valid_cloud_selection_ref(ref)):
+                return False
+        # A plain assetId may be metadata alongside an independent selector.
+        # An Engine cloud-selection ID is itself a selector and must agree.
+        explicit = row.get("selectionRef", row.get("opaqueSelectionRef"))
+        if explicit is not None and (row.get("opaqueSelectionRef", explicit) != explicit
+                                     or row.get("assetId", "").startswith("cloud-selection:")
+                                     and row["assetId"] != explicit):
+            return False
+        seen.update(refs)
+    return True
+
+
 def _bound_browse_page(envelope: Mapping[str, Any], connection_id: Any) -> bool:
     """Accept the whole page or none of it. Dropped rows would make a cursor ambiguous."""
     if (not isinstance(connection_id, str) or envelope.get("connectionId") != connection_id
@@ -2950,7 +2978,9 @@ def _bound_browse_page(envelope: Mapping[str, Any], connection_id: Any) -> bool:
     return (isinstance(page.get("collections"), list) and isinstance(page.get("assets"), list)
             and all(_matches_browse_owner(row, connection_id) and _valid_browse_collection(row)
                     for row in page["collections"])
-            and all(_matches_browse_owner(row, connection_id) for row in page["assets"]))
+            and all(_matches_browse_owner(row, connection_id) for row in page["assets"])
+            and _valid_file_rows(page["assets"], require_identity=True,
+                                 folder_ids=(row["collectionId"] for row in page["collections"])))
 
 
 def _bound_publication(record: Mapping[str, Any], request: Mapping[str, Any], tenant_id: str | None) -> bool:

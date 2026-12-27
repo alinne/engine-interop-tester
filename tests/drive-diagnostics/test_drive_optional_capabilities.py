@@ -483,6 +483,88 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                                     c.execute(action, {**owner, "locationKind": "folder", "locationRef": handle})
                         send.assert_not_called()
 
+    def _file_selection_page(self, client, graph, rows):
+        owner = {"connectionId": "conn-1"}
+        ticket = {"invocationRef": "a" * 64, "scopeId": "scope", "rootJobId": "job",
+                  "graphHash": "c" * 64, "httpStatus": 200}
+        page = {"isSuccess": True, "continuationToken": "next", "assets": rows,
+                "collections": [{"collectionId": "cloud-selection:folder", "kind": "folder"}]}
+        envelope = {**owner, "isSuccess": True, "result": page}
+        replies = ([{**ticket, "expiresUtc": "2026-11-19T20:00:00Z"},
+                    {**ticket, "status": "Completed", "output": envelope}]
+                   if graph else [{**envelope, "httpStatus": 200}])
+        with mock.patch.object(client, "_request", side_effect=replies):
+            if graph:
+                client.execute("graphPrepareBrowse", owner)
+                return client.execute("graphSubmitBrowse", {"graphKind": "browse"})
+            return client.execute("browse", owner)
+
+    def test_file_selection_rejects_whole_ambiguous_page_before_installing_cursor_or_handles(self):
+        sibling = {"assetId": "cloud-selection:first", "displayName": "same.dcm"}
+        cases = [
+            {}, {"assetId": " "}, {"assetId": "cloud-selection:"}, {"assetId": "x" * 4097},
+            {"assetId": "cloud-selection:second", "selectionRef": "cloud-selection:first"},
+            {"assetId": "cloud-selection:second", "opaqueSelectionRef": "other"},
+            {"selectionRef": "first", "opaqueSelectionRef": "second"},
+            {"selectionRef": "first", "opaqueSelectionRef": None},
+            {"selectionRef": " first"}, {"selectionRef": "a\nb"}, {"selectionRef": ["first"]},
+            {"assetId": "cloud-selection:first"}, {"opaqueSelectionRef": "cloud-selection:first"},
+            {"assetId": "cloud-selection:folder"}, {"selectionRef": "cloud-selection:folder"},
+        ]
+        for graph in (False, True):
+            for index, row in enumerate(cases):
+                with self.subTest(graph=graph, case=index):
+                    c = DriveClient(self.client.config, self.contracts.name)
+                    c._connection_ids = {"conn-1"}
+                    result = self._file_selection_page(c, graph, [sibling, row])
+                    self.assertFalse(result["isSuccess"])
+                    self.assertNotIn("continuationToken", result)
+                    self.assertNotIn("assets", result)
+                    self.assertFalse(c._browse_chain or c._browse_locations or c._collection_ids
+                                     or c._asset_ids or c._selection_refs)
+
+    def test_file_selection_requires_one_observed_handle_even_when_aliases_are_supplied(self):
+        first, second = "cloud-selection:first", "cloud-selection:second"
+        rows = [{"assetId": first, "selectionRef": first, "displayName": "same.dcm"},
+                {"assetId": second, "displayName": "same.dcm"},
+                {"assetId": "metadata-only", "displayName": "another.dcm"},
+                {"assetId": "legacy-file", "opaqueSelectionRef": "opaque-file"}]
+        for graph in (False, True):
+            c = DriveClient(self.client.config, self.contracts.name)
+            c._connection_ids = {"conn-1"}
+            self.assertTrue(self._file_selection_page(c, graph, rows)["isSuccess"])
+            request = self._acquisition()
+            del request["selectionRef"]
+            for action in ("acquire", "graphPrepareAcquire"):
+                for ref in (first, second, "opaque-file"):
+                    body = c._bound_body(action, {**request, "selectionRef": ref, "opaqueSelectionRef": ref})
+                    self.assertEqual(ref, body["selectionRef"])
+                    self.assertNotIn("assetId", body)
+                for fields in ({"assetId": "metadata-only"}, {"selectionRef": "legacy-file"},
+                               {"opaqueSelectionRef": "metadata-only"}, {"selectionRef": first, "assetId": second},
+                               {"selectionRef": first, "opaqueSelectionRef": second},
+                               {"selectionRef": "", "opaqueSelectionRef": first},
+                               {"selectionRef": first, "opaqueSelectionRef": None}):
+                    with self.subTest(graph=graph, action=action, fields=fields), mock.patch.object(
+                            c, "_request", return_value={"isSuccess": False}) as send:
+                        with self.assertRaisesRegex(DriveClientError, "unknown_(asset|selection)_reference"):
+                            c.execute(action, {**request, **fields})
+                        send.assert_not_called()
+
+    def test_file_selection_legacy_list_cannot_promote_provider_ids_or_conflicting_aliases(self):
+        c = self.client
+        c._collection_ids["conn-1"] = {"folder"}
+        for key in ("assets", "items"):
+            for row in ({"assetId": "legacy"}, {"selectionRef": "a", "opaqueSelectionRef": "b"}):
+                with self.subTest(key=key, row=row):
+                    reply = {"httpStatus": 200, "isSuccess": True, key: [row]}
+                    with mock.patch.object(c, "_request", return_value=reply):
+                        result = c.execute("assets", {"connectionId": "conn-1", "collectionRef": "folder"})
+                    self.assertEqual("assetId" in row, result["isSuccess"])
+                    self.assertFalse(c._selection_refs.get("conn-1"))
+                    with self.assertRaisesRegex(DriveClientError, "unknown_selection_reference"):
+                        c._bound_body("acquire", {**self._acquisition(), "selectionRef": "legacy"})
+
     def test_direct_and_graph_browse_refuse_foreign_pages_before_saving_refs(self):
         for via_graph in (False, True):
             for scenario in ("outer", "missing", "asset", "folder", "provider", "failed", "inner", "long-token",
