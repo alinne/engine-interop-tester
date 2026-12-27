@@ -487,11 +487,12 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
     }
     if (success) {
       recordFolder(graphBrowse ? browseContext : payload);
-    } else if (retryToken || (payload === folderTrail.at(-2)?.location
-        && data.reasonCodes?.includes("diagnostic_transport_failed"))) {
-      // The failed request produced no listing. A retry must target the same parent.
+    } else if (payload === folderTrail.at(-2)?.location
+        && data.reasonCodes?.includes("diagnostic_transport_failed")) {
+      // Back changes the intended location. Retain the parent for a fresh retry.
       showFolderPath("");
-    } else {
+    } else if (!retryToken) {
+      // A retryable continuation still belongs to the displayed folder.
       clearFolderTrail();
     }
     const collections = success ? data.collections || [] : [];
@@ -586,9 +587,11 @@ function renderAssets(assets) {
         ? "Google Workspace-native files cannot be downloaded as binary content."
         : "Engine reports that this file is not downloadable.";
       choose.addEventListener("change", () => {
-        if (selected !== asset && retainedArtifact) {
+        if (selected === asset) return;
+        // A download may already own a ticket before it returns any artifact.
+        invalidatePendingRead();
+        if (retainedArtifact) {
           // Selecting another row must not leave the last file's ISO actions armed.
-          invalidatePendingRead();
           retainedArtifact = null;
           retainedArtifactDetails = null;
           byId("artifact-id").value = "";
@@ -670,7 +673,7 @@ async function checkCleanup() {
     readCancel.disabled = false;
   }
 }
-readCancel.addEventListener("click", () => cleanupPending ? checkCleanup() : stopRead ? stopRead() : checkStoppedRead?.());
+readCancel.addEventListener("click", () => cleanupPending ? checkCleanup() : stopRead ? stopRead() : checkStoppedRead?.resume());
 
 async function readAction(action, payload) {
   const response = await fetch("/action", {
@@ -775,12 +778,15 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
     if (isCurrent()) {
       // Only this closure holds the original local ticket. Never recreate a
       // read just because the response was lost.
-      checkStoppedRead = () => {
-        if (acquiring && intent !== JSON.stringify(graphAcquirePayload())) {
-          clearResult("The selection or settings changed. Check the original artifact in Engine before retrying.");
-          return requireCleanup();
+      checkStoppedRead = {
+        action,
+        resume() {
+          if (acquiring && intent !== JSON.stringify(graphAcquirePayload())) {
+            clearResult("The selection or settings changed. Check the original artifact in Engine before retrying.");
+            return requireCleanup();
+          }
+          return run(action, payload, {ticket, previous, expected, requested});
         }
-        return run(action, payload, {ticket, previous, expected, requested});
       };
     }
     return {action, isSuccess:false, reasonCodes:["verified_read_closure_unconfirmed"]};
@@ -1078,12 +1084,19 @@ byId("connection").addEventListener("change", () => {
   syncPendingGraphCancelButton();
 });
 function invalidatePendingRead() {
+  if (checkStoppedRead) clearResult("The request changed. Check the original artifact in Engine before retrying.");
   forgetRecovery();
   if (!isTicketedRead(activeRequest?.action)) return;
   activeRequest = null;
   clearResult();
   stopRead?.();
 }
+// Editing then restoring a field cannot reattach a discarded download ticket.
+document.querySelectorAll('#maximum-bytes, #maximum-duration, [id^="publication-"]').forEach(field => {
+  field.addEventListener("input", () => {
+    if (activeRequest?.action === "acquire" || checkStoppedRead?.action === "acquire") invalidatePendingRead();
+  });
+});
 byId("access-purpose").addEventListener("input", invalidatePendingRead);
 byId("artifact-id").addEventListener("input", () => {
   invalidatePendingRead();

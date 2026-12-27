@@ -69,6 +69,8 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    earlier entries fall off. **Browse selected view** returns to the root. Changing
    accounts or views clears the path, as does a refusal from Engine. If a network
    interruption prevents the return, choose **Back one level** again to retry.
+   If the next page fails to load over the network, the folder path stays visible.
+   Retry the same page with **Load next page**. A refused or expired cursor ends that listing.
    Switching connections, refreshing the list, starting or checking sign-in, and successful
    revocation also reset the file name, subject IDs, purposes, retention settings, output path,
    and action keys to their page defaults. Byte and time limits stay as entered. Browsing a
@@ -510,8 +512,10 @@ add no Engine endpoint or compliance event.
   A successful receipt exposes the matching artifact ID, SHA-256 and byte count. The exact
   publication revision stays in the bridge. A lost poll can only repeat a status check.
   **Check wait status** uses the original local ticket. Changing the selection or settings
-  discards recovery. If the terminal reply was lost, use **Check cleanup** to check the worker
-  and inspect the original artifact in Engine. The tester never resubmits the acquisition.
+  discards recovery, even if you restore the same file or settings. A late reply cannot
+  bind the old download to the new selection. If the terminal reply was lost, use
+  **Check cleanup** to check the worker and inspect the original artifact in Engine.
+  The tester never resubmits the acquisition.
 - `verifiedReadBegin` takes a connection and one retained reference. After a reload, an explicitly
   entered artifact ID can use an empty connection field. Its inspection alone cannot establish
   which acquisition produced it.
