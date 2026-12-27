@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 import importlib.util
 import json
 from pathlib import Path
@@ -44,7 +45,9 @@ OPTIONAL_CONTRACTS = {
 def observation_cursor(scope_id: str, *, tenant_id: str = "tenant", job_id: str = "job-1", after_sequence: int = 0) -> dict:
     return {
         "contractVersion": 1,
-        "scope": {"tenantId": tenant_id, "scopeId": scope_id},
+        "scope": {"contractVersion": 1, "tenantId": tenant_id, "scopeId": scope_id,
+                  "graphFingerprint": "a" * 64, "rootJob": {"jobId": job_id},
+                  "correlationId": "correlation-1", "graphSpecId": "graph-1"},
         "jobCursors": [{"schemaVersion": 1, "job": {"jobId": job_id}, "afterSequence": after_sequence}],
     }
 
@@ -63,7 +66,7 @@ def observation_projection(scope_id: str, *, tenant_id: str = "tenant", job_id: 
         "advisoryOnly": True,
         "jobs": [{
             "contractVersion": 1,
-            "job": {"jobId": job_id},
+            "job": {"jobId": job_id}, "rootJob": {"jobId": job_id}, "sequence": 0,
             "currentState": state,
             "artifacts": list(artifacts or []),
         }],
@@ -413,8 +416,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 c = DriveClient(self.client.config, self.contracts.name)
                 c._connection_ids = {"conn-1"}
                 c._selection_refs["conn-1"] = {"selection-1"}
-                ticket = {"invocationRef": "a" * 64, "scopeId": "scope", "rootJobId": "job",
-                          "graphHash": "c" * 64, "httpStatus": 200}
+                ticket = {"invocationRef": "a" * 64, "scopeId": "scope", "rootJobId": "job-1",
+                          "graphHash": "a" * 64, "httpStatus": 200}
                 with mock.patch.object(c, "_request", return_value={**ticket, "expiresUtc": "2026-11-19T20:00:00Z"}):
                     c.execute("graphPrepareAcquire", self._acquisition())
                 binding = c._graph_bindings["acquire"]
@@ -442,8 +445,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                                 "contentHash": "d" * 64, "hashAlgorithm": "sha256", "byteSize": 4096}
                     projection = observation_projection("scope", state="succeeded", artifacts=[artifact])
                     cursor = observation_cursor("scope")
-                    reply = {"httpStatus": 200, "invocationRef": ticket["invocationRef"], "status": {
-                        "status": "Completed", "projection": projection, "nextCursor": cursor}}
+                    reply = {"contractVersion": 1, "httpStatus": 200, "invocationRef": ticket["invocationRef"], "status": {
+                        "contractVersion": 1, "status": "Completed", "projection": projection, "nextCursor": cursor}}
                     if scenario == "different":
                         artifact["artifactId"] = "other"
                     elif scenario == "many":
@@ -461,6 +464,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                             job = {"jobId": f"job-{n}"}
                             cursor["jobCursors"].append({"schemaVersion": 1, "job": job, "afterSequence": 1})
                             projection["jobs"].append({"contractVersion": 1, "job": job, "artifacts": [],
+                                                       "rootJob": {"jobId": "job-1"}, "sequence": 1,
                                                        "currentState": "failed" if n == 257 else "succeeded"})
                     elif scenario == "contradiction":
                         reply["isSuccess"] = False
@@ -499,13 +503,14 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                     job = {"jobId": f"job-{n}"}
                     cursor["jobCursors"].append({"schemaVersion": 1, "job": job, "afterSequence": 1})
                     projection["jobs"].append({"contractVersion": 1, "job": job, "artifacts": [],
+                                                       "rootJob": {"jobId": "job-1"}, "sequence": 1,
                                                "currentState": "running" if n == 257 else "succeeded"})
                 body = {"graphKind": "browse", "graphScopeId": "scope", "graphInvocationRef": "a" * 64}
-                snapshot = {"projection": projection, "nextCursor": cursor}
+                snapshot = {"contractVersion": 1, "projection": projection, "nextCursor": cursor}
                 if via_watch:
                     body["graphCursor"] = cursor
                     snapshot.update(cursor=cursor, changedJobs=[])
-                response = {"invocationRef": "a" * 64, "httpStatus": 200,
+                response = {"contractVersion": 1, "invocationRef": "a" * 64, "httpStatus": 200,
                             "watch" if via_watch else "status": snapshot}
                 with mock.patch.object(c, "_request", return_value=response):
                     result = c.execute("graphWatch" if via_watch else "graphStatus", body)
@@ -518,7 +523,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         c._connection_ids = {"conn-1"}
         c._selection_refs["conn-1"] = {"selection-1"}
         ticket = {"invocationRef": "a" * 64, "scopeId": "scope", "rootJobId": "job-1",
-                  "graphHash": "c" * 64, "httpStatus": 200, "expiresUtc": "2026-11-19T20:00:00Z"}
+                  "graphHash": "a" * 64, "httpStatus": 200, "expiresUtc": "2026-11-19T20:00:00Z"}
         with mock.patch.object(c, "_request", return_value=ticket):
             c.execute("graphPrepareAcquire", self._acquisition())
         binding = c._graph_bindings["acquire"]
@@ -526,8 +531,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         artifact = {"artifactId": "artifact-1", "payloadSchemaId": "external-media.retained-handle.v1",
                     "contentHash": "d" * 64, "hashAlgorithm": "sha256", "byteSize": 4096}
         projection = observation_projection("scope", state="succeeded", artifacts=[artifact])
-        reply = {"httpStatus": 200, "invocationRef": ticket["invocationRef"], "status": {
-            "status": "Completed", "projection": projection, "nextCursor": observation_cursor("scope")}}
+        reply = {"contractVersion": 1, "httpStatus": 200, "invocationRef": ticket["invocationRef"], "status": {
+            "contractVersion": 1, "status": "Completed", "projection": projection, "nextCursor": observation_cursor("scope")}}
         with mock.patch.object(c, "_request", return_value=reply):
             result = c.execute("graphStatus", {"graphKind": "acquire"})
             self.assertTrue(result["isSuccess"])
@@ -945,7 +950,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         client._connection_ids = {"conn-1"}
         client._selection_refs["conn-1"] = {"selection-1"}
         ticket = {"httpStatus": 200, "invocationRef": symbol * 64, "scopeId": "scope-status",
-                  "rootJobId": "job-acquire", "graphHash": "b" * 64}
+                  "rootJobId": "job-1", "graphHash": "a" * 64}
         prepare = {**ticket, "expiresUtc": "2026-11-19T20:00:00Z"}
         submit = {**ticket, "status": "Completed", "output": {"artifactId": "artifact-1"}}
         with mock.patch.object(client, "_request", side_effect=[prepare, submit]):
@@ -962,10 +967,10 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 label = "Running" if scenario == "running" else "Failed"
                 if scenario == "cancelled":
                     state, label = "cancelled", "Cancelled"
-                status = {"status": label, "nextCursor": observation_cursor("scope-status"),
+                status = {"contractVersion": 1, "status": label, "nextCursor": observation_cursor("scope-status"),
                           "projection": observation_projection("scope-status", state=state, artifacts=[])}
                 invocation = "7" * 64 if scenario == "wrong-ticket" else "6" * 64
-                with mock.patch.object(c, "_request", return_value={"httpStatus": 200, "status": status,
+                with mock.patch.object(c, "_request", return_value={"contractVersion": 1, "httpStatus": 200, "status": status,
                                                                    "invocationRef": invocation}):
                     result = c.execute("graphStatus", {"graphKind": "acquire"})
                 self.assertEqual(scenario == "running", result["isSuccess"])
@@ -1008,7 +1013,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         c._connection_ids = {"conn-1"}
         c._selection_refs["conn-1"] = {"selection-1"}
         ticket = {"httpStatus": 200, "invocationRef": "6" * 64, "scopeId": "scope-status",
-                  "rootJobId": "job-acquire", "graphHash": "b" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
+                  "rootJobId": "job-1", "graphHash": "a" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
         with mock.patch.object(c, "_request", side_effect=[ticket, DriveClientError("engine_unreachable")]):
             self.assertTrue(c.execute("graphPrepareAcquire", self._acquisition())["isSuccess"])
             with self.assertRaisesRegex(DriveClientError, "engine_unreachable"):
@@ -1026,9 +1031,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         source = self._inspection()
         handle = {"payloadSchemaId": "external-media.retained-handle.v1", "artifactId": "artifact-1",
                   "hashAlgorithm": "sha256", "contentHash": source["contentSha256"], "byteSize": 13}
-        status = {"status": "Completed", "nextCursor": observation_cursor("scope-status"),
+        status = {"contractVersion": 1, "status": "Completed", "nextCursor": observation_cursor("scope-status"),
                   "projection": observation_projection("scope-status", state="succeeded", artifacts=[handle])}
-        with mock.patch.object(c, "_request", return_value={"httpStatus": 200, "status": status,
+        with mock.patch.object(c, "_request", return_value={"contractVersion": 1, "httpStatus": 200, "status": status,
                                                            "invocationRef": "6" * 64}):
             self.assertTrue(c.execute("graphStatus", {"graphKind": "acquire"})["isSuccess"])
         self.assertTrue(c._graph_bindings["acquire"]["statusTerminal"])
@@ -1095,9 +1100,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         handle = {"payloadSchemaId": "external-media.retained-handle.v1", "artifactId": "artifact-1",
                   "hashAlgorithm": "sha256", "contentHash": digest or self._inspection()["contentSha256"],
                   "byteSize": 13}
-        status = {"status": "Completed", "nextCursor": observation_cursor("scope-status"),
+        status = {"contractVersion": 1, "status": "Completed", "nextCursor": observation_cursor("scope-status"),
                   "projection": observation_projection("scope-status", state="succeeded", artifacts=[handle])}
-        with mock.patch.object(c, "_request", return_value={"httpStatus": 200, "invocationRef": invocation,
+        with mock.patch.object(c, "_request", return_value={"contractVersion": 1, "httpStatus": 200, "invocationRef": invocation,
                                                            "status": status}):
             return c.execute("graphStatus", {"graphKind": "acquire"})
 
@@ -1269,10 +1274,11 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                     job["currentState"] = "failed"
                     other = {"jobId": "job-2"}
                     projection["jobs"].append({"contractVersion": 1, "job": other,
+                                               "rootJob": {"jobId": "job-1"}, "sequence": 1,
                                                "currentState": "running", "artifacts": []})
                     following["jobCursors"].append({"schemaVersion": 1, "job": other, "afterSequence": 1})
-                response = {"httpStatus": 200, "invocationRef": "a" * 64}
-                snapshot = {"projection": projection, "nextCursor": following}
+                response = {"contractVersion": 1, "httpStatus": 200, "invocationRef": "a" * 64}
+                snapshot = {"contractVersion": 1, "projection": projection, "nextCursor": following}
                 if scenario == "empty-watch":
                     response["watch"] = {**snapshot, "cursor": original, "changedJobs": [{"jobId": "job-1"}]}
                     action = "graphWatch"
@@ -1588,16 +1594,16 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         second_invocation = "b" * 64
         first_prepare = {
             "isSuccess": True, "invocationRef": first_invocation, "scopeId": "scope-old",
-            "rootJobId": "job-old", "graphHash": "c" * 64, "expiresUtc": "2026-11-19T20:00:00Z",
+            "rootJobId": "job-1", "graphHash": "a" * 64, "expiresUtc": "2026-11-19T20:00:00Z",
         }
         first_submit = {
             "isSuccess": True, "invocationRef": first_invocation, "scopeId": "scope-old",
-            "rootJobId": "job-old", "graphHash": "c" * 64, "status": "Running",
+            "rootJobId": "job-1", "graphHash": "a" * 64, "status": "Running",
         }
         first_terminal = {
-            "isSuccess": True, "invocationRef": first_invocation,
+            "contractVersion": 1, "httpStatus": 200, "isSuccess": True, "invocationRef": first_invocation,
             "status": {
-                "status": "Failed",
+                "contractVersion": 1, "status": "Failed",
                 "projection": observation_projection("scope-old", state="failed"),
                 "nextCursor": observation_cursor("scope-old"),
             },
@@ -1736,8 +1742,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
     def test_graph_status_accepts_explicit_opaque_handle_after_restart_without_resubmit(self):
         invocation = "a" * 64
         cursor = observation_cursor("scope-recovered")
-        response = {"httpStatus": 200, "invocationRef": invocation,
-                    "status": {"status": "Running",
+        response = {"contractVersion": 1, "httpStatus": 200, "invocationRef": invocation,
+                    "status": {"contractVersion": 1, "status": "Running",
                                "projection": observation_projection("scope-recovered"),
                                "nextCursor": cursor}}
         recovered = DriveClient(self.client.config, self.contracts.name)
@@ -1753,8 +1759,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
     def test_graph_watch_sends_canonical_cursor_bound_to_recovered_scope(self):
         invocation = "b" * 64
         cursor = observation_cursor("scope-watch")
-        response = {"httpStatus": 200, "invocationRef": invocation,
-                    "watch": {"cursor": cursor, "changedJobs": [],
+        response = {"contractVersion": 1, "httpStatus": 200, "invocationRef": invocation,
+                    "watch": {"contractVersion": 1, "cursor": cursor, "changedJobs": [],
                               "projection": observation_projection("scope-watch"),
                               "nextCursor": cursor}}
         recovered = DriveClient(self.client.config, self.contracts.name)
@@ -1788,9 +1794,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         malformed_projection = observation_projection("scope-watch")
         malformed_projection.pop("contractVersion")
         response = {
-            "httpStatus": 200, "invocationRef": invocation,
+            "contractVersion": 1, "httpStatus": 200, "invocationRef": invocation,
             "watch": {
-                "cursor": original,
+                "contractVersion": 1, "cursor": original,
                 "changedJobs": [],
                 "projection": malformed_projection,
                 "nextCursor": original,
@@ -1810,9 +1816,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             "submitted": True, "statusTerminal": False, "cursor": cursor,
         }
         response = {
-            "httpStatus": 200, "invocationRef": "f" * 64,
+            "contractVersion": 1, "httpStatus": 200, "invocationRef": "f" * 64,
             "watch": {
-                "cursor": cursor, "changedJobs": [],
+                "contractVersion": 1, "cursor": cursor, "changedJobs": [],
                 "projection": observation_projection("scope-watch"), "nextCursor": cursor,
             },
         }
@@ -1840,6 +1846,173 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         self.assertFalse(result["isSuccess"])
         self.assertEqual(["engine_response_invalid"], result["reasonCodes"])
 
+    def _pending_watch(self, sequence=4):
+        client = DriveClient(self.client.config, self.contracts.name)
+        client._connection_ids = {"conn-1"}
+        invocation = "e" * 64
+        start = observation_cursor("scope-watch", after_sequence=sequence)
+        handle = {"artifactId": "artifact-1", "hashAlgorithm": "sha256", "contentHash": "d" * 64,
+                  "byteSize": 12, "payloadSchemaId": "external-media.retained-handle.v1"}
+        projection = observation_projection("scope-watch", state="succeeded", artifacts=[handle])
+        job = {"jobId": "job-1", "schemaVersion": 1, "jobKind": "external-media", "jobRevision": "1"}
+        start["scope"].update(contractVersion=1, graphSpecId="graph-1", correlationId="correlation-1",
+                              graphFingerprint="a" * 64, rootJob=deepcopy(job))
+        start["jobCursors"][0]["job"] = deepcopy(job)
+        projection["jobs"][0].update(job=deepcopy(job), rootJob=deepcopy(job), sequence=sequence)
+        client._graph_bindings["acquire"] = {
+            "scopeId": "scope-watch", "invocationRef": invocation, "connectionId": "conn-1",
+            "rootJobId": "job-1", "graphHash": "A" * 64, "submitted": True, "statusTerminal": False,
+            "cursor": deepcopy(start), "requestBody": {"artifactId": "artifact-1", "maximumBytes": 4096},
+        }
+        client._pending_receipts["artifact-1"] = ("conn-1", invocation)
+        response = {"httpStatus": 200, "contractVersion": 1, "invocationRef": invocation, "watch": {
+            "contractVersion": 1, "cursor": start, "nextCursor": deepcopy(start),
+            "changedJobs": [], "projection": projection}}
+        return client, response
+
+    def test_graph_watch_refuses_substituted_or_malformed_terminal_observation(self):
+        for case in ("substitution", "projection-job", "changed-identity", "version", "scope-version",
+                     "cursor-version", "row-version", "projection-version", "job-version",
+                     "max-overflow", "scope-correlation", "scope-spec", "scope-hash", "row-root",
+                     "future-sequence", "failed-transport", "failed-response", "omitted-root",
+                     "no-envelope-version", "no-watch-version", "response-alias", "missing-transport"):
+            with self.subTest(case=case):
+                c, response = self._pending_watch()
+                before = deepcopy(c._graph_bindings)
+                watch = response["watch"]
+                projection = watch["projection"]
+                row = projection["jobs"][0]
+                nxt = watch["nextCursor"]["jobCursors"][0]
+                if case == "substitution":
+                    watch["cursor"]["jobCursors"][0]["afterSequence"] = nxt["afterSequence"] = 11
+                elif case == "projection-job":
+                    row["job"]["jobKind"] = "another"
+                elif case == "changed-identity":
+                    row["job"]["jobKind"] = nxt["job"]["jobKind"] = "another"
+                elif case == "version":
+                    response["contractVersion"] = True
+                elif case == "scope-version":
+                    for cursor in (watch["cursor"], watch["nextCursor"]):
+                        cursor["scope"]["contractVersion"] = True
+                elif case == "cursor-version":
+                    watch["cursor"]["contractVersion"] = True
+                elif case == "row-version":
+                    nxt["schemaVersion"] = 1.0
+                elif case == "projection-version":
+                    projection["contractVersion"] = 1.0
+                elif case == "job-version":
+                    row["contractVersion"] = True
+                elif case == "max-overflow":
+                    nxt["afterSequence"] = 1 << 63
+                    watch["changedJobs"] = [deepcopy(nxt["job"])]
+                elif case == "scope-correlation":
+                    projection["correlationId"] = "other"
+                elif case == "scope-spec":
+                    projection["graphSpecId"] = "other"
+                elif case == "scope-hash":
+                    projection["graphFingerprint"] = "f" * 64
+                elif case == "row-root":
+                    row["rootJob"]["jobId"] = "other"
+                elif case == "future-sequence":
+                    row["sequence"] = 5
+                elif case == "failed-transport":
+                    response.update(httpStatus=503, isSuccess=False)
+                elif case == "failed-response":
+                    response["isSuccess"] = False
+                elif case == "omitted-root":
+                    del row["rootJob"]
+                elif case == "no-envelope-version":
+                    del response["contractVersion"]
+                elif case == "no-watch-version":
+                    del watch["contractVersion"]
+                elif case == "response-alias":
+                    response["status"] = dict(watch)
+                elif case == "missing-transport":
+                    del response["httpStatus"]
+                    response["isSuccess"] = True
+                with mock.patch.object(c, "_request", return_value=response):
+                    result = c.execute("graphWatch", {"graphKind": "acquire"})
+                self.assertFalse(result["isSuccess"])
+                self.assertNotIn("retainedArtifactId", result)
+                self.assertNotIn("graphNextCursor", result)
+                self.assertEqual(before, c._graph_bindings)
+                self.assertEqual({"artifact-1": ("conn-1", "e" * 64)}, c._pending_receipts)
+                self.assertFalse(c._source_receipts)
+
+    def test_graph_watch_refuses_an_edited_checkpoint_before_dispatch(self):
+        c, response = self._pending_watch()
+        for sequence in (3, 5, 1 << 63):
+            with self.subTest(sequence=sequence), mock.patch.object(c, "_request") as request:
+                cursor = response["watch"]["cursor"]
+                cursor["jobCursors"][0]["afterSequence"] = sequence
+                with self.assertRaisesRegex(DriveClientError, "graph_cursor"):
+                    c.execute("graphWatch", {"graphKind": "acquire", "graphCursor": cursor})
+                request.assert_not_called()
+
+    def test_graph_watch_commits_independent_int64_checkpoint_and_valid_handle(self):
+        c, response = self._pending_watch(sequence=(1 << 63) - 2)
+        nxt = response["watch"]["nextCursor"]["jobCursors"][0]
+        nxt["afterSequence"] += 1
+        response["watch"]["changedJobs"] = [deepcopy(nxt["job"])]
+        with mock.patch.object(c, "_request", return_value=response) as request:
+            result = c.execute("graphWatch", {"graphKind": "acquire"})
+        self.assertTrue(result["isSuccess"])
+        self.assertEqual((1 << 63) - 2, request.call_args.kwargs["body"]["jobCursors"][0]["afterSequence"])
+        self.assertEqual("artifact-1", result["retainedArtifactId"])
+        self.assertFalse(c._pending_receipts)
+        self.assertIn("artifact-1", c._source_receipts)
+        result["graphNextCursor"]["jobCursors"][0]["afterSequence"] = 0
+        self.assertEqual((1 << 63) - 1, c._graph_bindings["acquire"]["cursor"]["jobCursors"][0]["afterSequence"])
+
+    def test_graph_status_checks_ticket_before_first_observation_and_refuses_rewind(self):
+        for case in ("root", "fingerprint", "regression", "scope-swap", "downgrade", "missing-job"):
+            with self.subTest(case=case):
+                c, response = self._pending_watch()
+                binding = c._graph_bindings["acquire"]
+                status = response["status"] = response.pop("watch")
+                del status["cursor"], status["changedJobs"]
+                if case in {"root", "fingerprint"}:
+                    del binding["cursor"]
+                    binding["rootJobId" if case == "root" else "graphHash"] = "b" * 64
+                elif case == "regression":
+                    status["nextCursor"]["jobCursors"][0]["afterSequence"] = 3
+                    status["projection"]["jobs"][0]["sequence"] = 3
+                elif case == "scope-swap":
+                    status["nextCursor"]["scope"]["correlationId"] = status["projection"]["correlationId"] = "new"
+                elif case == "downgrade":
+                    status["nextCursor"]["scope"] = {"scopeId": "scope-watch", "tenantId": "tenant"}
+                elif case == "missing-job":
+                    binding["cursor"]["jobCursors"].append(
+                        {"schemaVersion": 1, "job": {"jobId": "job-2"}, "afterSequence": 3})
+                before = deepcopy(binding)
+                with mock.patch.object(c, "_request", return_value=response):
+                    result = c.execute("graphStatus", {"graphKind": "acquire"})
+                self.assertFalse(result["isSuccess"])
+                self.assertNotIn("graphNextCursor", result)
+                self.assertEqual(before, binding)
+                self.assertIn("artifact-1", c._pending_receipts)
+                self.assertFalse(c._source_receipts)
+
+    def test_graph_status_can_add_a_job_without_settling_the_pending_handle(self):
+        c, response = self._pending_watch()
+        status = response["status"] = response.pop("watch")
+        del status["cursor"], status["changedJobs"]
+        root = status["projection"]["jobs"][0]
+        child = {**root["job"], "jobId": "job-2"}
+        status["nextCursor"]["jobCursors"].append({"schemaVersion": 1, "job": child, "afterSequence": 2})
+        status["projection"]["jobs"].append({
+            "contractVersion": 1, "job": child, "parentJob": root["job"], "rootJob": root["job"],
+            "sequence": 2, "currentState": "running", "artifacts": [],
+        })
+        with mock.patch.object(c, "_request", return_value=response):
+            result = c.execute("graphStatus", {"graphKind": "acquire"})
+        self.assertTrue(result["isSuccess"])
+        self.assertEqual(["running"], result["graphStatuses"])
+        self.assertFalse(c._graph_bindings["acquire"]["statusTerminal"])
+        self.assertEqual(2, len(c._graph_bindings["acquire"]["cursor"]["jobCursors"]))
+        self.assertIn("artifact-1", c._pending_receipts)
+        self.assertFalse(c._source_receipts)
+
     def test_graph_watch_projects_terminal_state_for_reconciliation(self):
         invocation = "2" * 64
         cursor = observation_cursor("scope-watch", after_sequence=0)
@@ -1849,10 +2022,10 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             "submitted": True, "statusTerminal": False, "cursor": cursor,
         }
         response = {
-            "httpStatus": 200,
+            "contractVersion": 1, "httpStatus": 200,
             "invocationRef": invocation,
             "watch": {
-                "cursor": cursor,
+                "contractVersion": 1, "cursor": cursor,
                 "changedJobs": [{"jobId": "job-1"}],
                 "projection": observation_projection("scope-watch", state="succeeded"),
                 "nextCursor": next_cursor,
@@ -1923,15 +2096,15 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
     def test_graph_prepare_submit_status_requires_reconciliation_before_new_attempt(self):
         prepare = {
             "isSuccess": True, "invocationRef": "a" * 64, "scopeId": "scope-1",
-            "rootJobId": "job-1", "graphHash": "b" * 64, "expiresUtc": "2026-11-19T20:00:00Z",
+            "rootJobId": "job-1", "graphHash": "a" * 64, "expiresUtc": "2026-11-19T20:00:00Z",
         }
         submit = {"isSuccess": True, "invocationRef": "a" * 64, "scopeId": "scope-1",
-                  "rootJobId": "job-1", "graphHash": "b" * 64, "status": "Running"}
-        running_status = {"isSuccess": True, "invocationRef": "a" * 64,
-                          "status": {"status": "Running", "projection": observation_projection("scope-1"),
+                  "rootJobId": "job-1", "graphHash": "a" * 64, "status": "Running"}
+        running_status = {"contractVersion": 1, "httpStatus": 200, "isSuccess": True, "invocationRef": "a" * 64,
+                          "status": {"contractVersion": 1, "status": "Running", "projection": observation_projection("scope-1"),
                                      "nextCursor": observation_cursor("scope-1")}}
-        terminal_status = {"isSuccess": True, "invocationRef": "a" * 64,
-                           "status": {"status": "Failed", "projection": observation_projection("scope-1", state="failed"),
+        terminal_status = {"contractVersion": 1, "httpStatus": 200, "isSuccess": True, "invocationRef": "a" * 64,
+                           "status": {"contractVersion": 1, "status": "Failed", "projection": observation_projection("scope-1", state="failed"),
                                       "nextCursor": observation_cursor("scope-1")}}
         with mock.patch.object(self.client, "_request", side_effect=[prepare, submit, running_status, terminal_status]) as request:
             self.client.execute("graphPrepareBrowse", {"connectionId": "conn-1", "locationKind": "my_drive_root"})
@@ -2085,9 +2258,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         handle = {"graphKind": "browse", "graphScopeId": "scope-recovered",
                   "graphInvocationRef": "a" * 64, "connectionId": "conn-1"}
         cursor = observation_cursor("scope-recovered")
-        snapshot = {"projection": observation_projection("scope-recovered"), "nextCursor": cursor}
-        status = {"httpStatus": 200, "invocationRef": "a" * 64, "status": {**snapshot, "status": "Running"}}
-        watch = {"httpStatus": 200, "invocationRef": "a" * 64,
+        snapshot = {"contractVersion": 1, "projection": observation_projection("scope-recovered"), "nextCursor": cursor}
+        status = {"contractVersion": 1, "httpStatus": 200, "invocationRef": "a" * 64, "status": {**snapshot, "status": "Running"}}
+        watch = {"contractVersion": 1, "httpStatus": 200, "invocationRef": "a" * 64,
                  "watch": {**snapshot, "cursor": cursor, "changedJobs": []}}
         with mock.patch.object(self.client, "_request", side_effect=[status, watch]) as request:
             self.assertTrue(self.client.execute("graphStatus", handle)["isSuccess"])
@@ -2305,7 +2478,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         self.client._graph_bindings["acquire"] = {"connectionId": "conn-1", "tenantId": "tenant",
                                                    "scopeId": "scope-status", "invocationRef": invocation,
                                                    "submitted": True, "statusTerminal": False}
-        response = {"httpStatus": 200, "invocationRef": invocation, "status": {"status": "Completed",
+        response = {"contractVersion": 1, "httpStatus": 200, "invocationRef": invocation, "status": {"contractVersion": 1, "status": "Completed",
             "projection": observation_projection("scope-status", state="succeeded", artifacts=[{"payloadSchemaId": "external-media.retained-handle.v1",
                 "artifactId": "recovered-artifact", "hashAlgorithm": "sha256", "contentHash": "a" * 64, "byteSize": 4096,
                 "providerPath": "/must-not-escape"}]),
@@ -2324,7 +2497,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         self.client._graph_bindings["acquire"] = {"connectionId": "conn-1", "tenantId": "tenant",
                                                    "scopeId": "scope-status", "invocationRef": invocation,
                                                    "submitted": True, "statusTerminal": False}
-        response = {"httpStatus": 200, "invocationRef": invocation, "status": {"status": "Completed",
+        response = {"contractVersion": 1, "httpStatus": 200, "invocationRef": invocation, "status": {"contractVersion": 1, "status": "Completed",
             "projection": {"tenantId": "another-tenant", "scopeId": "scope-status", "jobs": [{"artifacts": [{"payloadSchemaId": "external-media.retained-handle.v1",
                 "artifactId": "cross-account-artifact", "contentHash": "sha256:bad", "byteSize": 1}]}]},
             "nextCursor": {"scope": {"tenantId": "another-tenant", "scopeId": "scope-status"}}}}
@@ -2347,9 +2520,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                     "invocationRef": invocation, "submitted": True, "statusTerminal": False,
                 }
                 response = {
-                    "httpStatus": 200, "invocationRef": invocation,
+                    "contractVersion": 1, "httpStatus": 200, "invocationRef": invocation,
                     "status": {
-                        "status": terminal_status,
+                        "contractVersion": 1, "status": terminal_status,
                         "projection": {
                             "tenantId": "tenant", "scopeId": "scope-status",
                             "jobs": [{"currentState": "failed", "artifacts": [{
@@ -2375,9 +2548,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             "requestBody": {"connectionId": "conn-1", "locationKind": "my_drive_root"},
         }
         response = {
-            "httpStatus": 200, "invocationRef": invocation,
+            "contractVersion": 1, "httpStatus": 200, "invocationRef": invocation,
             "status": {
-                "status": "Failed",
+                "contractVersion": 1, "status": "Failed",
                 "projection": {
                     "tenantId": "attacker-tenant", "scopeId": "scope-status",
                     "jobs": [{"currentState": "failed", "artifacts": []}],

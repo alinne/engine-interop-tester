@@ -129,6 +129,10 @@ function publicationPayload() {
     idempotencyKey: byId("publication-idempotency").value.trim()
   };
 }
+function unsafeCursorPosition(cursor) {
+  return Array.isArray(cursor?.jobCursors) &&
+    cursor.jobCursors.some(row => !Number.isSafeInteger(row?.afterSequence));
+}
 function render(action, data, retryToken = null, payload = {}) {
   let next = null;
   const graphBrowse = action === "graphSubmitBrowse";
@@ -178,6 +182,14 @@ function render(action, data, retryToken = null, payload = {}) {
   }
   // HTTP success is transport evidence only; Engine's result controls the status.
   const success = data.isSuccess === true;
+  // An Int64 sequence may already have rounded during response.json(). The
+  // bridge retains the exact cursor. Omit the browser copy in that case.
+  const savedCursor = unsafeCursorPosition(data.graphNextCursor);
+  if (savedCursor) {
+    data = {...data};
+    delete data.graphNextCursor;
+    byId("graph-cursor").value = "";
+  }
   byId("status").dataset.failed = String(!success);
   byId("status").textContent = success ? "Engine request succeeded." : "Request did not complete successfully. See reason codes below.";
   byId("result").textContent = JSON.stringify(data, null, 2);
@@ -277,6 +289,7 @@ function render(action, data, retryToken = null, payload = {}) {
     byId("status").textContent = action === "graphWatch"
       ? "Graph watch advanced. Reconcile the result before starting another attempt."
       : "Graph status inspected. Reconcile the result before starting another attempt.";
+    if (savedCursor) byId("status").textContent += " Watch will use the exact position saved by the local tester.";
   }
   if (["graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse", "graphSubmitAcquire", "graphStatus", "graphWatch"].includes(action) && success) {
     if (typeof data.scopeId === "string") byId("graph-scope-id").value = data.scopeId;
@@ -734,6 +747,7 @@ function graphRecoveryPayload({includeCursor = false} = {}) {
     if (text) {
       try {
         payload.graphCursor = JSON.parse(text);
+        if (unsafeCursorPosition(payload.graphCursor)) return {error: "graph_cursor_invalid"};
       } catch (_) {
         return {error: "graph_cursor_invalid"};
       }

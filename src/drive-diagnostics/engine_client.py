@@ -8,6 +8,7 @@ prevent a UI from mixing accounts or collections.
 
 from __future__ import annotations
 
+from copy import deepcopy
 import errno
 import ipaddress
 import json
@@ -715,7 +716,10 @@ class DriveClient:
         result = self._sanitize(action, result, selected_connection=selected_connection)
         if action in {"graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse", "graphSubmitAcquire", "graphStatus", "graphWatch", "graphCancel"}:
             graph_kind = payload.get("graphKind") if isinstance(payload, Mapping) else None
-            result = self._project_graph_result(action, raw_result, result, graph_kind=graph_kind)
+            result = self._project_graph_result(
+                action, raw_result, result, graph_kind=graph_kind,
+                requested_cursor=request_body if action == "graphWatch" else None,
+            )
         if action in {"browse", "graphSubmitBrowse"} and chain is not None and result.get("isSuccess"):
             problem = chain.advance(result)
             if problem:
@@ -1199,9 +1203,12 @@ class DriveClient:
                 if cursor is None:
                     cursor = binding.get("cursor")
                 _validate_graph_cursor(cursor, self.config.tenant_id, binding["scopeId"])
+                if not _matches_graph_ticket(cursor, binding) or (
+                        "cursor" in binding and not _same_graph_value(cursor, binding["cursor"])):
+                    raise DriveClientError("graph_cursor_mismatch")
                 return {
                     "graphKind": graph_kind,
-                    "__graphCursor": cursor,
+                    "__graphCursor": deepcopy(cursor),
                     "__graphTenantId": self.config.tenant_id,
                     "__graphScopeId": binding["scopeId"],
                     "__graphInvocationRef": binding["invocationRef"],
@@ -1943,7 +1950,9 @@ class DriveClient:
             "statusTerminal": False,
         }
 
-    def _project_graph_result(self, action: str, raw: Mapping[str, Any], output: dict[str, Any], *, graph_kind: str | None = None) -> dict[str, Any]:
+    def _project_graph_result(self, action: str, raw: Mapping[str, Any], output: dict[str, Any], *,
+                              graph_kind: str | None = None,
+                              requested_cursor: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Project only output bound to the prepared graph's connection.
 
         Graph responses contain an intentionally broad JsonElement/status tree. The
@@ -2000,6 +2009,18 @@ class DriveClient:
         if action in {"graphSubmitBrowse", "graphSubmitAcquire", "graphStatus", "graphWatch"}:
             if any(key in raw and raw[key] != binding.get(key) for key in ("scopeId", "rootJobId", "graphHash")):
                 return self._graph_binding_failure(output)
+        if action in {"graphStatus", "graphWatch"}:
+            # A failed transport can include an old success-shaped snapshot.
+            # Never use it to close an invocation or release pending custody.
+            field = "watch" if action == "graphWatch" else "status"
+            snapshot = raw.get(field)
+            if (not isinstance(snapshot, Mapping) or not _graph_v1(raw.get("contractVersion"))
+                    or not _graph_v1(snapshot.get("contractVersion"))
+                    or ("watch" if field == "status" else "status") in raw
+                    or type(http_status) is not int or not 200 <= http_status < 300
+                    or (output.get("isSuccess") is not True and not (
+                        action == "graphStatus" and _normalize_graph_status(snapshot.get("status")) in _GRAPH_FAILED_STATUSES))):
+                return self._graph_binding_failure(output)
         if action == "graphStatus":
             if not self._project_graph_status(raw, output, binding, kind):
                 return self._graph_binding_failure(output)
@@ -2017,7 +2038,7 @@ class DriveClient:
             except DriveClientError:
                 return self._graph_binding_failure(output)
             changed_jobs = watch.get("changedJobs")
-            if not _validate_published_graph_watch(watch):
+            if not _same_graph_value(cursor, requested_cursor) or not _validate_published_graph_watch(watch):
                 return self._graph_binding_failure(output)
             output["graphChangedJobCount"] = min(len(changed_jobs), 4096)
             output["graphStatuses"] = _graph_status_values(watch.get("projection"))[:32]
@@ -2103,14 +2124,16 @@ class DriveClient:
         except DriveClientError:
             return False
         projection = status.get("projection")
-        if not _validate_published_graph_projection(projection, cursor):
+        if (not _validate_published_graph_projection(projection, cursor)
+                or not _matches_graph_ticket(cursor, binding)
+                or not _continues_graph_observation(binding.get("cursor"), cursor)):
             return False
         # Cursor advancement is a commit point.  Every scope, inventory, and
         # artifact check below must succeed before the durable local binding is
         # allowed to move past its previous observation boundary.
         def commit_cursor() -> None:
             if isinstance(binding, dict):
-                binding["cursor"] = cursor
+                binding["cursor"] = deepcopy(cursor)
         # The cursor is the primary continuation boundary, but a projected job
         # snapshot also carries its tenant/scope envelope.  Reject a snapshot
         # whose projection crosses that boundary before considering artifacts.
@@ -2420,13 +2443,52 @@ def _valid_graph_invocation_ref(value: str) -> bool:
     return bool(re.fullmatch(r"[0-9a-f]{64}", value))
 
 
+def _graph_v1(value: Any) -> bool:
+    return type(value) is int and value == 1
+
+
+def _same_graph_value(left: Any, right: Any) -> bool:
+    # JSON object order has no meaning. Unlike Python's dict equality, the
+    # wire contract distinguishes booleans, integers and decimal numbers.
+    try:
+        return (json.dumps(left, sort_keys=True, allow_nan=False, separators=(",", ":"))
+                == json.dumps(right, sort_keys=True, allow_nan=False, separators=(",", ":")))
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
+def _matches_graph_ticket(cursor: Mapping[str, Any], binding: Mapping[str, Any]) -> bool:
+    """Check the prepared ticket when available. Recovery only has the route."""
+    scope = cursor["scope"]
+    if "rootJobId" in binding and binding["rootJobId"] != scope["rootJob"]["jobId"]:
+        return False
+    digest = binding.get("graphHash")
+    return "graphHash" not in binding or (
+        isinstance(digest, str) and digest.lower() == scope["graphFingerprint"].lower())
+
+
+def _continues_graph_observation(previous: Mapping[str, Any] | None, cursor: Mapping[str, Any]) -> bool:
+    """Status can discover jobs, but cannot forget or rewind known jobs."""
+    if previous is None:
+        return True
+    if not _same_graph_value(previous["scope"], cursor["scope"]):
+        return False
+    following = {item["job"]["jobId"]: item for item in cursor["jobCursors"]}
+    for item in previous["jobCursors"]:
+        after = following.get(item["job"]["jobId"])
+        if (after is None or after["afterSequence"] < item["afterSequence"]
+                or not _same_graph_value(after["job"], item["job"])):
+            return False
+    return True
+
+
 def _validate_graph_cursor(value: Any, tenant_id: str, scope_id: Any, *, require_jobs: bool = True) -> None:
     """Validate only the bounded route binding before Engine validates full DTO semantics."""
     if not isinstance(value, Mapping) or not isinstance(scope_id, str):
         raise DriveClientError("graph_cursor_required")
     try:
-        serialized = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    except (TypeError, ValueError) as exc:
+        serialized = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, RecursionError) as exc:
         raise DriveClientError("graph_cursor_invalid") from exc
     if len(serialized) > _MAX_RESPONSE_BYTES:
         raise DriveClientError("graph_cursor_too_large")
@@ -2437,22 +2499,29 @@ def _validate_graph_cursor(value: Any, tenant_id: str, scope_id: Any, *, require
         raise DriveClientError("graph_cursor_scope_mismatch")
     if not require_jobs and "contractVersion" not in value and "jobCursors" not in value:
         return
-    if value.get("contractVersion") != 1:
+    fingerprint = cursor_scope.get("graphFingerprint")
+    if (not _graph_v1(value.get("contractVersion")) or not _graph_v1(cursor_scope.get("contractVersion"))
+            or not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", fingerprint)
+            or any(not isinstance(cursor_scope.get(k), str) or not cursor_scope[k].strip()
+                   for k in ("graphSpecId", "correlationId"))):
         raise DriveClientError("graph_cursor_invalid")
     job_cursors = value.get("jobCursors")
     if not isinstance(job_cursors, list) or not 1 <= len(job_cursors) <= 4096:
         raise DriveClientError("graph_cursor_invalid")
     seen: set[str] = set()
     for item in job_cursors:
-        if not isinstance(item, Mapping) or item.get("schemaVersion") != 1:
+        if not isinstance(item, Mapping) or not _graph_v1(item.get("schemaVersion")):
             raise DriveClientError("graph_cursor_invalid")
         job = item.get("job")
         job_id = job.get("jobId") if isinstance(job, Mapping) else None
         sequence = item.get("afterSequence")
         if (not isinstance(job_id, str) or not job_id or len(job_id) > 256
-                or job_id in seen or type(sequence) is not int or sequence < 0):
+                or not _graph_v1(job.get("schemaVersion", 1))
+                or job_id in seen or type(sequence) is not int or not 0 <= sequence < 1 << 63):
             raise DriveClientError("graph_cursor_invalid")
         seen.add(job_id)
+    if not _same_graph_value(cursor_scope.get("rootJob"), job_cursors[0]["job"]):
+        raise DriveClientError("graph_cursor_invalid")
 
 
 def _validate_published_graph_cursor(value: Any) -> bool:
@@ -2486,23 +2555,27 @@ def _validate_published_graph_projection(value: Any, cursor: Mapping[str, Any]) 
     validation stays in Engine; we only require the fields needed to prevent a
     cross-scope or cursor-inventory projection from advancing local state.
     """
-    if not isinstance(value, Mapping) or value.get("contractVersion") != 1 or value.get("advisoryOnly") is not True:
+    if not isinstance(value, Mapping) or not _graph_v1(value.get("contractVersion")) or value.get("advisoryOnly") is not True:
         return False
     scope = cursor.get("scope") if isinstance(cursor, Mapping) else None
     if not isinstance(scope, Mapping):
         return False
-    if value.get("tenantId") != scope.get("tenantId") or value.get("scopeId") != scope.get("scopeId"):
+    if any(value.get(key) != scope.get(key) for key in (
+            "tenantId", "scopeId", "correlationId", "graphSpecId", "graphFingerprint")):
         return False
     jobs = value.get("jobs")
     cursors = cursor.get("jobCursors")
     if not isinstance(jobs, list) or not isinstance(cursors, list) or len(jobs) != len(cursors):
         return False
     for row, item in zip(jobs, cursors):
-        if not isinstance(row, Mapping) or row.get("contractVersion") != 1:
+        if not isinstance(row, Mapping) or not _graph_v1(row.get("contractVersion")):
             return False
         job = row.get("job")
         cursor_job = item.get("job") if isinstance(item, Mapping) else None
-        if not isinstance(job, Mapping) or not isinstance(cursor_job, Mapping) or job.get("jobId") != cursor_job.get("jobId"):
+        sequence = row.get("sequence")
+        if (not isinstance(job, Mapping) or not _same_graph_value(job, cursor_job)
+                or not _same_graph_value(row.get("rootJob"), scope.get("rootJob"))
+                or type(sequence) is not int or not 0 <= sequence <= item["afterSequence"]):
             return False
     return True
 
@@ -2524,7 +2597,7 @@ def _validate_published_graph_watch(value: Any) -> bool:
         return False
     cursor_scope = cursor.get("scope")
     next_scope = next_cursor.get("scope")
-    if cursor_scope != next_scope:
+    if not _same_graph_value(cursor_scope, next_scope):
         return False
     previous = cursor.get("jobCursors")
     following = next_cursor.get("jobCursors")
@@ -2540,7 +2613,7 @@ def _validate_published_graph_watch(value: Any) -> bool:
         before_job = before.get("job")
         after_job = after.get("job")
         if (not isinstance(before_job, Mapping) or not isinstance(after_job, Mapping)
-                or before_job.get("jobId") != after_job.get("jobId")
+                or not _same_graph_value(before_job, after_job)
                 or type(before.get("afterSequence")) is not int
                 or type(after.get("afterSequence")) is not int
                 or after["afterSequence"] < before["afterSequence"]):
@@ -2554,7 +2627,7 @@ def _validate_published_graph_watch(value: Any) -> bool:
         if not isinstance(item, Mapping) or not isinstance(item.get("jobId"), str):
             return False
         job_id = item["jobId"]
-        if job_id in seen or job_id not in expected or dict(item) != dict(expected[job_id]):
+        if job_id in seen or job_id not in expected or not _same_graph_value(item, expected[job_id]):
             return False
         seen.add(job_id)
     return _validate_published_graph_projection(value.get("projection"), next_cursor)

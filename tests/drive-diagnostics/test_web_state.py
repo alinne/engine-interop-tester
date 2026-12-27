@@ -241,6 +241,25 @@ async function checkCannotContinue() {
       assert.equal(requests.at(-1).graphInvocationRef, 'a'.repeat(64));
       break;
     }
+    case 'graph-watch-precision': {
+      await click('graph-prepare-browse', ticket('a'));
+      await click('graph-submit', graphPage('a', null));
+      const exact = '{"jobCursors":[{"afterSequence":9007199254740993}]}';
+      await click('graph-status', {...ticket('a'), graphNextCursor: JSON.parse(exact)});
+      assert.equal(element('graph-cursor').value, '');
+      assert.equal(result().graphNextCursor, undefined);
+      assert.match(element('status').textContent, /saved/i);
+      await click('graph-watch', {...ticket('a'), graphNextCursor: {jobCursors: [{afterSequence: 7}]}});
+      assert.equal(requestedActions.at(-1), 'graphWatch');
+      assert.equal(requests.at(-1).graphCursor, undefined);
+      assert.equal(JSON.parse(element('graph-cursor').value).jobCursors[0].afterSequence, 7);
+      const count = requests.length;
+      element('graph-cursor').value = exact;
+      await click('graph-watch');
+      assert.equal(requests.length, count);
+      assert.deepEqual(result().reasonCodes, ['graph_cursor_invalid']);
+      break;
+    }
     case 'graph-submit':
       await click('graph-prepare-browse', ticket('a'));
       await click('graph-submit', graphPage('a', 'graph-page'));
@@ -440,7 +459,7 @@ async function checkCannotContinue() {
         for scenario in ("repeat", "cycle", "retry", "expired", "reset", "late", "late-failure",
                          "folder-retry", "graph", "revoke", "bound", "last", "late-acquire",
                          "late-connections", "late-materialize", "late-graphStatus", "late-graphSubmitAcquire",
-                         "stale-same-account", "graph-submit", "invalid-json", "http-error", "invalid-token",
+                         "stale-same-account", "graph-submit", "graph-watch-precision", "invalid-json", "http-error", "invalid-token",
                          "overlong-token", "conflicting-token", "missing-token", "terminal-error", "failed-acquire",
                          "catalog", "catalog-late", "catalog-manual", "frame", "frame-late", "frame-invalid", "frame-cancel",
                          "graph-pages", "graph-reset", "graph-error", "graph-cycle", "graph-edited",

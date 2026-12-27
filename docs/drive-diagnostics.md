@@ -62,8 +62,12 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    recover the opaque retained artifact descriptor from durable job status. After a reload, status
    and watch require the saved scope and invocation handle. A recovered handle permits
    observation only, even with a connection selected. It cannot submit or cancel a job.
-   Watch cursors are scope-bound, bounded, and held only in process memory. A retry requires status reconciliation
-   and a fresh prepare; the tester never automatically resubmits an uncertain import. Sanitized
+   Watch uses the last position saved in the local tester. If the browser cannot represent
+   a job sequence exactly, the cursor field stays blank. Leave it blank and choose **Watch from cursor**.
+   After restarting the tester, use **Reconcile graph status** to recover the current position. A changed
+   starting cursor, root job, graph fingerprint or job identity cannot settle the import.
+   A retry requires status reconciliation and a fresh prepare. The tester never automatically
+   resubmits an uncertain import. Sanitized
    transport failures remain failures even when a host returns HTTP 200 with an unsuccessful
    semantic result. A successful response with a mismatched invocation or connection binding is
    rejected and cannot restore a retained artifact; an HTTP failure without an invocation binding
