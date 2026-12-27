@@ -89,8 +89,13 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    ID, transfer limits and publication settings must still match. A second prepare leaves
    the original ticket available. To discard an unsubmitted selection, refresh connections.
    Refreshing does not cancel a running Engine job.
-   Reconcile status, watch from an Engine cursor, request cancellation with an idempotency key, and
-   recover the opaque retained artifact descriptor from durable job status. After a reload, status
+   While an acquisition graph runs, enter a cancel idempotency key and choose **Request graph
+   cancellation**. The tester sends one request for the original connection, scope and invocation.
+   The browser waits up to five seconds for the acknowledgement. A timeout leaves the outcome
+   unknown. Even an acknowledgement only confirms the request. Use **Reconcile graph status**
+   or **Watch from cursor** to check the job before attempting another cancellation or using
+   the result. A late submission reply cannot make an acquisition available after a cancel request.
+   Recover the opaque retained artifact descriptor from durable job status. After a reload, status
    and watch require the saved scope and invocation handle. A recovered handle permits
    observation only, even with a connection selected. It cannot submit or cancel a job.
    Watch uses the last position saved in the local tester. If the browser cannot represent
@@ -281,12 +286,17 @@ Source recovery is the named committed Git branch, not a disposable output direc
 
 ## Execution boundary
 
-This is a single-user local diagnostic, not an unattended production service. Python owns only
-presentation and bounded HTTP orchestration; it implements no media or performance-sensitive Engine
-path. Clock authority, scheduling and provider budgets remain Engine-owned; this client makes no LAN
-clock or WAN synchronization claim. GPU and NPU execution are not applicable. Each click makes at
-most one synchronous Engine request. JSON responses have a 10-second network timeout and a 1 MiB
-response ceiling. Verified binary reads require a declared length of at most 64 GiB, stream in
+This single-user local diagnostic handles presentation and bounded HTTP requests. Engine owns
+media processing, clock authority, scheduling and provider budgets. GPU and NPU execution are
+not applicable. The loopback bridge admits up to six sockets, each with five seconds to deliver
+one request. It serializes commands except for a matching cancellation during an acquisition
+graph submission. Both handlers must finish before a different command can run. Stopping the
+bridge interrupts local waits and joins the handlers. Check Engine separately for the job outcome.
+
+Ordinary JSON requests have a ten-second total deadline and a 1 MiB response ceiling. An inline
+graph acquisition can also use its declared transfer budget while waiting for response headers.
+Once headers arrive, the response body has at most ten seconds within that total deadline.
+Verified binary reads require a declared length of at most 64 GiB, stream in
 64 KiB chunks, and have a cooperative ten-minute total deadline. Short and overlong responses fail;
 bytes are hashed and discarded rather than accumulated. There are no background polls or automatic
 retries. The diagnostic never stores file bytes and has

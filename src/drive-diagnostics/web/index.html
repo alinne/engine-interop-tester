@@ -175,6 +175,7 @@ one frame without displaying it. An unsupported first member stops the check.</s
 <label for="graph-cancel-idempotency">Cancel idempotency key</label>
 <input id="graph-cancel-idempotency" maxlength="128" placeholder="drive-diagnostics-cancel-001">
 <button id="graph-cancel">Request graph cancellation</button>
+<p id="graph-cancel-status" class="hint" role="status" aria-live="polite"></p>
 <p class="hint">After a reload, enter the scope and invocation returned by Engine to inspect status or watch. The app never resubmits a recovered graph. Cancellation is an intent-only request. Engine owns the durable graph control plan. A failed or uncertain submit is reconciled with status; after a terminal result, prepare a fresh graph before explicitly submitting again.</p>
 </section>
 <section>

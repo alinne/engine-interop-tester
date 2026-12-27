@@ -199,6 +199,14 @@ class VerifiedReadControl:
                 raise DriveClientError(self._reason)
             return budget
 
+    def _limit_body(self, seconds: float) -> threading.Timer:
+        """After inline execution, cap the response without extending the original deadline."""
+        with self._lock:
+            self._deadline = min(self._deadline, time.monotonic() + seconds)
+        timer = threading.Timer(self._remaining(), self._stop, ("engine_verified_read_timeout",))
+        timer.start()
+        return timer
+
     def _attach(self, sock: socket.socket) -> threading.Timer:
         timer = threading.Timer(self._remaining(), self._stop, ("engine_verified_read_timeout",))
         with self._lock:
@@ -482,6 +490,10 @@ class DriveClient:
         self._config = config
         self._read_lock = threading.RLock()
         self._active_read: VerifiedReadControl | None = None
+        self._requests: set[VerifiedReadControl] = set()
+        self._inline_wait: VerifiedReadControl | None = None
+        self._stopping = False
+        self._inline_sent = False
         self._binding_epoch = 0
         self.timeout = timeout
         self._contracts_path = Path(contracts_path) if contracts_path else Path(__file__).with_name("contracts.json")
@@ -517,8 +529,35 @@ class DriveClient:
     def new_read_control() -> VerifiedReadControl:
         return VerifiedReadControl()
 
+    def stop_transports(self) -> None:
+        """Stop local waits before joining handlers. Remote settlement is unknown."""
+        with self._read_lock:
+            self._stopping = True
+            for control in (*self._requests, self._inline_wait, self._active_read):
+                if control is not None:
+                    control.cancel()
+
+    def _reserve_cancel(self, payload: Mapping[str, Any] | None, *, during_submit: bool) -> dict[str, Any]:
+        # Check the in-flight request and consume its cancel attempt in the
+        # same critical section as submission response publication. Either
+        # network reply can arrive first. Only a bound observation can rearm.
+        with self._read_lock:
+            if during_submit and (self._stopping or not self._inline_sent or not isinstance(payload, Mapping)
+                    or set(payload) != {"connectionId", "graphKind", "graphScopeId",
+                                        "graphInvocationRef", "idempotencyKey"}
+                    or payload["graphKind"] != "acquire"):
+                raise DriveClientError("graph_cancel_unavailable")
+            body = self._bound_body("graphCancel", payload)
+            binding = self._graph_bindings[body["graphKind"]]
+            if binding.get("cancelPending") or binding.get("statusTerminal"):
+                raise DriveClientError("graph_reconciliation_required")
+            binding["cancelPending"] = True
+            return body
+
     def _claim_read(self, control: VerifiedReadControl, epoch: int, seconds: float) -> str | None:
         with self._read_lock:
+            if self._stopping:
+                return "engine_request_interrupted"
             if self._active_read is control:
                 raise DriveClientError("engine_verified_read_control_used")
             if self._active_read is not None:
@@ -539,7 +578,9 @@ class DriveClient:
             return stopped
 
     def execute(self, action: str, payload: Mapping[str, Any] | None = None, *,
-                read_control: VerifiedReadControl | None = None) -> dict[str, Any]:
+                read_control: VerifiedReadControl | None = None, during_submit: bool = False) -> dict[str, Any]:
+        if during_submit and action != "graphCancel":
+            raise DriveClientError("graph_cancel_unavailable")
         if read_control is not None and (action not in {"verifiedRead", "dicomFrame"} or type(read_control) is not VerifiedReadControl):
             raise DriveClientError("engine_verified_read_control_invalid")
         with self._read_lock:
@@ -600,8 +641,10 @@ class DriveClient:
             query = {"state": attempt}
         elif action == "connections":
             query = self.config.owner_scope
+        elif action == "graphCancel":
+            body = self._reserve_cancel(payload, during_submit=during_submit)
         elif action in {"collections", "assets", "browse", "acquire", "inspect", "verifiedRead", "verify", "materialize", "release", "delete", "revoke",
-                        "graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse", "graphSubmitAcquire", "graphStatus", "graphWatch", "graphCancel"}:
+                        "graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse", "graphSubmitAcquire", "graphStatus", "graphWatch"}:
             body = self._bound_body(action, payload)
 
         # Artifact access is defined as a GET by the Engine contract. Its
@@ -715,13 +758,11 @@ class DriveClient:
             self._browse_chain = None
         elif action == "graphSubmitBrowse":
             chain = self._graph_bindings["browse"].get("pages")
-        result = self._request(
-            operation["method"],
-            self._path(operation["path"], action, route_body),
-            query=query,
-            body=request_body,
-            expect_binary=False,
-        )
+        path = self._path(operation["path"], action, route_body)
+        if action == "graphSubmitAcquire":
+            result = self._submit_acquire(operation["method"], path, query, request_body)
+        else:
+            result = self._request(operation["method"], path, query=query, body=request_body, expect_binary=False)
         if action in {"start", "status", "connections"}:
             with self._read_lock:
                 if epoch != self._binding_epoch:
@@ -1084,15 +1125,6 @@ class DriveClient:
                         "reasonCodes": _reason_codes(result.get("reasonCodes")) or ["external_media_graph_not_completed"],
                     }
                 return {**normalized, "isSuccess": True, "reasonCodes": _reason_codes(result.get("reasonCodes"))}
-        if action == "graphCancel":
-            # Some pre-projection local fixtures carry isSuccess/status rather
-            # than the published control DTO.  They still must name cancel;
-            # published responses additionally require the bounded result
-            # envelope and row/tree inventories.
-            if (result.get("operation") == "cancel"
-                    and ("isSuccess" in result or _validate_published_graph_control(result))):
-                return {**normalized, "isSuccess": True, "reasonCodes": _reason_codes(result.get("reasonCodes"))}
-
         return normalized
 
     def _operation(self, action: str) -> Mapping[str, str]:
@@ -1257,6 +1289,8 @@ class DriveClient:
             binding = self._graph_binding_for_payload(graph_kind, payload, recover=False)
             if not binding:
                 raise DriveClientError("graph_not_prepared")
+            if binding.get("cancelPending"):
+                raise DriveClientError("graph_reconciliation_required")
             if binding.get("submitted"):
                 if not binding.get("statusTerminal"):
                     raise DriveClientError("graph_reconciliation_required")
@@ -1568,15 +1602,64 @@ class DriveClient:
             data.clear()
 
 
+    def _submit_acquire(self, method: str, path: str, query: Mapping[str, str],
+                        body: Mapping[str, Any]) -> dict[str, Any]:
+        # Engine executes this graph inline. Its validated transfer budget
+        # applies while waiting for headers, followed by bounded reconciliation.
+        seconds = body.get("maximumDurationSeconds")
+        if type(seconds) is not int or not 1 <= seconds <= 3600:
+            raise DriveClientError("maximum_duration_invalid")
+        control = VerifiedReadControl()
+        control._begin(self.timeout + seconds)
+        with self._read_lock:
+            if self._stopping or self._inline_wait is not None:
+                raise DriveClientError("graph_submit_unavailable")
+            self._inline_wait = control
+        try:
+            return self._request(method, path, query=query, body=body, expect_binary=False, read_control=control)
+        finally:
+            with self._read_lock:
+                self._inline_wait = None
+                self._inline_sent = False
+                stopped = control._finish()
+            if stopped:
+                reason = "engine_request_timeout" if stopped == "engine_verified_read_timeout" else "engine_request_interrupted"
+                raise DriveClientError(reason) from None
+
     def _request(self, method: str, path: str, *, query: Mapping[str, str], body: Mapping[str, Any] | None,
                  callback_text: bool = False, expect_binary: bool = False,
                  catalog_source: tuple[str, _SourceReceipt] | None = None,
                  select_member=None, frame_check=None,
                  read_control: VerifiedReadControl | None = None) -> dict[str, Any]:
-        if catalog_source is not None and read_control is None:
+        # A socket timeout is an inactivity limit. Slow headers or body
+        # fragments must not keep an ordinary JSON or callback request alive.
+        own_deadline = read_control is None and not expect_binary
+        if own_deadline:
             read_control = VerifiedReadControl()
-            read_control._begin(min(self.timeout, 30.0))
-        watchdog = None
+            read_control._begin(min(self.timeout, 30.0) if catalog_source is not None else self.timeout)
+            with self._read_lock:
+                if self._stopping:
+                    raise DriveClientError("engine_request_interrupted")
+                self._requests.add(read_control)
+        try:
+            return self._exchange(method, path, query=query, body=body, callback_text=callback_text,
+                                  expect_binary=expect_binary, catalog_source=catalog_source,
+                                  select_member=select_member, frame_check=frame_check, read_control=read_control)
+        finally:
+            if own_deadline:
+                with self._read_lock:
+                    self._requests.remove(read_control)
+                    stopped = read_control._finish()
+                if stopped:
+                    reason = "engine_request_timeout" if stopped == "engine_verified_read_timeout" else "engine_request_interrupted"
+                    raise DriveClientError(reason) from None
+
+    def _exchange(self, method: str, path: str, *, query: Mapping[str, str], body: Mapping[str, Any] | None,
+                 callback_text: bool = False, expect_binary: bool = False,
+                 catalog_source: tuple[str, _SourceReceipt] | None = None,
+                 select_member=None, frame_check=None,
+                 read_control: VerifiedReadControl | None = None) -> dict[str, Any]:
+        watchdog = body_timer = None
         response = None
 
         def remaining() -> float:
@@ -1640,7 +1723,14 @@ class DriveClient:
             constrain_socket()
             connection.request(method, target, body=encoded, headers=headers)
             constrain_socket()
+            with self._read_lock:
+                inline = read_control is not None and read_control is self._inline_wait
+                if inline:
+                    connection.sock.settimeout(read_control._remaining())
+                    self._inline_sent = True
             response = connection.getresponse()
+            if inline:
+                body_timer = read_control._limit_body(self.timeout)
             if catalog_source is not None:
                 try:
                     remaining()
@@ -1663,6 +1753,9 @@ class DriveClient:
                 read_control._stop("engine_verified_read_timeout")
             raise DriveClientError("engine_unreachable") from exc
         finally:
+            if body_timer is not None:
+                body_timer.cancel()
+                body_timer.join()
             if watchdog is not None:
                 read_control._detach(watchdog)
             try:
@@ -2106,7 +2199,7 @@ class DriveClient:
         # this selection but must never redirect it to a different ticket.
         binding = self._graph_bindings.get(kind)
         if binding is None:
-            if action in {"graphSubmitBrowse", "graphSubmitAcquire", "graphStatus", "graphWatch"}:
+            if action in {"graphSubmitBrowse", "graphSubmitAcquire", "graphStatus", "graphWatch", "graphCancel"}:
                 return self._graph_binding_failure(output)
             return output
         # A transport-level Engine failure has no invocation binding to echo.
@@ -2138,15 +2231,17 @@ class DriveClient:
         ):
             return self._graph_binding_failure(output)
         if action == "graphCancel":
-            http_status = raw.get("httpStatus")
-            published = type(http_status) is int and 200 <= http_status < 300 and "isSuccess" not in raw
-            if raw.get("operation") != "cancel" or (published and not _validate_published_graph_control(raw)):
-                output["isSuccess"] = False
-                output["reasonCodes"] = ["engine_response_invalid"]
-                output["_graphBindingVerified"] = False
-                return output
-            output["_graphBindingVerified"] = True
-            return output
+            # GraphJobExecutionControlResult has no mandatory success flag.
+            # Validate the complete tree before indexing it. An acknowledgement
+            # conveys no terminal status or authority over a retained artifact.
+            if (type(http_status) is not int or http_status != 200
+                    or raw.get("isSuccess", True) is not True
+                    or not _validate_published_graph_control(raw)
+                    or not binding.get("rootJobId")
+                    or raw["tree"]["rootJob"].get("jobId") != binding["rootJobId"]):
+                return {"action": action, "isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
+            return {"action": action, "operation": "cancel", "isSuccess": True,
+                    "httpStatus": http_status, "reasonCodes": []}
         if action in {"graphSubmitBrowse", "graphSubmitAcquire", "graphStatus", "graphWatch"}:
             if any(key in raw and raw[key] != binding.get(key) for key in ("scopeId", "rootJobId", "graphHash")):
                 return self._graph_binding_failure(output)
@@ -2195,6 +2290,10 @@ class DriveClient:
         output["_graphBindingVerified"] = True
         if action not in {"graphSubmitBrowse", "graphSubmitAcquire"} or raw.get("isSuccess") is not True:
             return output
+        if action == "graphSubmitAcquire" and binding.get("cancelPending"):
+            # Either HTTP reply can arrive first. Only durable observation may
+            # authorize the artifact once cancellation has been attempted.
+            return {"action": action, "isSuccess": False, "reasonCodes": ["graph_reconciliation_required"]}
         graph_output = raw.get("output")
         if _normalize_graph_status(raw.get("status")) in _GRAPH_ACTIVE_STATUSES:
             return output
@@ -2276,6 +2375,7 @@ class DriveClient:
         def commit_cursor() -> None:
             if isinstance(binding, dict):
                 binding["cursor"] = deepcopy(cursor)
+                binding.pop("cancelPending", None)
         # The cursor is the primary continuation boundary, but a projected job
         # snapshot also carries its tenant/scope envelope.  Reject a snapshot
         # whose projection crosses that boundary before considering artifacts.
@@ -2839,32 +2939,37 @@ def _validate_published_graph_watch(value: Any) -> bool:
 
 def _validate_published_graph_control(value: Mapping[str, Any]) -> bool:
     """Validate the safe, published shape of GraphJobExecutionControlResult."""
-    if value.get("schemaVersion") != 1 or value.get("operation") != "cancel":
+    if not _graph_v1(value.get("schemaVersion")) or value.get("operation") != "cancel":
         return False
     tree, rows = value.get("tree"), value.get("rows")
     if not isinstance(tree, Mapping) or not isinstance(rows, list):
         return False
-    if tree.get("schemaVersion") != 1 or not isinstance(tree.get("rootJob"), Mapping):
+    if not _graph_v1(tree.get("schemaVersion")) or not isinstance(tree.get("rootJob"), Mapping):
         return False
     bindings = tree.get("bindings")
-    if not isinstance(bindings, list) or not bindings or len(rows) != len(bindings):
+    if not isinstance(bindings, list) or not 1 <= len(bindings) <= 4096 or len(rows) != len(bindings):
         return False
-    if any(not isinstance(binding, Mapping) for binding in bindings):
+    # JobTreeProjection is root-first. Every row must correspond exactly to
+    # one unique binding. Do not expose any of that lineage to the browser.
+    expected = {}
+    for binding in bindings:
+        if not isinstance(binding, Mapping) or not isinstance(binding.get("job"), Mapping):
+            return False
+        key = binding["job"].get("jobId")
+        if (not isinstance(key, str) or not key.strip() or key in expected
+                or not _same_graph_value(binding.get("rootJob"), tree["rootJob"])):
+            return False
+        expected[key] = binding
+    if not _same_graph_value(bindings[0]["job"], tree["rootJob"]):
         return False
-    # Row identity is checked at the boundary without copying the opaque
-    # lineage details into the app projection.
-    binding_ids = {
-        binding.get("job", {}).get("jobId")
-        for binding in bindings
-        if isinstance(binding.get("job"), Mapping)
-    }
-    row_ids = {
-        row.get("binding", {}).get("job", {}).get("jobId")
-        for row in rows
-        if isinstance(row, Mapping) and isinstance(row.get("binding"), Mapping)
-        and isinstance(row["binding"].get("job"), Mapping)
-    }
-    return len(binding_ids) == len(bindings) and row_ids == binding_ids
+    for row in rows:
+        binding = row.get("binding") if isinstance(row, Mapping) else None
+        if not isinstance(binding, Mapping) or not isinstance(binding.get("job"), Mapping):
+            return False
+        key = binding["job"].get("jobId")
+        if not isinstance(key, str) or not _same_graph_value(expected.pop(key, None), binding):
+            return False
+    return not expected
 
 
 def _validated_publication(value: Mapping[str, Any]) -> dict[str, Any]:

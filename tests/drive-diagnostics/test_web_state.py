@@ -1135,6 +1135,190 @@ vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
         result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True)
         self.assertEqual(0, result.returncode, result.stderr)
 
+    def test_pending_graph_acquire_allows_one_frozen_cancel_without_stale_render(self):
+        script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const elements = new Map(), listeners = new Map(), requests = [];
+let submitResolve, cancelResolve;
+function element(id) {
+  if (!elements.has(id)) elements.set(id, {
+    value: '', hidden: false, href: '', textContent: '', children: [], dataset: {}, disabled: false,
+    addEventListener(type, callback) { listeners.set(`${id}:${type}`, callback); },
+    add(child) { this.children.push(child); }, append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; this.value = ''; },
+    removeAttribute(name) { delete this[name]; },
+  });
+  return elements.get(id);
+}
+function response(value) { return {ok: true, json: async () => value}; }
+const context = vm.createContext({
+  document: {getElementById: element, querySelectorAll: () => []},
+  Option: function(text, value) { this.text = text; this.value = value; }, URL,
+  AbortSignal: {timeout: () => ({})},
+  fetch: (url, options) => {
+    if (url === '/session') return Promise.resolve(response({csrf: 'test'}));
+    const request = JSON.parse(options.body); requests.push(request);
+    if (request.action === 'graphSubmitAcquire') return new Promise(resolve => { submitResolve = resolve; });
+    if (request.action === 'graphCancel') return new Promise(resolve => { cancelResolve = resolve; });
+    if (request.action === 'graphStatus') return Promise.resolve(response({isSuccess:true, action:'graphStatus'}));
+    return Promise.resolve(response({isSuccess: false, reasonCodes: ['unexpected_request']}));
+  },
+});
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
+(async () => {
+  const ticket = {connectionId: 'connection-1', graphKind: 'acquire', graphScopeId: 'scope:original', graphInvocationRef: 'a'.repeat(64)};
+  element('connection').value = ticket.connectionId;
+  const preparedPayload = context.graphAcquirePayload();
+  context.render('graphPrepareAcquire', {isSuccess: true, scopeId: ticket.graphScopeId, invocationRef: ticket.graphInvocationRef}, null, preparedPayload);
+  const submitPromise = listeners.get('graph-submit:click')();
+  await Promise.resolve();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].action, 'graphSubmitAcquire');
+  listeners.get('graph-cancel:click')();
+  assert.equal(requests.length, 1, 'an invalid pending key must not dispatch or overwrite the result');
+  assert.match(element('graph-cancel-status').textContent, /valid cancellation/);
+  element('graph-cancel-idempotency').value = 'cancel-001';
+  element('graph-scope-id').value = 'scope:changed-by-user';
+  listeners.get('graph-cancel:click')();
+  listeners.get('graph-cancel:click')();
+  await Promise.resolve();
+  assert.equal(requests.length, 2, 'duplicate clicks must not send a second cancel');
+  assert.equal(element('graph-cancel').disabled, true);
+  assert.equal(requests[1].action, 'graphCancel');
+  assert.deepEqual(requests[1].payload, {
+    connectionId: 'connection-1', graphKind: 'acquire', graphScopeId: 'scope:original',
+    graphInvocationRef: 'a'.repeat(64), idempotencyKey: 'cancel-001'
+  });
+  element('connection').value = 'connection-2';
+  listeners.get('connection:change')();
+  const accountChanged = element('graph-cancel-status').textContent;
+  const resultBeforeStaleSubmit = element('result').textContent;
+  cancelResolve(response({isSuccess: true, operation: 'cancel'}));
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(element('graph-cancel-status').textContent, accountChanged, 'late cancel must not render after account switch');
+  submitResolve(response({isSuccess: true, scopeId: 'scope:original', invocationRef: 'a'.repeat(64)}));
+  await submitPromise;
+  assert.equal(element('result').textContent, resultBeforeStaleSubmit, 'stale submit must not render');
+  assert.match(element('graph-cancel-status').textContent, /account changed/);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        app = Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js"
+        result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_pending_cancel_blocks_successful_submit_until_reconciliation(self):
+        script = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const elements = new Map(), listeners = new Map();
+let submitResolve, cancelResolve;
+function element(id) {
+  if (!elements.has(id)) elements.set(id, {value:'', hidden:false, href:'', textContent:'', children:[], dataset:{}, disabled:false,
+    addEventListener(type, callback) { listeners.set(`${id}:${type}`, callback); },
+    add(child) { this.children.push(child); }, append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; this.value = ''; }, removeAttribute(name) { delete this[name]; }});
+  return elements.get(id);
+}
+function response(value) { return {ok:true, json:async () => value}; }
+const requests = [];
+const context = vm.createContext({
+  document:{getElementById:element, querySelectorAll:() => []},
+  Option:function(text, value) { this.text=text; this.value=value; }, URL,
+  AbortSignal:{timeout:() => ({})},
+  fetch:(url, options) => {
+    if (url === '/session') return Promise.resolve(response({csrf:'test'}));
+    const request = JSON.parse(options.body); requests.push(request);
+    if (request.action === 'graphSubmitAcquire') return new Promise(resolve => { submitResolve = resolve; });
+    if (request.action === 'graphCancel') return new Promise(resolve => { cancelResolve = resolve; });
+    return Promise.resolve(response({isSuccess:false, reasonCodes:['unexpected_request']}));
+  }
+});
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
+(async () => {
+  element('connection').value = 'connection-1';
+  const payload = context.graphAcquirePayload();
+  context.render('graphPrepareAcquire', {isSuccess:true, scopeId:'scope:original', invocationRef:'a'.repeat(64)}, null, payload);
+  const submitPromise = listeners.get('graph-submit:click')();
+  await Promise.resolve();
+  element('graph-cancel-idempotency').value = 'cancel-002';
+  listeners.get('graph-cancel:click')();
+  await Promise.resolve();
+  element('graph-kind').value = 'browse';
+  element('graph-scope-id').value = 'scope:edited';
+  element('graph-invocation-ref').value = 'edited';
+  element('graph-cursor').value = '{"edited":true}';
+  submitResolve(response({isSuccess:true, action:'graphSubmitAcquire', scopeId:'scope:original', invocationRef:'a'.repeat(64)}));
+  await submitPromise;
+  const result = JSON.parse(element('result').textContent);
+  assert.equal(result.isSuccess, false);
+  assert.deepEqual(result.reasonCodes, ['graph_reconciliation_required']);
+  assert.match(element('status').textContent, /Reconcile graph status or watch/);
+  assert.equal(element('graph-scope-id').value, 'scope:original');
+  assert.equal(element('graph-invocation-ref').value, 'a'.repeat(64));
+  assert.equal(element('graph-kind').value, 'acquire');
+  assert.equal(element('graph-cursor').value, '');
+  const beforeDuplicateCancel = requests.length;
+  listeners.get('graph-cancel:click')();
+  assert.equal(requests.length, beforeDuplicateCancel, 'cancel stays disabled until reconciliation');
+  cancelResolve(response({isSuccess:true, operation:'cancel'}));
+  await Promise.resolve(); await Promise.resolve();
+  assert.match(element('graph-cancel-status').textContent, /Cancellation is unresolved/);
+  assert.equal(requests.filter(item => item.action === 'graphCancel').length, 1);
+  context.invalidateBrowseContext();
+  context.syncPendingGraphCancelButton();
+  assert.equal(element('graph-cancel').disabled, true, 'changing the view cannot reconcile an acquisition');
+  const ticket = context.graphRecoveryPayload().payload;
+  context.render('graphStatus', {isSuccess:true}, null, {...ticket, graphKind:'browse'});
+  context.syncPendingGraphCancelButton();
+  assert.equal(element('graph-cancel').disabled, true, 'browse status cannot reconcile acquisition');
+  context.render('graphStatus', {isSuccess:true}, null, ticket);
+  context.syncPendingGraphCancelButton();
+  assert.equal(element('graph-cancel').disabled, false);
+  assert.equal(element('graph-cancel-status').textContent, '');
+  context.render('graphPrepareAcquire', {isSuccess:true, scopeId:'scope:new', invocationRef:'f'.repeat(64)}, null, context.graphAcquirePayload());
+  const nextSubmit = listeners.get('graph-submit:click')();
+  await Promise.resolve();
+  submitResolve(response({isSuccess:true, action:'graphSubmitAcquire'}));
+  await nextSubmit;
+  assert.equal(element('graph-cancel-status').textContent, '', 'ordinary submission clears the in-flight hint');
+  assert.equal(element('graph-cancel').disabled, false);
+})().catch(error => { console.error(error); process.exitCode=1; });
+"""
+        app = Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js"
+        result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_pending_cancel_timeout_keeps_reconciliation_required(self):
+        script = r"""
+const assert=require('node:assert/strict'), fs=require('node:fs'), vm=require('node:vm');
+const elements=new Map(), listeners=new Map(); let submitResolve;
+function element(id){if(!elements.has(id))elements.set(id,{value:'',hidden:false,textContent:'',children:[],dataset:{},disabled:false,
+  addEventListener(type,callback){listeners.set(`${id}:${type}`,callback);},add(child){this.children.push(child);},append(...c){this.children.push(...c);},
+  replaceChildren(...c){this.children=c;this.value='';},removeAttribute(name){delete this[name];}});return elements.get(id);}
+function response(value){return {ok:true,json:async()=>value};}
+let cancelSignal;
+const context=vm.createContext({document:{getElementById:element,querySelectorAll:()=>[]},Option:function(t,v){this.text=t;this.value=v;},URL,
+  AbortSignal:{timeout:()=>({timeoutMarker:true})},fetch:(url,options)=>{if(url==='/session')return Promise.resolve(response({csrf:'test'}));
+    const request=JSON.parse(options.body); if(request.action==='graphSubmitAcquire')return new Promise(resolve=>{submitResolve=resolve;});
+    if(request.action==='graphCancel'){cancelSignal=options.signal;return Promise.reject(new Error('timeout'));}
+    return Promise.resolve(response({isSuccess:false,reasonCodes:['unexpected_request']}));}});
+vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),context);
+(async()=>{element('connection').value='connection-1';const payload=context.graphAcquirePayload();
+  context.render('graphPrepareAcquire',{isSuccess:true,scopeId:'scope:timeout',invocationRef:'b'.repeat(64)},null,payload);
+  const submitPromise=listeners.get('graph-submit:click')();await Promise.resolve();element('graph-cancel-idempotency').value='cancel-timeout';listeners.get('graph-cancel:click')();
+  await Promise.resolve();await Promise.resolve();assert.equal(cancelSignal.timeoutMarker,true);assert.match(element('graph-cancel-status').textContent,/response was unavailable/);assert.equal(element('graph-cancel').disabled,true);
+  submitResolve(response({isSuccess:true,action:'graphSubmitAcquire'}));await submitPromise;
+  context.render('graphPrepareAcquire',{isSuccess:true,scopeId:'scope:next',invocationRef:'d'.repeat(64)},null,payload);
+  context.syncPendingGraphCancelButton();
+  assert.equal(element('graph-cancel').disabled,false,'new acquisition has a separate ticket');
+  assert.equal(element('graph-cancel-status').textContent,'');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+"""
+        app = Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js"
+        result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
+
     def test_revoke_clears_connection_scoped_state_only_after_success(self):
         script = r"""
 const assert = require('node:assert/strict');

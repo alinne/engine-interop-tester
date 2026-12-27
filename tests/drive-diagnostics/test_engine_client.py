@@ -606,6 +606,7 @@ class DriveClientTests(unittest.TestCase):
         client = self.client()
         client._graph_bindings["browse"] = {
             "scopeId": "scope-cancel",
+            "rootJobId": "job-cancel",
             "invocationRef": "i" * 64,
             "connectionId": "conn-1",
         }
@@ -617,7 +618,12 @@ class DriveClientTests(unittest.TestCase):
                         client.execute("graphCancel", {"graphKind": "browse", "idempotencyKey": value})
             request.assert_not_called()
 
-        with mock.patch.object(client, "_request", return_value={"isSuccess": True, "operation": "cancel", "status": "Cancelling"}) as request:
+        job = {"jobId": "job-cancel"}
+        binding = {"job": job, "rootJob": job}
+        response = {"httpStatus": 200, "operation": "cancel", "schemaVersion": 1,
+                    "tree": {"schemaVersion": 1, "rootJob": job, "bindings": [binding]},
+                    "rows": [{"binding": binding}]}
+        with mock.patch.object(client, "_request", return_value=response) as request:
             result = client.execute("graphCancel", {"graphKind": "browse", "idempotencyKey": "v" * 128})
         self.assertTrue(result["isSuccess"])
         self.assertEqual({"idempotencyKey": "v" * 128}, request.call_args.kwargs["body"])
@@ -843,6 +849,9 @@ class DriveClientTests(unittest.TestCase):
             def __init__(self, *_args, **_kwargs):
                 self.sock = FakeSocket()
                 self.request_called = False
+
+            def _create_connection(self, *_args, **_kwargs):
+                raise AssertionError("TLS fixture must never dial")
 
             def connect(self):
                 self.connected = True

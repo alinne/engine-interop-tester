@@ -17,6 +17,11 @@ let folderRecords = new Map();
 let preparedGraph = null;
 let graphBrowsePage = null;
 const graphHistory = new Set();
+// A submitted acquire can outlive the browser request. Keep its immutable
+// ticket separate from activeRequest so one explicit cancellation cannot
+// replace or settle the submission response.
+let pendingGraphSubmission = null;
+let graphCancelLock = null;
 const byId = id => document.getElementById(id);
 const connectionId = () => byId("connection").value;
 function clearGraphPages() {
@@ -38,6 +43,32 @@ function clearResult(message = "Selection changed. Run an action to refresh the 
   byId("status").dataset.failed = "false";
   byId("status").textContent = message;
   byId("result").textContent = "No current result.";
+}
+function setGraphCancelStatus(message, failed = false) {
+  const element = byId("graph-cancel-status");
+  if (!element) return;
+  element.textContent = message;
+  element.dataset.failed = String(failed);
+}
+function syncPendingGraphCancelButton() {
+  const button = byId("graph-cancel");
+  if (!button) return;
+  const pending = pendingGraphSubmission;
+  if (!pending) {
+    button.disabled = !!(graphCancelLock || pendingActions || cleanupPending || checkStoppedRead);
+    return;
+  }
+  button.disabled = (
+    pending.invalidated || pending.cancelRequested
+    || pending.ticket.connectionId !== connectionId()
+  );
+}
+function restoreGraphTicket(ticket) {
+  if (!ticket || ticket.connectionId !== connectionId()) return;
+  byId("graph-kind").value = ticket.graphKind;
+  byId("graph-scope-id").value = ticket.graphScopeId;
+  byId("graph-invocation-ref").value = ticket.graphInvocationRef;
+  byId("graph-cursor").value = "";
 }
 function clearFiles({resetBrowse = true, clearArtifact = false} = {}) {
   selected = null;
@@ -81,6 +112,8 @@ function resetConnectionDrafts() {
   }
 }
 function resetFolders({clearResult: resetResult = false} = {}) {
+  graphCancelLock = null;
+  if (!pendingGraphSubmission) setGraphCancelStatus("");
   resetConnectionDrafts();
   byId("folder").replaceChildren(new Option("Load folders for this connection", ""));
   folderRecords = new Map();
@@ -387,6 +420,10 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
   }
   if (action === "graphPrepareBrowse" && !success) clearGraphPages();
   if (["graphPrepareBrowse", "graphPrepareAcquire"].includes(action) && success) {
+    if (action === "graphPrepareAcquire") {
+      graphCancelLock = null;
+      setGraphCancelStatus("");
+    }
     // Both snapshots use graphAcquirePayload's fixed order and normalization.
     // Keep the original intent local. Only the opaque ticket goes to submit.
     preparedGraph = {
@@ -403,6 +440,14 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
       ? "Graph watch advanced. Reconcile the result before starting another attempt."
       : "Graph status inspected. Reconcile the result before starting another attempt.";
     if (savedCursor) byId("status").textContent += " Watch will use the exact position saved by the local tester.";
+    const locked = graphCancelLock;
+    if (locked && payload.connectionId === locked.ticket.connectionId
+        && payload.graphKind === locked.ticket.graphKind
+        && payload.graphScopeId === locked.ticket.graphScopeId
+        && payload.graphInvocationRef === locked.ticket.graphInvocationRef) {
+      graphCancelLock = null;
+      setGraphCancelStatus("");
+    }
   }
   if (["graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse", "graphSubmitAcquire", "graphStatus", "graphWatch"].includes(action) && success) {
     if (typeof data.scopeId === "string") byId("graph-scope-id").value = data.scopeId;
@@ -499,6 +544,7 @@ async function checkCleanup() {
     readCancel.hidden = true;
     document.querySelectorAll("button, select").forEach(button => button.disabled = false);
     syncCatalogButton();
+    syncPendingGraphCancelButton();
   } catch (_) {
     // A lost status reply says nothing about the original read.
   } finally {
@@ -694,10 +740,14 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
   // rebind artifacts, graph recovery fields or pages from an older request.
   const request = {action, connection: connectionId()};
   activeRequest = request;
+  if (action === "graphSubmitAcquire" && pendingGraphSubmission && !pendingGraphSubmission.request) {
+    pendingGraphSubmission.request = request;
+  }
   const isCurrent = () => activeRequest === request && request.connection === connectionId();
   pendingActions++;
   const buttons = document.querySelectorAll("button, select");
   buttons.forEach(button => button.disabled = true);
+  if (action === "graphSubmitAcquire") syncPendingGraphCancelButton();
   byId("status").textContent = "Waiting for Engine…";
   try {
     let response;
@@ -726,6 +776,15 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
     if (typeof data?.isSuccess !== "boolean" || (response?.ok === false && data.isSuccess)) {
       data = {isSuccess: false, reasonCodes: ["diagnostic_response_invalid"]};
     }
+    const cancellationPending = action === "graphSubmitAcquire"
+      && pendingGraphSubmission?.request === request
+      && pendingGraphSubmission.cancelRequested;
+    if (cancellationPending) {
+      // A cancellation intent, including a timed-out or ambiguous response,
+      // prevents a submit reply from becoming an acquisition verdict. The
+      // original scope and invocation remain in the recovery fields below.
+      data = {action, isSuccess: false, reasonCodes: ["graph_reconciliation_required"]};
+    }
     if (action === "status" && data.isSuccess) {
       const id = data.connection?.connectionId;
       if (signInAttempt && data.state === signInAttempt && data.status === "connected"
@@ -752,9 +811,24 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
       }
     }
     render(action, data, null, payload, expectedConnection);
+    if (cancellationPending) {
+      byId("status").textContent = "Cancellation was requested or is uncertain. Reconcile graph status or watch before using the acquisition.";
+    }
   } catch (_) {
     if (isCurrent()) render(action, {isSuccess: false, reasonCodes: ["diagnostic_response_invalid"]});
   } finally {
+    if (action === "graphSubmitAcquire" && pendingGraphSubmission?.request === request) {
+      const submitted = pendingGraphSubmission;
+      const current = isCurrent() && !submitted.invalidated;
+      if (current) restoreGraphTicket(submitted.ticket);
+      if (current && submitted.cancelRequested) {
+        setGraphCancelStatus("Cancellation is unresolved. Check graph status before another attempt.");
+        graphCancelLock = {ticket: submitted.ticket};
+      } else if (current) {
+        setGraphCancelStatus("");
+      }
+      pendingGraphSubmission = null;
+    }
     if (activeRequest === request) activeRequest = null;
     pendingActions--;
     if (!pendingActions) {
@@ -762,6 +836,7 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
       else buttons.forEach(button => button.disabled = false);
     }
     syncCatalogButton();
+    syncPendingGraphCancelButton();
   }
 }
 function retainedArtifactPayload() {
@@ -787,8 +862,13 @@ function runRetained(action, extra = {}) {
 }
 document.querySelectorAll("[data-action]").forEach(button => button.addEventListener("click", () => run(button.dataset.action)));
 byId("connection").addEventListener("change", () => {
+  if (pendingGraphSubmission) {
+    pendingGraphSubmission.invalidated = true;
+    setGraphCancelStatus("The account changed. Reconcile the original graph from its owning account.", true);
+  }
   resetFolders({clearResult: true});
   byId("connection-hint").textContent = "Changing the connection clears the selection, file details, and action settings.";
+  syncPendingGraphCancelButton();
 });
 function invalidatePendingRead() {
   forgetRecovery();
@@ -941,7 +1021,7 @@ byId("graph-next-page").addEventListener("click", () => {
 });
 byId("graph-prepare-acquire").addEventListener("click", () => run("graphPrepareAcquire", graphAcquirePayload()));
 byId("graph-submit").addEventListener("click", () => {
-  if (checkStoppedRead) return;
+  if (pendingActions || cleanupPending || checkStoppedRead) return;
   const ticket = preparedGraph?.ticket;
   if (!ticket || ticket.connectionId !== connectionId()) {
     return render("graphSubmit", {isSuccess: false, reasonCodes: ["graph_not_prepared"]});
@@ -955,6 +1035,20 @@ byId("graph-submit").addEventListener("click", () => {
     return;
   }
   preparedGraph = null;
+  if (ticket.graphKind === "acquire") {
+    pendingGraphSubmission = {
+      ticket: Object.freeze({
+        connectionId: ticket.connectionId,
+        graphKind: "acquire",
+        graphScopeId: ticket.graphScopeId,
+        graphInvocationRef: ticket.graphInvocationRef
+      }),
+      invalidated: false,
+      cancelRequested: false,
+      request: null
+    };
+    setGraphCancelStatus("Cancellation is available while Engine processes this acquire.");
+  }
   return run(ticket.graphKind === "browse" ? "graphSubmitBrowse" : "graphSubmitAcquire", ticket);
 });
 byId("graph-status").addEventListener("click", () => {
@@ -970,7 +1064,59 @@ byId("graph-watch").addEventListener("click", () => {
 byId("graph-cancel").addEventListener("click", () => {
   const idempotencyKey = byId("graph-cancel-idempotency").value.trim();
   if (!/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey)) {
+    if (pendingGraphSubmission) {
+      setGraphCancelStatus("Enter a valid cancellation idempotency key.", true);
+      return;
+    }
     return render("graphCancel", {isSuccess: false, reasonCodes: ["graph_cancel_idempotency_key_required"]});
+  }
+  const pending = pendingGraphSubmission;
+  if (pending) {
+    const ticket = pending.ticket;
+    if (pending.invalidated || ticket.connectionId !== connectionId()) {
+      setGraphCancelStatus("The account changed. Reconcile the original graph from its owning account.", true);
+      return;
+    }
+    if (pending.cancelRequested) return;
+    pending.cancelRequested = true;
+    syncPendingGraphCancelButton();
+    setGraphCancelStatus("Sending cancellation request…");
+    const payload = {
+      connectionId: ticket.connectionId,
+      graphKind: "acquire",
+      graphScopeId: ticket.graphScopeId,
+      graphInvocationRef: ticket.graphInvocationRef,
+      idempotencyKey
+    };
+    // This request intentionally does not call run(). It cannot replace the
+    // submit request, render its late response, or infer graph settlement.
+    fetch("/action", {method: "POST", credentials: "same-origin", signal: AbortSignal.timeout(5000),
+      headers: {"Content-Type": "application/json", "X-Drive-CSRF": csrf},
+      body: JSON.stringify({action: "graphCancel", payload})})
+      .then(async response => {
+        const data = await response.json();
+        if (!response.ok || typeof data?.isSuccess !== "boolean") throw new Error("diagnostic_response_invalid");
+        if (pendingGraphSubmission !== pending || pending.invalidated || connectionId() !== ticket.connectionId) return;
+        if (data.isSuccess) {
+          setGraphCancelStatus("Cancellation requested. Reconcile graph status or watch before another attempt.");
+        } else {
+          setGraphCancelStatus("Cancellation was refused. Reconcile graph status before retrying.", true);
+        }
+      })
+      .catch(() => {
+        if (pendingGraphSubmission !== pending || pending.invalidated || connectionId() !== ticket.connectionId) return;
+        setGraphCancelStatus("Cancellation response was unavailable. Reconcile graph status before retrying.", true);
+      })
+      .finally(() => {
+        if (pendingGraphSubmission === pending) {
+          syncPendingGraphCancelButton();
+        }
+      });
+    return;
+  }
+  if (graphCancelLock) {
+    setGraphCancelStatus("Cancellation is unresolved. Check graph status or watch before another attempt.", true);
+    return;
   }
   const recovery = graphRecoveryPayload();
   if (recovery.error || !connectionId()) {

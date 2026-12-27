@@ -2478,17 +2478,44 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         )
         self.assertTrue(completed["isSuccess"])
 
+    @staticmethod
+    def _cancel_reply():
+        job = {"jobId": "job-2"}
+        binding = {"job": job, "rootJob": job}
+        return {"httpStatus": 200, "operation": "cancel", "schemaVersion": 1,
+                "tree": {"schemaVersion": 1, "rootJob": job, "bindings": [binding]},
+                "rows": [{"binding": binding}]}
+
+    def test_graph_cancel_requires_a_complete_root_bound_control_acknowledgement(self):
+        valid = self._cancel_reply()
+        tree, rows = valid["tree"], valid["rows"]
+        for patch in ({"httpStatus": 202}, {"httpStatus": None, "isSuccess": True},
+                      {"isSuccess": False}, {"schemaVersion": True}, {"tree": {}}, {"rows": []},
+                      {"tree": {**tree, "rootJob": {}}},
+                      {"tree": {**tree, "bindings": tree["bindings"] * 2}, "rows": rows * 2},
+                      {"rows": [{"binding": {"job": {"jobId": []}}}]},
+                      {"rows": [{"binding": {**tree["bindings"][0], "extra": 1}}]},
+                      {"tree": {**tree, "schemaVersion": True}}, {"operation": "other"}):
+            self.client._graph_bindings["browse"] = {"scopeId": "scope-2", "invocationRef": "c" * 64,
+                                                     "rootJobId": "job-2"}
+            with self.subTest(patch=patch), mock.patch.object(self.client, "_request", return_value={**valid, **patch}):
+                result = self.client.execute("graphCancel", {"graphKind": "browse", "idempotencyKey": "cancel-1"})
+                self.assertFalse(result["isSuccess"])
+                self.assertNotIn("tree", result)
+                self.assertNotIn("rows", result)
+
     def test_graph_cancel_sends_only_idempotency_intent_and_uses_bound_ticket(self):
         prepare = {"isSuccess": True, "invocationRef": "c" * 64, "scopeId": "scope-2",
                    "rootJobId": "job-2", "graphHash": "d" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
-        response = {"isSuccess": True, "operation": "cancel", "status": "Cancelling"}
+        response = self._cancel_reply()
         with mock.patch.object(self.client, "_request", side_effect=[prepare, response]) as request:
             self.client.execute("graphPrepareBrowse", {"connectionId": "conn-1", "locationKind": "my_drive_root"})
             cancel_result = self.client.execute("graphCancel", {"graphKind": "browse", "idempotencyKey": "cancel-1"})
         self.assertEqual("/engine/v1/graph-jobs/tenants/tenant/scopes/scope-2/invocations/" + "c" * 64 + "/cancel", request.call_args_list[1].args[1])
         self.assertEqual({"idempotencyKey": "cancel-1"}, request.call_args_list[1].kwargs["body"])
         self.assertEqual("cancel", cancel_result["operation"])
-        self.assertEqual(["Cancelling"], cancel_result["graphStatuses"])
+        self.assertTrue(cancel_result["isSuccess"])
+        self.assertNotIn("graphStatuses", cancel_result)
 
     def test_graph_cancel_requires_bounded_idempotency_intent(self):
         self.client._graph_bindings["browse"] = {"scopeId": "scope", "invocationRef": "e" * 64}
@@ -2741,7 +2768,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         self.client._connection_ids = {"conn-1"}
         self.client._graph_bindings["acquire"] = {"connectionId": "conn-1", "tenantId": "tenant",
                                                    "scopeId": "scope-acquire", "invocationRef": invocation,
-                                                   "requestBody": {"connectionId": "conn-1"},
+                                                   "requestBody": {"connectionId": "conn-1", "maximumDurationSeconds": 60},
                                                    "submitted": False, "statusTerminal": False}
         mismatched = {"isSuccess": True, "invocationRef": "2" * 64, "scopeId": "scope-acquire",
                       "status": "Completed", "output": {"artifactId": "wrong-artifact"}}

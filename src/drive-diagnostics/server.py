@@ -1,10 +1,13 @@
 """Loopback-only presentation bridge; Engine remains the connection authority."""
+from contextlib import contextmanager
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import re
 import secrets
+import socket
+from socketserver import ThreadingMixIn
 import threading
 import time
 from urllib.parse import urlsplit, parse_qs
@@ -111,14 +114,67 @@ class _Read:
         return not self.worker.is_alive()
 
 
-class _LoopbackServer(HTTPServer):
-    # One short local request at a time. The read owner remains exclusive
-    # through the final pre/post comparison and socket/timer cleanup.
+class _LoopbackServer(ThreadingMixIn, HTTPServer):
+    # Bound even unauthenticated sockets. Only a ticket-matched cancellation
+    # may reach the client alongside an inline acquisition.
     current_read = None
+    input_seconds = 5
     read_idle_seconds = 15
     expired_ticket = None
+    active = None
+    cancelling = False
+    closing = False
+
+    def __init__(self, address, handler, client):
+        self._slots = threading.BoundedSemaphore(6)
+        self._gate = threading.Lock()
+        self._client = client
+        super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    @contextmanager
+    def dispatch(self, action):
+        with self._gate:
+            if self.closing or self.cancelling:
+                slot = None
+            elif self.active is None:
+                self.active = action
+                slot = "primary"
+            elif self.active == "graphSubmitAcquire" and action == "graphCancel":
+                self.cancelling = True
+                slot = "cancel"
+            else:
+                slot = None
+        try:
+            yield slot
+        finally:
+            with self._gate:
+                if slot == "primary":
+                    self.active = None
+                elif slot == "cancel":
+                    self.cancelling = False
 
     def service_actions(self):
+        with self._gate:
+            if self.active is None and not self.cancelling and not self.closing:
+                self.expire_read()
+
+    def expire_read(self):
         read = self.current_read
         now = time.monotonic()
         if self.expired_ticket and now >= self.expired_ticket[1]:
@@ -142,15 +198,22 @@ class _LoopbackServer(HTTPServer):
         return True
 
     def server_close(self):
+        with self._gate:
+            self.closing = True
+        if hasattr(self._client, "stop_transports"):
+            self._client.stop_transports()
+        read = self.current_read
+        if read is not None:
+            read.control.cancel()
+        # ThreadingMixIn joins both original request handlers before we
+        # inspect a possibly just-started read or release its ticket.
+        super().server_close()
         self.expired_ticket = None
-        try:
-            if self.current_read:
-                self.current_read.control.cancel()
-                if not self.current_read.joined(5):
-                    raise RuntimeError("verified_read_shutdown_unconfirmed")
-                self.current_read = None
-        finally:
-            super().server_close()
+        if self.current_read:
+            self.current_read.control.cancel()
+            if not self.current_read.joined(5):
+                raise RuntimeError("verified_read_shutdown_unconfirmed")
+            self.current_read = None
 
 
 def make_server(client, port=8765):
@@ -161,6 +224,22 @@ def make_server(client, port=8765):
         def setup(self):
             super().setup()
             self.connection.settimeout(5)
+
+        def handle(self):
+            # A per-read timeout alone cannot stop a trickle of request
+            # headers. Allow one bounded request per socket, including its body.
+            def stop_input():
+                try:
+                    self.connection.shutdown(socket.SHUT_RD)
+                except OSError:
+                    pass
+            timer = self.input_deadline = threading.Timer(self.server.input_seconds, stop_input)
+            timer.start()
+            try:
+                super().handle()
+            finally:
+                timer.cancel()
+                timer.join()
 
         def log_message(self, *args):
             # Provider state, file names and account identifiers never enter access logs.
@@ -197,12 +276,16 @@ def make_server(client, port=8765):
                 return False
 
         def do_GET(self):
+            self.input_deadline.cancel()
             if not self.host_allowed():
                 return self.reject()
             # Only the fixed OAuth return accepts a cross-site navigation.
             # Its Engine-issued state replaces the Strict cookie here only.
             if urlsplit(self.path).path == "/oauth/callback/google-drive":
-                return self.oauth_callback()
+                with self.server.dispatch("callback") as slot:
+                    if not slot:
+                        return self.reject(409, "diagnostic_request_busy")
+                    return self.oauth_callback()
             if self.headers.get("Sec-Fetch-Site") == "cross-site":
                 return self.reject()
             if self.path == "/session":
@@ -210,8 +293,10 @@ def make_server(client, port=8765):
                     return self.reject()
                 # An account switch can strand an old ticket. Observe only
                 # worker lifetime, without renewing it or consuming its result.
-                read = self.server.current_read
-                return self.send_body(200, {"csrf": csrf, "readBusy": read is not None and not read.joined()})
+                with self.server._gate:
+                    read = self.server.current_read
+                    busy = self.server.active is not None or self.server.cancelling or (read is not None and not read.joined())
+                return self.send_body(200, {"csrf": csrf, "readBusy": busy})
             assets = {"/": ("index.html", "text/html; charset=utf-8"),
                       "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                       "/style.css": ("style.css", "text/css; charset=utf-8")}
@@ -250,7 +335,7 @@ def make_server(client, port=8765):
                     or not isinstance(payload["readId"], str)
                     or not re.fullmatch(r"[0-9a-f]{32}", payload["readId"])):
                 return self.reject(400)
-            self.server.service_actions()
+            self.server.expire_read()
             read = self.server.current_read
             expired = self.server.expired_ticket
             if expired and secrets.compare_digest(expired[0], payload["readId"]):
@@ -308,13 +393,20 @@ def make_server(client, port=8765):
             if self.headers.get_content_type() != "application/json":
                 return self.reject(415)
             try:
-                request = json.loads(self.rfile.read(length))
+                raw = self.rfile.read(length)
+                self.input_deadline.cancel()
+                if len(raw) != length:
+                    return self.reject(400)
+                request = json.loads(raw)
                 if (not isinstance(request, dict) or set(request) - {"action", "payload"}
                         or not isinstance(request.get("action"), str) or request["action"] not in ACTIONS):
                     return self.reject(400, "diagnostic_action_not_allowed")
                 payload = request.get("payload", {})
                 if request["action"] in _READ_QUERY:
-                    return self.read_query(request["action"], payload)
+                    with self.server.dispatch(request["action"]) as slot:
+                        if not slot:
+                            return self.reject(409, "diagnostic_request_busy")
+                        return self.read_query(request["action"], payload)
                 if not _valid_payload(payload):
                     return self.reject(400)
                 # Browse is metadata-only, and acquisition is always an
@@ -346,12 +438,18 @@ def make_server(client, port=8765):
                         return self.reject(400, "browse_location_invalid")
             except (ValueError, TimeoutError):
                 return self.reject(400)
-            if not self.server.can_dispatch():
-                return self.reject(409, "engine_read_in_progress")
             try:
-                if action in {"verifiedReadBegin", "dicomFrameBegin"}:
-                    return self.begin_read(payload, "dicomFrame" if action == "dicomFrameBegin" else "verifiedRead")
-                result = client.execute(action, payload)
+                with self.server.dispatch(action) as slot:
+                    if not slot:
+                        return self.reject(409, "diagnostic_request_busy")
+                    if slot == "cancel":
+                        result = client.execute(action, payload, during_submit=True)
+                    else:
+                        if not self.server.can_dispatch():
+                            return self.reject(409, "engine_read_in_progress")
+                        if action in {"verifiedReadBegin", "dicomFrameBegin"}:
+                            return self.begin_read(payload, "dicomFrame" if action == "dicomFrameBegin" else "verifiedRead")
+                        result = client.execute(action, payload)
             except ValueError as error:
                 # DriveClientError is a sanitized, UI-safe validation reason.
                 # Preserve it so the browser can correct the request, while
@@ -364,7 +462,7 @@ def make_server(client, port=8765):
                 result = {"isSuccess": False, "reasonCodes": ["diagnostic_request_failed"]}
             self.send_body(200, result)
 
-    return _LoopbackServer(("127.0.0.1", port), Handler)
+    return _LoopbackServer(("127.0.0.1", port), Handler, client)
 
 
 if __name__ == "__main__":
