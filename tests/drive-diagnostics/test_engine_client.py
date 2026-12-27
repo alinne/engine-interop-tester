@@ -39,6 +39,18 @@ CONTRACTS = {
 }
 
 
+OWNER = {"tenantId": "tenant", "workspaceId": "workspace", "userId": "user",
+         "teamId": None, "productionId": None}
+SIGNED_IN = {"connectionId": "conn-1", "providerId": "google-drive", "ownerScope": OWNER,
+             "signInMode": "user_oauth", "credentialState": "configured"}
+CONNECTED = {"isSuccess": True, "providerId": "google-drive", "state": "opaque-state",
+             "status": "connected", "connection": SIGNED_IN, "reasonCodes": []}
+READY = {"connectionId": "conn-1", "providerId": "google-drive", "ownerScope": OWNER,
+         "mode": "user_oauth", "credentialState": "configured", "state": "ready", "hasCredentialRef": True}
+START = {"isSuccess": True, "providerId": "google-drive", "state": "opaque-state", "status": "pending",
+         "authorizationUrl": "https://accounts.google.com/o/oauth2/v2/auth?client_id=test&state=opaque-state"}
+
+
 class EngineHandler(BaseHTTPRequestHandler):
     calls: list[tuple[str, str, dict]] = []
     consumer_ids: list[str | None] = []
@@ -97,12 +109,12 @@ class EngineHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(text)
         elif route == "/status":
-            self._reply(200, {"isSuccess": True, "providerId": "google-drive", "state": "opaque-state", "status": "connected"})
+            self._reply(200, CONNECTED)
         elif route == "/connections":
             if EngineHandler.mode == "actual-shape":
-                self._reply(200, {"connections": [{"connectionId": "conn-1", "providerId": "google-drive", "credentialState": "available"}], "capturedAtUtc": "2026-11-18T00:00:00Z"})
+                self._reply(200, {"connections": [READY], "capturedAtUtc": "2026-11-18T00:00:00Z"})
             else:
-                self._reply(200, EngineHandler.connections_payload or {"isSuccess": True, "connections": [{"connectionId": "conn-1", "providerId": "google-drive", "credentialRef": "secret://never"}]})
+                self._reply(200, EngineHandler.connections_payload or {"isSuccess": True, "connections": [{**READY, "credentialRef": "secret://never"}]})
         else:
             self._reply(404, {"message": "unknown"})
 
@@ -128,7 +140,7 @@ class EngineHandler(BaseHTTPRequestHandler):
             })
             return
         if self.path == "/start":
-            self._reply(200, {"isSuccess": True, "providerId": "google-drive", "state": "opaque-state", "status": "pending", "authorizationUrl": "https://accounts.google.com/o/oauth2/v2/auth?client_id=test"})
+            self._reply(200, START)
         elif self.path == "/collections":
             self._reply(200, EngineHandler.collections_payload or {"isSuccess": True, "collections": [{"collectionId": "folder-1", "displayName": "Shared"}]})
         elif self.path == "/assets":
@@ -319,6 +331,85 @@ class DriveClientTests(unittest.TestCase):
         self.assertTrue(EngineHandler.consumer_ids)
         self.assertTrue(all(value == "consumer-test" for value in EngineHandler.consumer_ids))
 
+    def test_signin_matches_only_current_status_and_fresh_operational_list(self):
+        client = self.client()
+        EngineHandler.connections_payload = {
+            "capturedAtUtc": "2026-11-18T00:00:00Z",
+            "connections": [{**READY, "connectionId": "older"}, READY, {**READY, "connectionId": "newer"}],
+            "signedInConnectionId": "older",
+        }
+        self.assertNotIn("signedInConnectionId", client.execute("connections"))
+        client.execute("start")
+        status = client.execute("status")
+        self.assertEqual({"providerId": "google-drive", "connectionId": "conn-1"}, status["connection"])
+        with self.assertRaisesRegex(DriveClientError, "unknown_connection_reference"):
+            client.execute("collections", {"connectionId": "conn-1"})
+        roster = client.execute("connections")
+        self.assertEqual("conn-1", roster["signedInConnectionId"])
+        self.assertEqual(["older", "conn-1", "newer"], [row["connectionId"] for row in roster["connections"]])
+        self.assertNotIn("ownerScope", json.dumps(roster))
+        client.execute("start")
+        self.assertNotIn("signedInConnectionId", client.execute("connections"))
+
+    def test_signin_start_requires_a_single_corresponding_google_state(self):
+        client = self.client()
+        url = START["authorizationUrl"]
+        for changes in ({"providerId": "dropbox"}, {"status": "connected"}, {"httpStatus": 202},
+                        {"reasonCodes": ["denied"]}, {"authorizationUrl": url.split("&")[0]},
+                        {"authorizationUrl": url + "&state=opaque-state"}, {"state": "different"}):
+            with self.subTest(changes=changes), mock.patch.object(
+                    client, "_request", return_value={"httpStatus": 200, **START, **changes}):
+                result = client.execute("start")
+                self.assertFalse(result["isSuccess"])
+                self.assertNotIn("authorizationUrl", result)
+                self.assertEqual(["authorization_not_started"], client.execute("status")["reasonCodes"])
+
+    def test_signin_status_rejects_stale_or_contradictory_confirmation(self):
+        client = self.client()
+        client.execute("start")
+        bad_records = [{"connection": {**SIGNED_IN, **changes}} for changes in (
+            {"ownerScope": {**OWNER, key: "another"}} for key in OWNER)]
+        bad_records.extend({"connection": {**SIGNED_IN, **changes}} for changes in (
+            {"connectionId": " "}, {"providerId": "dropbox"}, {"signInMode": "other"},
+            {"credentialState": "revoked"}, {"ownerScope": None}))
+        for changes in [*bad_records, {"connection": None}, {"status": "pending"}, {"state": "superseded"},
+                        {"providerId": "other"}, {"httpStatus": 202}, {"reasonCodes": ["permission_denied"]}]:
+            with self.subTest(changes=changes):
+                self.assertTrue(client.execute("status")["isSuccess"])
+                with mock.patch.object(client, "_request", return_value={"httpStatus": 200, **CONNECTED, **changes}):
+                    result = client.execute("status")
+                self.assertFalse(result["isSuccess"])
+                self.assertNotIn("connection", result)
+                self.assertNotIn("signedInConnectionId", client.execute("connections"))
+        for phase in ("pending", "processing"):
+            with mock.patch.object(client, "_request", return_value={
+                    "httpStatus": 200, **CONNECTED, "status": phase, "isSuccess": False, "connection": None}):
+                result = client.execute("status")
+            self.assertFalse(result["isSuccess"])
+            self.assertEqual(phase, result["status"])
+            self.assertNotIn("connection", result)
+
+    def test_signin_unusable_ambiguous_or_absent_connections_never_bind(self):
+        client = self.client()
+        client.execute("start")
+        client.execute("status")
+        unusable = [[{**READY, **changes}] for changes in (
+            {"providerId": "another"}, {"ownerScope": {**OWNER, "userId": "different"}},
+            {"ownerScope": None}, {"state": "disabled"}, {"credentialState": "refresh_required"},
+            {"mode": "other"}, {"hasCredentialRef": 1}, {"state": None}, {"credentialState": {"private": 1}})]
+        for rows in [*unusable, [], [READY, READY], [READY, {**READY, "providerId": "different"}]]:
+            with self.subTest(rows=rows):
+                EngineHandler.connections_payload = {"isSuccess": True, "connections": rows}
+                result = client.execute("connections")
+                self.assertNotIn("signedInConnectionId", result)
+                self.assertFalse(result.get("connections"))
+                with self.assertRaisesRegex(DriveClientError, "unknown_connection_reference"):
+                    client.execute("collections", {"connectionId": "conn-1"})
+        for changes in ({"httpStatus": 202}, {"reasonCodes": ["denied"]}, {"connections": [READY, None]}):
+            with mock.patch.object(client, "_request", return_value={
+                    "httpStatus": 200, "isSuccess": True, "connections": [READY], **changes}):
+                self.assertFalse(client.execute("connections")["isSuccess"])
+
     def test_new_authorization_attempt_invalidates_previous_account_bindings(self):
         for outcome in ("success", "semantic-failure", "transport-failure"):
             with self.subTest(outcome=outcome):
@@ -436,7 +527,7 @@ class DriveClientTests(unittest.TestCase):
     def test_connection_refresh_replaces_and_invalidates_old_bindings(self):
         client = self.client()
         client.execute("connections")
-        EngineHandler.connections_payload = {"isSuccess": True, "connections": [{"connectionId": "conn-2", "providerId": "google-drive"}]}
+        EngineHandler.connections_payload = {"isSuccess": True, "connections": [{**READY, "connectionId": "conn-2"}]}
         client.execute("connections")
         with self.assertRaisesRegex(DriveClientError, "unknown_connection_reference"):
             client.execute("collections", {"connectionId": "conn-1"})
@@ -457,11 +548,10 @@ class DriveClientTests(unittest.TestCase):
         EngineHandler.connections_payload = {
             "isSuccess": True,
             "connections": [{
-                "connectionId": "conn-1",
-                "providerId": "google-drive",
+                **READY,
                 "requiredScopes": ["drive.readonly"],
                 "reasonCodes": ["ready"],
-                "credentialState": {"token": "secret"},
+                "credentialRef": {"token": "secret"},
                 "metadata": {"secret": "must-not-leak"},
             }],
         }
@@ -469,7 +559,9 @@ class DriveClientTests(unittest.TestCase):
         record = result["connections"][0]
         self.assertEqual(record["requiredScopes"], ["drive.readonly"])
         self.assertEqual(record["reasonCodes"], ["ready"])
-        self.assertNotIn("credentialState", record)
+        self.assertNotIn("credentialRef", record)
+        self.assertNotIn("credentialState", DriveClient._sanitize("connections", {
+            "connections": [{"credentialState": {"token": "secret"}}]})["connections"][0])
         self.assertNotIn("metadata", record)
 
         EngineHandler.collections_payload = {
@@ -492,7 +584,7 @@ class DriveClientTests(unittest.TestCase):
         EngineHandler.connections_payload = {
             "isSuccess": True,
             "connections": [
-                {"connectionId": "conn-1", "providerId": "google-drive"},
+                READY,
                 {"connectionId": "evil", "providerId": "dropbox"},
             ],
         }

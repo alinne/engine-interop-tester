@@ -347,7 +347,7 @@ class FrameCheckTests(unittest.TestCase):
         status = {"contractVersion": 1, "status": "Completed", "nextCursor": fixtures.observation_cursor("scope-status"),
                   "projection": fixtures.observation_projection("scope-status", state="succeeded", artifacts=[handle])}
         responses = {
-            "connections": {"connections": [{"providerId": "google-drive", "connectionId": "conn-1"}],
+            "connections": {"connections": [transport.ready_connection("conn-1")],
                             "capturedAtUtc": "2026-11-19T20:00:00Z"},
             "browse": {"isSuccess": True, "connectionId": "conn-1", "result": {
                 "isSuccess": True, "collections": [],

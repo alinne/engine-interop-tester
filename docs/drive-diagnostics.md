@@ -32,8 +32,13 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
 2. Start Engine-owned authorization, follow the validated Google consent link, return here and check
    the Engine-owned callback result. A fixed loopback return relays the callback to Engine;
    this app performs no provider token exchange.
-3. Load the owner's operational Google Drive connections. A callback's connected record alone is not
-   treated as proof that the operational connection registry is ready.
+3. Choose **Check sign-in result** in the tab where sign-in started. The tester checks the current
+   authorization attempt and owner, then loads a fresh list of operational Drive connections.
+   **Just signed in** marks the one matching ID when Engine reports it ready with configured
+   Google OAuth credentials. If the match is missing or ambiguous, the selection stays blank.
+   Check the result again once Engine is ready. **Refresh connections** loads saved choices
+   without selecting one. Only ready connections for the exact configured owner appear.
+   The tester keeps the consent URL and OAuth state out of the diagnostic panel.
 4. Select a connection and browse My Drive, Shared with me, Shared drives, or a selected shared-drive
    folder through the optional canonical browse projection. Continuation cursors are sent back only
    with the same connection, location, page size and browse mode. The tester rejects repeated

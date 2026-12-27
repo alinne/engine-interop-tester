@@ -38,6 +38,12 @@ PAYLOAD = b"fixture-bytes"
 OPS = json.loads(MODULE.with_name("contracts.json").read_text())["operations"]
 
 
+def ready_connection(connection_id):
+    return {"connectionId": connection_id, "providerId": "google-drive",
+            "ownerScope": {"tenantId": "tenant", "workspaceId": "workspace", "userId": "fixture-user"},
+            "state": "ready", "mode": "user_oauth", "credentialState": "configured", "hasCredentialRef": True}
+
+
 def route(name):
     return OPS[name]["path"].replace("{artifactId}", "artifact-1")
 
@@ -132,11 +138,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             item = {**doc, "tenantId": {"value": "tenant"}, "artifactId": {"value": "artifact-1"}}
             data = json.dumps({"isSuccess": True, "publication": {"record": item}}).encode()
         elif self.command == "POST" and path == route("start"):
-            data = json.dumps({"isSuccess": True, "state": "simulated",
-                               "authorizationUrl": "https://accounts.google.com/o/oauth2/v2/auth"}).encode()
+            data = json.dumps({"isSuccess": True, "state": "simulated", "providerId": "google-drive",
+                               "status": "pending", "authorizationUrl":
+                               "https://accounts.google.com/o/oauth2/v2/auth?state=simulated"}).encode()
+        elif self.command == "GET" and path == route("status"):
+            if self.path != route("status") + "?state=simulated":
+                raise AssertionError("unexpected attempt")
+            row = ready_connection("conn-2")
+            data = json.dumps({"isSuccess": True, "state": "simulated", "providerId": "google-drive",
+                               "status": "connected", "reasonCodes": [], "connection": {
+                                   "connectionId": row["connectionId"], "providerId": row["providerId"],
+                                   "ownerScope": row["ownerScope"], "credentialState": row["credentialState"],
+                                   "signInMode": row["mode"]}}).encode()
         elif self.command == "GET" and path == route("connections"):
             data = json.dumps({"capturedAtUtc": "2026-11-18T12:00:00Z",
-                               "connections": [{"connectionId": "conn-2", "providerId": "google-drive"}]}).encode()
+                               "connections": [ready_connection("conn-2")]}).encode()
         elif self.command == "POST" and path == route("browse"):
             request = json.loads(body)
             if request["connectionId"] != "conn-2" or request["location"] != {"locationKind": "shared_with_me"}:
@@ -798,6 +814,24 @@ class DriveReadTransport(unittest.TestCase):
         self.assertNotEqual(new, handle["readId"])
         post("verifiedReadCancel", handle, status=404)
         self.assertTrue(self.wait_ui_read(post, {"readId": new})["isSuccess"])
+
+    def test_browser_signin_requires_fresh_roster_before_browsing_over_tls(self):
+        post, _, _ = self.read_bridge("normal", acquire=False)
+        self.assertTrue(post("start", {})["isSuccess"])
+        # A saved account could have been loaded in another tab during consent.
+        self.assertNotIn("signedInConnectionId", post("connections", {}))
+        result = post("status", {})
+        self.assertTrue(result["isSuccess"], result)
+        self.assertEqual(result["connection"]["connectionId"], "conn-2")
+        location = {"locationKind": "shared_with_me", "connectionId": "conn-2"}
+        self.assertFalse(post("browse", location)["isSuccess"])
+        roster = post("connections", {})
+        self.assertEqual(roster["signedInConnectionId"], "conn-2")
+        self.assertNotIn("ownerScope", json.dumps([result, roster]))
+        self.assertFalse(post("browse", {**location, "connectionId": "conn-1"})["isSuccess"])
+        self.assertTrue(post("browse", location)["isSuccess"])
+        self.assertEqual(self.srv.calls, [route(name) for name in
+                         ("start", "connections", "status", "connections", "browse")])
 
     def test_browser_switch_after_abandoned_read_forgets_old_result_and_receipts(self):
         post, ticket, server, _ = self.begin_ui_read("progress")

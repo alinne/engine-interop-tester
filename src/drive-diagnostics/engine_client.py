@@ -487,6 +487,7 @@ class DriveClient:
         self._contracts_path = Path(contracts_path) if contracts_path else Path(__file__).with_name("contracts.json")
         self._callback_state: str | None = None
         self._state: str | None = None
+        self._signed_in_id: str | None = None
         self._connection_ids: set[str] = set()
         self._collection_ids: dict[str, set[str]] = {}
         self._asset_ids: dict[str, set[str]] = {}
@@ -551,12 +552,17 @@ class DriveClient:
             raise DriveClientError("unsupported_drive_action")
         if action in _OPTIONAL_ACTIONS and not self._has_operation(action):
             return {"action": action, "isSuccess": False, "reasonCodes": ["capability_unavailable"]}
-        if action == "start":
-            # Starting over may select another Google account. Invalidate the
-            # previous attempt before any fallible contract or network work.
-            self._state = None
-            self._callback_state = None
-            self._clear_connection_bindings()
+        if action in {"start", "status", "connections"}:
+            # A saved roster can be refreshed while consent is in progress.
+            # Neither an attempt nor its status can authorize those old IDs.
+            with self._read_lock:
+                if action == "start":
+                    self._state = self._callback_state = None
+                if action != "connections":
+                    self._signed_in_id = None
+                self._clear_connection_bindings()
+                epoch = self._binding_epoch
+                attempt = self._state
         operation = self._operation_for_action(action)
         if action in {"dicomCatalog", "dicomFrame"}:
             control = read_control or VerifiedReadControl()
@@ -587,9 +593,9 @@ class DriveClient:
                 "requestedByActorId": self.config.user_id,
             }
         elif action == "status":
-            if not self._state:
+            if not attempt:
                 return {"action": action, "isSuccess": False, "reasonCodes": ["authorization_not_started"]}
-            query = {"state": self._state}
+            query = {"state": attempt}
         elif action == "connections":
             query = self.config.owner_scope
         elif action in {"collections", "assets", "browse", "acquire", "inspect", "verifiedRead", "verify", "materialize", "release", "delete", "revoke",
@@ -658,10 +664,6 @@ class DriveClient:
                 binding["submitted"] = True
                 binding["statusTerminal"] = False
 
-        if action == "connections":
-            # Treat every refresh attempt as a binding boundary.  A failed or
-            # malformed refresh must not leave the UI able to use old refs.
-            self._clear_connection_bindings()
         selected_connection = route_body.get("connectionId") if isinstance(route_body, Mapping) else None
         if action == "verifiedRead":
             artifact_id = route_body["__routeArtifactId"]
@@ -718,6 +720,11 @@ class DriveClient:
             body=request_body,
             expect_binary=False,
         )
+        if action in {"start", "status", "connections"}:
+            with self._read_lock:
+                if epoch != self._binding_epoch:
+                    return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
+                return self._signin_result(action, result, query.get("state"))
         if (action == "browse" or action.startswith("graph")) and epoch != self._binding_epoch:
             return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
         expected_artifact_id = (
@@ -747,20 +754,11 @@ class DriveClient:
                     self._remember_graph_submit(action, result)
                 return {"action": action, "isSuccess": False, "reasonCodes": [problem]}
             self._browse_chain = chain if chain.cursor else None
-        if action == "start" and result.get("isSuccess"):
-            state = result.get("state")
-            url = result.get("authorizationUrl")
-            if not isinstance(state, str) or not state:
-                return {"action": action, "isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
-            self._validate_authorization_url(url)
-            self._state = state
-            self._callback_state = state
-        elif action == "connections" and result.get("isSuccess"):
-            self._remember_connections(result)
-        elif action == "revoke" and result.get("isSuccess"):
+        if action == "revoke" and result.get("isSuccess"):
             # Revocation is a binding boundary.  Do not let a later UI request
             # reuse cached connection, selection, retained-artifact, or graph
             # handles after the provider connection has been revoked.
+            self._state = self._callback_state = self._signed_in_id = None
             self._clear_connection_bindings()
         elif action == "collections" and result.get("isSuccess"):
             result = {**result, "connectionId": self._last_collection_connection}
@@ -1016,17 +1014,6 @@ class DriveClient:
                 return {**normalized, "isSuccess": True, "reasonCodes": []}
             provider_reasons = _reason_codes(provider.get("reasonCodes"))
             return {**normalized, "isSuccess": False, "reasonCodes": provider_reasons or ["google_drive_provider_not_ready"]}
-
-        if action == "connections":
-            connections = result.get("connections")
-            if not isinstance(connections, list) or any(
-                not isinstance(item, Mapping)
-                or not isinstance(item.get("connectionId"), str)
-                or not isinstance(item.get("providerId"), str)
-                for item in connections
-            ) or not isinstance(result.get("capturedAtUtc"), str):
-                return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
-            return {**normalized, "isSuccess": True, "reasonCodes": _reason_codes(result.get("reasonCodes"))}
 
         if action in {"graphPrepareBrowse", "graphPrepareAcquire"}:
             required = ("invocationRef", "scopeId", "rootJobId", "graphHash", "expiresUtc")
@@ -1900,6 +1887,79 @@ class DriveClient:
             _append_safe_graph_fields(output, result)
         return output
 
+    def _signin_result(self, action: str, raw: Mapping[str, Any], requested_state: str | None) -> dict[str, Any]:
+        """Keep the authorization receipt separate from authority to browse."""
+        failure = {"action": action, "isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
+        status = raw.get("httpStatus")
+        if type(status) is int:
+            failure["httpStatus"] = status
+        if raw.get("isSuccess") is False:
+            # Only the current attempt may keep the consent link active.
+            if (action == "status" and status == 200 and raw.get("providerId") == _PROVIDER_ID
+                    and raw.get("state") == requested_state == self._state
+                    and raw.get("status") in ("pending", "processing") and raw.get("connection") is None
+                    and raw.get("reasonCodes", []) == []):
+                return {**failure, "status": raw["status"], "state": requested_state, "reasonCodes": []}
+            return {**failure, "reasonCodes": _failure_reason_codes(raw) or ["engine_response_invalid"]}
+        if status != 200 or raw.get("reasonCodes", []) != []:
+            return failure
+        success = {"action": action, "isSuccess": True, "reasonCodes": [], "httpStatus": status}
+        if action == "connections":
+            rows = raw.get("connections")
+            if (not isinstance(rows, list) or raw.get("isSuccess", True) is not True
+                    or ("isSuccess" not in raw and not isinstance(raw.get("capturedAtUtc"), str))):
+                return failure
+            seen = set()
+            ready = []
+            for row in rows:
+                if not isinstance(row, Mapping) or not isinstance(row.get("providerId"), str):
+                    return failure
+                key = row.get("connectionId")
+                # Check uniqueness before filtering. A second, disabled or
+                # out-of-scope record must not resolve the same opaque ID.
+                if not _connection_key(key) or key in seen:
+                    return failure
+                seen.add(key)
+                if (self._matches_google_owner(row) and row.get("mode") == "user_oauth"
+                        and row.get("state") == "ready" and row.get("hasCredentialRef") is True):
+                    ready.append(_safe_record(row))
+            result = {**success, "connections": ready}
+            self._remember_connections(result)
+            if self._signed_in_id in self._connection_ids:
+                result["signedInConnectionId"] = self._signed_in_id
+            return result
+
+        state = raw.get("state")
+        if raw.get("isSuccess") is not True or not isinstance(state, str) or not state.isascii() or not 0 < len(state) <= 4096:
+            return failure
+        if action == "start":
+            url = raw.get("authorizationUrl")
+            self._validate_authorization_url(url)
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query, keep_blank_values=True)
+            if (raw.get("providerId") != _PROVIDER_ID or raw.get("status") != "pending"
+                    or params.get("state") != [state]):
+                return failure
+            self._state = self._callback_state = state
+            return {**success, "providerId": _PROVIDER_ID, "state": state, "status": "pending",
+                    "authorizationUrl": url}
+
+        connection = raw.get("connection")
+        if (state != requested_state or state != self._state or raw.get("providerId") != _PROVIDER_ID
+                or raw.get("status") != "connected" or not isinstance(connection, Mapping)
+                or not self._matches_google_owner(connection) or not _connection_key(connection.get("connectionId"))
+                or connection.get("signInMode") != "user_oauth"):
+            return failure
+        self._callback_state = None
+        self._signed_in_id = connection["connectionId"]
+        return {**success, "providerId": _PROVIDER_ID, "state": state, "status": "connected",
+                "connection": {"providerId": _PROVIDER_ID, "connectionId": self._signed_in_id}}
+
+    def _matches_google_owner(self, row: Mapping[str, Any]) -> bool:
+        scope = row.get("ownerScope")
+        return (row.get("providerId") == _PROVIDER_ID and row.get("credentialState") == "configured"
+                and isinstance(scope, Mapping)
+                and {k: v for k, v in scope.items() if v is not None} == self.config.owner_scope)
+
     def _remember_connections(self, result: Mapping[str, Any]) -> None:
         refreshed: set[str] = set()
         for item in result.get("connections", []):
@@ -2396,6 +2456,10 @@ class DriveClient:
             raise DriveClientError("engine_authorization_url_invalid")
         if parsed.port not in (None, 443):
             raise DriveClientError("engine_authorization_url_invalid")
+
+
+def _connection_key(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", value) is not None
 
 
 def _reason_codes(value: Any) -> list[str]:

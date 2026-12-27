@@ -27,18 +27,18 @@
 </div>
 <a id="consent" target="_blank" rel="noopener noreferrer" hidden>Continue to Google ↗</a>
 <button data-action="status">Check sign-in result</button>
-<p class="hint">The callback goes to Engine. Return here after consent.</p>
+<p class="hint">After consent, return to this tab and choose <strong>Check sign-in result</strong>.</p>
 </section>
 <section>
 <span class="number">02</span>
 <h2>Choose a connection</h2>
-<p>Only Google Drive connections in the configured Engine owner scope appear here.</p>
+<p>Checking your sign-in selects the matching connection when it’s ready. Refresh to choose a saved connection.</p>
 <button data-action="connections">Refresh connections</button>
 <label for="connection">Engine connection</label>
 <select id="connection">
 <option value="">Load connections first</option>
 </select>
-<p class="hint">Changing the connection clears the current folder and file selection.</p>
+<p class="hint" id="connection-hint" role="status">Changing the connection clears the current folder and file selection.</p>
 </section>
 </div>
 <section class="browser">

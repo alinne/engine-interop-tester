@@ -1,5 +1,6 @@
 "use strict";
 let csrf = "";
+let signInAttempt = null;
 let selected = null;
 let retainedArtifact = null;
 let retainedArtifactDetails = null;
@@ -77,6 +78,15 @@ function clearConnectionState() {
   byId("connection").replaceChildren(new Option("Load connections for this account", ""));
   byId("connection").value = "";
 }
+function hideConsent() {
+  byId("consent").hidden = true;
+  byId("consent").removeAttribute("href");
+}
+function signInMessage(message, failed = false) {
+  byId("connection-hint").textContent = message;
+  byId("status").textContent = message;
+  byId("status").dataset.failed = String(failed);
+}
 function renderRetainedArtifact(record) {
   catalogBinding = null;
   syncCatalogButton();
@@ -134,7 +144,7 @@ function unsafeCursorPosition(cursor) {
   return Array.isArray(cursor?.jobCursors) &&
     cursor.jobCursors.some(row => !Number.isSafeInteger(row?.afterSequence));
 }
-function render(action, data, retryToken = null, payload = {}) {
+function render(action, data, retryToken = null, payload = {}, expectedConnection = null) {
   let next = null;
   const graphBrowse = action === "graphSubmitBrowse";
   if (graphBrowse && data.isSuccess && (!graphBrowsePage || data.graphOutput?.kind !== "browse"
@@ -241,7 +251,10 @@ function render(action, data, retryToken = null, payload = {}) {
   }
   byId("status").dataset.failed = String(!success);
   byId("status").textContent = success ? "Engine request succeeded." : "Request did not complete successfully. See reason codes below.";
-  byId("result").textContent = JSON.stringify(data, null, 2);
+  // The consent link and state belong only to the current tab's sign-in.
+  const diagnostic = action === "start" || action === "status"
+    ? {action, isSuccess: success, status: data.status, reasonCodes: data.reasonCodes} : data;
+  byId("result").textContent = JSON.stringify(diagnostic, null, 2);
   if (action === "materialize" && success) {
     byId("status").textContent = "Engine confirmed a server copy of " + data.sizeBytes + " bytes. The file was not opened.";
   }
@@ -260,23 +273,53 @@ function render(action, data, retryToken = null, payload = {}) {
   if (action === "dicomCatalog" && success) {
     byId("status").textContent = "Engine reported ISO metadata. No images were decoded or displayed.";
   }
-  if (action === "revoke" && success) clearConnectionState();
+  if (action === "revoke" && success) {
+    signInAttempt = null;
+    hideConsent();
+    clearConnectionState();
+    signInMessage("Connection revoked. Sign in again or refresh saved connections.");
+  }
   if (success && data.retainedArtifact && typeof data.retainedArtifact === "object") renderRetainedArtifact(data.retainedArtifact);
   if (action === "start") {
     const link = byId("consent");
-    link.hidden = true;
-    link.removeAttribute("href");
-    if (success && data.authorizationUrl) {
+    hideConsent();
+    if (success && data.authorizationUrl && typeof data.state === "string" && data.state) {
       const url = new URL(data.authorizationUrl);
       if (url.protocol === "https:" && url.hostname === "accounts.google.com" && !url.username && !url.password && (!url.port || url.port === "443")) {
+        signInAttempt = data.state;
         link.href = url.href;
         link.hidden = false;
+        signInMessage("Continue to Google, then return here and choose Check sign-in result.");
       }
+    }
+    if (!signInAttempt) signInMessage("Couldn't start sign-in. Check the configuration and try again.", true);
+  }
+  if (action === "status") {
+    if (signInAttempt && data.state === signInAttempt && ["pending", "processing"].includes(data.status)) {
+      signInMessage("Sign-in is pending. Finish in Google, then check the result again.");
+    } else {
+      hideConsent();
+      signInMessage("Couldn't confirm this sign-in. Check the result again or start a new sign-in.", true);
     }
   }
   if (action === "connections") {
     resetFolders();
-    fillSelect("connection", success ? data.connections || [] : [], "connectionId", "connectionId");
+    const rows = success && Array.isArray(data.connections) ? data.connections : [];
+    const matched = expectedConnection && data.signedInConnectionId === expectedConnection
+      && rows.filter(row => row.connectionId === expectedConnection).length === 1
+      && rows.some(row => row.connectionId === expectedConnection && row.providerId === "google-drive");
+    fillSelect("connection", rows.map(row => ({...row, label: matched && row.connectionId === expectedConnection
+      ? "Just signed in · " + row.connectionId : row.connectionId})), "connectionId", "label");
+    byId("connection").value = matched ? expectedConnection : "";
+    if (matched) {
+      signInMessage("Your new connection is selected. Choose a Drive location and browse.");
+    } else if (expectedConnection) {
+      signInMessage("Google sign-in succeeded, but the connection isn't ready. Check the sign-in result again.", true);
+    } else {
+      signInMessage(!success ? "Couldn't refresh connections. Try again." : rows.length
+        ? "Choose a saved connection, or sign in to select the account you want."
+        : "No ready connections. Sign in with Google to continue.", !success);
+    }
   }
   if (action === "browse" || action === "graphSubmitBrowse") {
     clearFiles({resetBrowse: false, clearArtifact: true});
@@ -590,7 +633,7 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
   }
 }
 
-async function run(action, payload = {}, recovery = null) {
+async function run(action, payload = {}, recovery = null, expectedConnection = null) {
   if (cleanupPending) return;
   if (checkStoppedRead && !recovery) return requireCleanup();
   if (preparedGraph && (action === "graphPrepareBrowse" || action === "graphPrepareAcquire")) {
@@ -604,11 +647,14 @@ async function run(action, payload = {}, recovery = null) {
     catalogBinding = null;
     syncCatalogButton();
   }
-  if (action === "start") {
-    resetFolders({clearResult: true});
-    fillSelect("connection", [], "connectionId", "connectionId");
-    byId("consent").hidden = true;
-    byId("consent").removeAttribute("href");
+  if (action === "start" || action === "status") {
+    if (action === "start") {
+      signInAttempt = null;
+      hideConsent();
+    }
+    clearConnectionState();
+    clearResult();
+    byId("connection-hint").textContent = action === "start" ? "Starting sign-in…" : "Checking sign-in…";
   }
   if (action === "browse") {
     if (!payload.continuationToken) browseHistory.clear();
@@ -653,12 +699,24 @@ async function run(action, payload = {}, recovery = null) {
       const retry = !invalid && action === "browse" && payload.continuationToken === continuationToken
         ? continuationToken : null;
       const reason = invalid ? "diagnostic_response_invalid" : "diagnostic_transport_failed";
-      render(action, {isSuccess: false, reasonCodes: [reason]}, retry);
+      render(action, {isSuccess: false, reasonCodes: [reason]}, retry, payload, expectedConnection);
       return;
     }
     if (!isCurrent()) return;
     if (typeof data?.isSuccess !== "boolean" || (response?.ok === false && data.isSuccess)) {
       data = {isSuccess: false, reasonCodes: ["diagnostic_response_invalid"]};
+    }
+    if (action === "status" && data.isSuccess) {
+      const id = data.connection?.connectionId;
+      if (signInAttempt && data.state === signInAttempt && data.status === "connected"
+          && data.connection?.providerId === "google-drive" && typeof id === "string" && id) {
+        hideConsent();
+        // A callback identifies the candidate. Only a separate fresh list
+        // can make that exact connection selectable. Never browse here.
+        await run("connections", {}, null, id);
+        return;
+      }
+      data = {isSuccess: false, reasonCodes: ["sign_in_attempt_mismatch"]};
     }
     if (data.isSuccess && (action === "release" || action === "delete")) {
       const retired = payload.retainedArtifactId || payload.artifactId;
@@ -673,7 +731,7 @@ async function run(action, payload = {}, recovery = null) {
         byId("artifact-id").value = "";
       }
     }
-    render(action, data, null, payload);
+    render(action, data, null, payload, expectedConnection);
   } catch (_) {
     if (isCurrent()) render(action, {isSuccess: false, reasonCodes: ["diagnostic_response_invalid"]});
   } finally {
@@ -708,7 +766,10 @@ function runRetained(action, extra = {}) {
   return run(action, {connectionId: connectionId(), ...reference, ...extra});
 }
 document.querySelectorAll("[data-action]").forEach(button => button.addEventListener("click", () => run(button.dataset.action)));
-byId("connection").addEventListener("change", () => resetFolders({clearResult: true}));
+byId("connection").addEventListener("change", () => {
+  resetFolders({clearResult: true});
+  byId("connection-hint").textContent = "Changing the connection clears the current folder and file selection.";
+});
 function invalidatePendingRead() {
   forgetRecovery();
   if (!isTicketedRead(activeRequest?.action)) return;

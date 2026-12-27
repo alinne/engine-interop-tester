@@ -46,6 +46,99 @@ assert.equal(element('selection').textContent, 'Select one downloadable file.');
         result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True)
         self.assertEqual(0, result.returncode, result.stderr)
 
+    def test_signin_selects_the_exact_ready_connection_for_this_tab(self):
+        script = r"""
+const assert = require('node:assert/strict'), vm = require('node:vm'), fs = require('node:fs');
+const elements = new Map(), requests = [], replies = [];
+function element(id) {
+  if (!elements.has(id)) elements.set(id, {
+    value: '', hidden: false, textContent: '', dataset: {}, children: [],
+    addEventListener(type, fn) { this[type] = fn; }, add(child) { this.children.push(child); },
+    replaceChildren(...children) { this.children = children; this.value = ''; },
+    removeAttribute(name) { delete this[name]; }
+  });
+  return elements.get(id);
+}
+const ui = vm.createContext({
+  document: {getElementById: element, querySelectorAll: () => []},
+  Option: function(text, value) { this.text = text; this.value = value; },
+  fetch: async (url, options) => {
+    if (url === '/session') return {ok: true, json: async () => ({csrf: 'test'})};
+    requests.push(JSON.parse(options.body).action);
+    const reply = replies.shift();
+    if (reply instanceof Error) throw reply;
+    return {ok: true, json: async () => reply};
+  }, URL
+});
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), ui);
+const state = 'private-attempt';
+const start = {action:'start', isSuccess:true, status:'pending', state,
+  authorizationUrl:'https://accounts.google.com/o/oauth2/v2/auth?state='+state};
+const status = {action:'status', isSuccess:true, status:'connected', state,
+  connection:{connectionId:'exact', providerId:'google-drive'}};
+const list = {action:'connections', isSuccess:true, signedInConnectionId:'exact',
+  connections:['old','exact','other'].map(connectionId => ({providerId:'google-drive',connectionId}))};
+const select = element('connection');
+async function begin() {
+  replies.push(start);
+  await ui.run('start');
+  assert.equal(select.value, '');
+  assert.equal(element('consent').hidden, false);
+  assert.doesNotMatch(element('result').textContent, /private-attempt|accounts\.google/);
+}
+(async () => {
+  await begin();
+  replies.push({isSuccess:false, status:'pending', state});
+  await ui.run('status');
+  assert.match(element('status').textContent, /pending/i);
+  assert.equal(element('consent').hidden, false);
+  assert.doesNotMatch(element('result').textContent, /private-attempt/);
+  replies.push(status, list);
+  await ui.run('status');
+  assert.deepEqual(requests, ['start','status','status','connections']);
+  assert.equal(select.value, 'exact');
+  assert.match(select.children[2].text, /just signed in/i);
+  assert.equal(element('consent').hidden, true);
+  assert.equal(element('consent').href, undefined);
+  assert.match(element('status').textContent, /selected/i);
+  select.value = 'other';
+  select.change();
+  replies.push(list);
+  await ui.run('connections');
+  assert.equal(select.value, '');
+  for (const bad of [{...list, signedInConnectionId:'old'}, {...list, signedInConnectionId:null},
+      {...list, connections:[list.connections[0]]}, {...list, connections:[...list.connections, list.connections[1]]},
+      {isSuccess:false}, new Error('offline')]) {
+    await begin();
+    replies.push(status, bad);
+    await ui.run('status');
+    assert.equal(select.value, '');
+    assert.equal(element('status').dataset.failed, 'true');
+    assert.doesNotMatch(element('status').textContent, /is selected/i);
+  }
+  await begin();
+  // A manual refresh while Google is open can expose saved connections.
+  // A refused status must leave no previous selection or source on screen.
+  replies.push(list);
+  await ui.run('connections');
+  select.value = 'old';
+  select.change();
+  element('artifact-id').value = 'old-source';
+  const before = requests.length;
+  replies.push({...status, state:'different-tab'});
+  await ui.run('status');
+  assert.equal(requests.length, before+1);
+  assert.equal(select.value, '');
+  assert.equal(element('artifact-id').value, '');
+  assert.equal(element('status').dataset.failed, 'true');
+  assert.equal(element('consent').hidden, true);
+  assert.equal(replies.length, 0);
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        app = Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js"
+        result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
+
     def test_browse_page_lifetime(self):
         script = r"""
 const assert = require('node:assert/strict');
