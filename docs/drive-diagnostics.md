@@ -17,7 +17,10 @@ Supply configuration through the launcher's environment, never URL parameters or
   explicit loopback addresses. No credentials, path, query or fragment in the origin.
 - `ENGINE_CERTIFICATE_SHA256`: required for remote HTTPS; the approved Engine TLS leaf certificate
   SHA-256 pin. Normal CA and hostname validation also remain enabled.
-- `ENGINE_ACCESS_TOKEN`: an authorized Engine access token, not a Google access token.
+- `ENGINE_ACCESS_TOKEN` supplies the authorized Engine session for Drive and artifact inspection.
+- The launcher can supply `ENGINE_DICOM_CATALOG_ACCESS_TOKEN` for an independently authorized
+  catalog reader. Add `ENGINE_DICOM_FRAME_ACCESS_TOKEN` for frame checks. A frame reader
+  requires a catalog reader. Omit unused variables entirely. See [ISO reader sessions](#iso-reader-sessions).
 - `ENGINE_CONSUMER_ID`: the authorized tester consumer identity registered with Engine.
 - `ENGINE_PRODUCT_ID`, `ENGINE_ENVIRONMENT_ID`: the configured Engine OAuth app registration.
 - `ENGINE_TENANT_ID`, `ENGINE_WORKSPACE_ID`, `ENGINE_USER_ID`: the existing authorized owner scope.
@@ -264,20 +267,37 @@ name nor your confirmation proves the format. Engine validates the image when
 you request metadata or a frame. Changing the file or editing the artifact ID
 clears the binding. Typing the original ID back in cannot restore it.
 
-**Inspect ISO metadata** returns counts only. **Verify first ISO frame** starts a fresh
-catalog check and requests one frame through the projected Engine route. The broker must
-include the verified DICOM frame feature and the caller must have catalog and frame read
-access. The tester uses the configured Engine credential and never asks the browser for a
-member path, a hash, a generation or a revision. A denied request ends the check.
+### ISO reader sessions
 
-Each ISO action checks the projected Engine `auth.whoami` path against its reviewed SHA-256
-before sending credentials. A route change requires review of the Engine projection, the
-shell guard and this runtime pin together. The action calls that route over pinned HTTPS with
-the same credential used for the catalog. The response must identify the configured tenant
-exactly. A missing route, ambiguous reply or tenant mismatch stops the check before artifact
-inspection. The tester discards session and principal details, never caches this result and
-offers no browser action to query the identity. Cancellation and the action deadline cover
-this request too. The broker still authorizes each medical read.
+**Inspect ISO metadata** returns counts only. **Verify first ISO frame** requests a fresh
+catalog and one frame. The selected broker must support each requested operation and
+authorize every read. The tester cannot grant access or combine broker profiles. Only use
+Engine API credentials issued for this consumer. Never copy Google tokens or private app
+host credentials into the tester. The browser cannot supply the reader, route, member path,
+hash, generation or revision. A denial stops the check without trying another credential.
+
+With both reader variables absent, the original single-session behavior remains. The
+tester checks the tenant with that credential before inspection. A successful Drive
+connection alone does not establish permission to read medical data.
+
+When a catalog reader is configured, all sessions must be distinct and use the same
+pinned HTTPS broker, tenant and consumer. Inspection requires `media-artifact.read`.
+It can retain ordinary Drive permissions but cannot use the publisher role or medical
+read scopes. The catalog session must have the `DicomCatalogReader` role with only
+`media-artifact.dicom-catalog.read`. A frame check also requires `DicomFrameReader`
+with only `media-artifact.dicom-frame.read`. Each dedicated credential goes only to its
+reviewed read route and the broker's `auth.whoami` endpoint.
+
+The tester checks each session before use and again before accepting success. This mode
+requires the broker to return its instance ID and the session ID even on versions where
+those fields are optional. A missing identity, changed principal, role, scope, session
+or lifetime, or a different broker or tenant stops the check. Identity comparisons stay
+inside the current action. Each request shares its deadline and cancellation control.
+Review any changed route together with the Engine projection and the tester's route pins.
+
+The loopback HTTPS fixtures in `tests/drive-diagnostics/test_reader_binding.py` exercise
+these checks with synthetic sessions. They cannot establish that an installed broker
+offers the required combination of Drive, inspection and medical readers.
 
 The first verified DICOM instance in UTF-8 path order must be a Secondary Capture candidate
 with explicit VR little endian transfer syntax. A reported frame count other than one

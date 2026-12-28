@@ -27,7 +27,7 @@ import threading
 import secrets
 import time
 import urllib.parse
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -415,7 +415,7 @@ def _connect_read(connection, control):
 @dataclass(frozen=True)
 class Config:
     base_url: str
-    bearer_token: str
+    bearer_token: str = field(repr=False)
     product_id: str
     environment_id: str
     tenant_id: str
@@ -425,6 +425,8 @@ class Config:
     team_id: str | None = None
     production_id: str | None = None
     certificate_sha256: str | None = None
+    catalog_token: str | None = field(default=None, repr=False)
+    frame_token: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "Config":
@@ -448,6 +450,8 @@ class Config:
             team_id=values.get("ENGINE_TEAM_ID", "").strip() or None,
             production_id=values.get("ENGINE_PRODUCTION_ID", "").strip() or None,
             certificate_sha256=values.get("ENGINE_CERTIFICATE_SHA256", "").strip() or None,
+            catalog_token=values.get("ENGINE_DICOM_CATALOG_ACCESS_TOKEN"),
+            frame_token=values.get("ENGINE_DICOM_FRAME_ACCESS_TOKEN"),
         )
 
     def __post_init__(self) -> None:
@@ -473,6 +477,14 @@ class Config:
             raise DriveClientError("invalid_engine_configuration")
         if not any((self.user_id, self.team_id, self.production_id)):
             raise DriveClientError("owner_scope_required")
+        if self.catalog_token is not None or self.frame_token is not None:
+            tokens = [self.bearer_token, self.catalog_token]
+            if self.frame_token is not None:
+                tokens.append(self.frame_token)
+            if (self.catalog_token is None or parsed.scheme != "https" or not self.certificate_sha256
+                    or any(not isinstance(t, str) or not re.fullmatch(r"[!-~]{1,8192}", t) for t in tokens)
+                    or len(set(tokens)) != len(tokens)):
+                raise DriveClientError("invalid_engine_reader_configuration")
 
     @property
     def owner_scope(self) -> dict[str, str]:
@@ -1855,6 +1867,26 @@ class DriveClient:
 
         route = {"__routeArtifactId": artifact}
         inspect = self._operation("inspect")
+        bindings = None
+        if self.config.catalog_token is not None:
+            from reader_binding import ReaderBindings, reviewed
+            if (not reviewed("inspect", inspect) or not reviewed("dicomCatalog", catalog)
+                    or action == "dicomFrame" and (not self.config.frame_token or not reviewed(action, operation))):
+                return refused("capability_unavailable")
+            bindings = ReaderBindings()
+
+        def authenticated(slot: str) -> bool:
+            if not self._iso_source_current():
+                return False
+            # With one credential the original tenant observation covers all calls.
+            if bindings is None and slot != "inspect":
+                return True
+            result = self._request("GET", identity["path"], body=None, query={}, read_control=control,
+                                   identity_only=True, **({"identity_slot": slot} if bindings else {}))
+            return (result.get("httpStatus") == 200 and result.get("tenantId") == self.config.tenant_id
+                    and (bindings is None or bindings.matches(slot, result.get("observation")))
+                    and self._iso_source_current())
+
         def unchanged() -> bool:
             if not self._iso_source_current() or inspect["method"] != "GET":
                 return False
@@ -1879,12 +1911,7 @@ class DriveClient:
         try:
             # A retained revision identifies content, not the tenant of the current bearer.
             # Use this client's immutable credentials and the same read slot and deadline.
-            if not self._iso_source_current():
-                return refused("catalog_source_unavailable")
-            identity_result = self._request("GET", identity["path"], body=None, query={},
-                                            read_control=control, identity_only=True)
-            if (identity_result.get("httpStatus") != 200 or not identity_result.get("tenantId")
-                    or identity_result.get("tenantId") != self.config.tenant_id or not unchanged()):
+            if not authenticated("inspect") or not unchanged() or not authenticated("dicomCatalog"):
                 return refused("catalog_source_unavailable")
             received = self._request("POST", self._path(catalog["path"], "dicomCatalog", route),
                                      body={"revision": source.revision, "sourceSha256": source.digest},
@@ -1892,22 +1919,27 @@ class DriveClient:
                                      select_member=check.select if check else None)
             if received.get("isSuccess") is not True:
                 return refused("catalog_read_refused")
-            if not unchanged():
+            if not authenticated("dicomCatalog") or not unchanged():
                 return refused("catalog_source_unavailable")
             if check:
                 body = check.request()
                 if body is None:
                     return refused("frame_member_unavailable")
+                if not authenticated("dicomFrame"):
+                    return refused("catalog_source_unavailable")
                 received = self._request("POST", self._path(operation["path"], action, route),
                                          body=body, query={}, catalog_source=(artifact, source),
                                          read_control=control, frame_check=check)
                 if received.get("isSuccess") is not True:
                     return refused("frame_read_refused")
-                if not unchanged():
+                if (not authenticated("dicomFrame") or not unchanged()
+                        or (bindings is not None and not authenticated("inspect"))):
                     return refused("catalog_source_unavailable")
                 return {"action": action, "isSuccess": True, "reasonCodes": [],
                         "sourceBinding": binding, "diagnosticOnly": True,
                         "openVerified": False, "frameDeliveryVerified": True, "displayVerified": False}
+            if bindings and not authenticated("inspect"):
+                return refused("catalog_source_unavailable")
         except DriveClientError:
             return refused("catalog_transport_failed" if check is None else "frame_transport_failed")
         finally:
@@ -2049,6 +2081,7 @@ class DriveClient:
                  callback_text: bool = False, expect_binary: bool = False,
                  catalog_source: tuple[str, _SourceReceipt] | None = None,
                  select_member=None, frame_check=None, identity_only: bool = False,
+                 identity_slot: str | None = None,
                  read_control: VerifiedReadControl | None = None) -> dict[str, Any]:
         # A socket timeout is an inactivity limit. Slow headers or body
         # fragments must not keep an ordinary JSON or callback request alive.
@@ -2063,7 +2096,8 @@ class DriveClient:
         try:
             return self._exchange(method, path, query=query, body=body, callback_text=callback_text,
                                   expect_binary=expect_binary, catalog_source=catalog_source, identity_only=identity_only,
-                                  select_member=select_member, frame_check=frame_check, read_control=read_control)
+                                  select_member=select_member, frame_check=frame_check, read_control=read_control,
+                                  identity_slot=identity_slot)
         finally:
             if own_deadline:
                 with self._read_lock:
@@ -2073,10 +2107,35 @@ class DriveClient:
                     reason = "engine_request_timeout" if stopped == "engine_verified_read_timeout" else "engine_request_interrupted"
                     raise DriveClientError(reason) from None
 
+    def _reader_credential(self, method, path, identity_slot, catalog_source, frame_check):
+        # Only the two diagnostic POSTs and their pinned identity reads can
+        # select a dedicated reader. The browser never chooses a slot or URL.
+        if identity_slot is not None:
+            if (method != "GET" or catalog_source is not None or not path.isascii()
+                    or hashlib.sha256(path.encode("ascii")).hexdigest() != _WHOAMI_PATH_SHA256):
+                raise DriveClientError("invalid_reader_route")
+            slot = identity_slot
+        else:
+            from reader_binding import reviewed
+            slot = "dicomFrame" if frame_check is not None else "dicomCatalog"
+            operation = self._operation(slot)
+            artifact, source = catalog_source
+            active = self._active_iso
+            if (method != "POST" or not reviewed(slot, operation) or not _valid_opaque_artifact_id(artifact)
+                    or path != self._path(operation["path"], slot, {"__routeArtifactId": artifact})
+                    or active is None or active[0] != artifact or active[1] is not source):
+                raise DriveClientError("invalid_reader_route")
+        token = {"inspect": self.config.bearer_token, "dicomCatalog": self.config.catalog_token,
+                 "dicomFrame": self.config.frame_token}.get(slot)
+        if not token:
+            raise DriveClientError("invalid_reader_route")
+        return token
+
     def _exchange(self, method: str, path: str, *, query: Mapping[str, str], body: Mapping[str, Any] | None,
                  callback_text: bool = False, expect_binary: bool = False,
                  catalog_source: tuple[str, _SourceReceipt] | None = None,
                  select_member=None, frame_check=None, identity_only: bool = False,
+                 identity_slot: str | None = None,
                  read_control: VerifiedReadControl | None = None) -> dict[str, Any]:
         watchdog = body_timer = None
         response = None
@@ -2129,9 +2188,16 @@ class DriveClient:
             target = parsed.path or "/"
             if parsed.query:
                 target += "?" + parsed.query
+            token = self.config.bearer_token
+            if identity_slot is not None or (catalog_source is not None and self.config.catalog_token is not None):
+                if (query or callback_text or expect_binary or identity_only != (identity_slot is not None)
+                        or identity_only != (body is None) or not self._iso_source_current()
+                        or read_control is None or read_control is not self._active_read):
+                    raise DriveClientError("invalid_reader_route")
+                token = self._reader_credential(method, path, identity_slot, catalog_source, frame_check)
             headers = {
                 "Accept": "text/plain" if callback_text else "application/json",
-                "Authorization": f"Bearer {self.config.bearer_token}",
+                "Authorization": f"Bearer {token}",
                 _CONSUMER_HEADER: self.config.consumer_id,
             }
             if catalog_source is not None:
@@ -2165,7 +2231,8 @@ class DriveClient:
                 if response.status >= 400:
                     return {"isSuccess": False, "reasonCodes": ["engine_http_error"], "httpStatus": response.status}
                 return self._read_verified_response(connection, response, read_control)
-            return self._read_control_response(response, callback_text, identity_only=identity_only)
+            return self._read_control_response(response, callback_text, identity_only=identity_only,
+                                               identity_slot=identity_slot)
         except DriveClientError:
             raise
         except (OSError, http.client.HTTPException) as exc:
@@ -2186,7 +2253,7 @@ class DriveClient:
                     connection.close()
 
     def _read_control_response(self, response: http.client.HTTPResponse, callback_text: bool, *,
-                               identity_only: bool = False) -> dict[str, Any]:
+                               identity_only: bool = False, identity_slot: str | None = None) -> dict[str, Any]:
         # A bounded HTTPResponse.read(n) can return a valid JSON prefix at
         # early EOF without raising IncompleteRead. Check framing before a
         # callback, page, or publication can authorize new local state.
@@ -2224,7 +2291,7 @@ class DriveClient:
                      and response.getheader("Content-Type", "").split(";", 1)[0] == "text/plain"
                      and data == b"Cloud sign-in complete\n\nYou can return to the app.\n")
             return {"isSuccess": valid}
-        return self._parse_response(data, response.status, identity_only=identity_only)
+        return self._parse_response(data, response.status, identity_only=identity_only, identity_slot=identity_slot)
 
     def _read_bound_artifact(self, route: Mapping[str, Any], operation: Mapping[str, str],
                              query: Mapping[str, str], receipt: _SourceReceipt | None,
@@ -2374,7 +2441,8 @@ class DriveClient:
         return {"isSuccess": True, "verifiedBytesRead": count, "contentSha256": digest.hexdigest()}
 
     @staticmethod
-    def _parse_response(data: bytes, status: int, *, identity_only: bool = False) -> dict[str, Any]:
+    def _parse_response(data: bytes, status: int, *, identity_only: bool = False,
+                        identity_slot: str | None = None) -> dict[str, Any]:
         if not data:
             return {"isSuccess": False, "reasonCodes": ["engine_empty_response"], "httpStatus": status}
         try:
@@ -2385,7 +2453,7 @@ class DriveClient:
             return {"isSuccess": False, "reasonCodes": ["engine_invalid_response"], "httpStatus": status}
         if identity_only:
             # Match the Engine SDK's closed WhoAmI response before adding transport fields.
-            # Drop all principal, session and role information at this boundary.
+            # Raw principal, session and role information never leaves this boundary.
             tenant = parsed.get("tenantId")
             if (not parsed.keys() <= {"principal", "role", "scopes", "issuedAtUtc", "expiresAtUtc",
                                       "lastUsedAtUtc", "instanceId", "sessionId", "tenantId"}
@@ -2393,6 +2461,9 @@ class DriveClient:
                     or re.search(r"[\s\x00-\x1f\x7f-\x9f\ud800-\udfff]", tenant)
                     or len(tenant.encode("utf-8")) > 256):
                 return {"isSuccess": False, "reasonCodes": ["engine_invalid_response"]}
+            if identity_slot is not None:
+                from reader_binding import observe
+                return {"httpStatus": status, "tenantId": tenant, "observation": observe(identity_slot, parsed)}
             return {"httpStatus": status, "tenantId": tenant}
         parsed["httpStatus"] = status
         return parsed

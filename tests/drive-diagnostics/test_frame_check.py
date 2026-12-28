@@ -503,7 +503,8 @@ class FrameCheckTests(unittest.TestCase):
                     return super().transfer()
                 self.server.calls.append(self.path)
                 outer.assertEqual("POST", self.command)
-                outer.assertEqual("Bearer fixture-token", self.headers["Authorization"])
+                expected_auth = getattr(self.server, "medical_auth", {}).get(self.path, "Bearer fixture-token")
+                outer.assertEqual(expected_auth, self.headers["Authorization"])
                 outer.assertEqual("no-store", self.headers["Cache-Control"])
                 media_type = FRAME_TYPE if is_frame else "application/vnd.verified-dicom-catalog.v1+json"
                 outer.assertEqual(media_type, self.headers["Accept"])
