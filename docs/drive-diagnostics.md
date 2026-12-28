@@ -150,8 +150,7 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    the same purpose. The two observations must match each other and the receipt.
    These checks cannot establish an atomic read or open a file. Without a receipt,
    Verify describes only the current Engine artifact. A pending graph must return
-   its retained handle before Verify can run. After a failed check, run **Verified
-   read** again before requesting an ISO catalog or frame.
+   its retained handle before Verify can run.
 
    Tombstone and delete require an explicit purpose and idempotency key;
    permanent delete additionally requires the fixed UI confirmation. The UI never auto-acquires,
@@ -222,8 +221,17 @@ count, then run **Verified read** on that retained item in the same connection. 
 tester compares both values with the full stream and checks the observed revision
 before and after reading. A successful result remains `graphContent`. The acquisition
 revision is unknown. A typed ID, a pending graph or inspection alone cannot enable
-these checks. After a failed check or cancelled read, verify the bytes again. After
-an account reset, start a fresh acquisition.
+these checks. After an account reset, start a fresh acquisition.
+
+If **Inspect**, **Verify**, **Verified read** or **Materialize** fails for a
+retained source, the tester blocks ISO catalog and frame requests for that
+source. This includes a cancelled read, a copy failure that reaches the
+tester while a read is finishing, and a denied or mismatched inspection
+during an ISO check. A late failure from a superseded receipt cannot block
+its replacement. Select the retained item in the original
+connection and run **Verified read** again. Entering its ID by hand, repeating
+the publication or checking metadata alone cannot restore access. If the
+revision or bytes have changed, acquire the new version under a fresh ID.
 
 The tester uses the selected Drive file's name and MIME type to guide the ISO
 controls. For a graph it remembers the hint for the submitted connection,

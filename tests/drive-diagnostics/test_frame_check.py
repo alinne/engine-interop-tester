@@ -161,6 +161,113 @@ class FrameCheckTests(unittest.TestCase):
                 self.assertEqual(["catalog_publication_required"], self.refused())
                 self.assertEqual([], self.calls)
 
+    def _wrong_copy(self, client, *, during=None):
+        def copy(*args, **kwargs):
+            if during:
+                during()
+            return {"httpStatus": 200, "artifactId": "artifact-1", "sizeBytes": 13,
+                    "sha256": "0" * 64, "reasonCode": "media_artifact_integrity_verified"}
+
+        with mock.patch.object(client, "_request", side_effect=copy):
+            return client.execute("materialize", {**self.fixture._catalog_target(), "purpose": "diagnostic",
+                                                   "relativeOutputPath": "output/fixture.iso"})
+
+    def test_direct_source_failures_require_a_new_bound_read(self):
+        f = self.fixture
+        for action in ("inspect", "verify", "materialize", "cancel-at-close"):
+            with self.subTest(action=action):
+                c = self.client = f._catalog_client()
+                self.assertTrue(f._publish_source(c)["isSuccess"])
+                if action == "materialize":
+                    failure = self._wrong_copy(c)
+                elif action == "cancel-at-close":
+                    original = c._read_bound_artifact
+
+                    def cancel(*args, **kwargs):
+                        value = original(*args, **kwargs)
+                        c._active_read.cancel()
+                        return value
+
+                    with mock.patch.object(c, "_read_bound_artifact", side_effect=cancel):
+                        failure, _ = f._read_source(c, f._inspection())
+                    self.assertEqual(["engine_verified_read_cancelled"], failure["reasonCodes"])
+                else:
+                    replies = ([{**f._inspection(), "revision": 42}] if action == "inspect" else
+                               [f._inspection(), {**f._verified_ack(), "verified": False,
+                                                 "reasonCode": "media_artifact_integrity_mismatch"}])
+                    with mock.patch.object(c, "_request", side_effect=replies):
+                        failure = c.execute(action, {**f._catalog_target(), "purpose": "diagnostic"})
+                self.assertFalse(failure["isSuccess"])
+                self.assertTrue(f._publish_source(c)["isSuccess"])
+                with mock.patch.object(c, "_request", return_value=f._inspection()):
+                    self.assertTrue(c.execute("inspect", f._catalog_target())["isSuccess"])
+                self.assertEqual(["catalog_publication_required"], self.refused())
+                self.assertEqual([], self.calls)
+                self.assertTrue(f._read_source(c, f._inspection())[0]["isSuccess"])
+                self.assertTrue(self.check()["isSuccess"])
+
+    def test_late_failure_does_not_block_a_replacement_receipt_in_the_same_session(self):
+        f = self.fixture
+        for operation in ("materialize", "inspect", "verifiedRead"):
+            with self.subTest(operation=operation):
+                c = self.client = f._catalog_client()
+                self.assertTrue(f._publish_source(c)["isSuccess"])
+                original = c._source_receipts["artifact-1"]
+
+                def rebind(*args, **kwargs):
+                    self.assertTrue(c._bind_source("artifact-1", replace(original)))
+                    self.assertIsNot(c._source_receipts["artifact-1"], original)
+                    return {"httpStatus": 403, "isSuccess": False}
+
+                if operation == "materialize":
+                    failure = self._wrong_copy(c, during=rebind)
+                else:
+                    with mock.patch.object(c, "_request", side_effect=rebind):
+                        failure = c.execute(operation, f._catalog_target())
+                self.assertFalse(failure["isSuccess"])
+                self.assertTrue(self.check()["isSuccess"])
+
+    def test_wrong_copy_invalidates_only_the_overlapping_source_and_owner(self):
+        f = self.fixture
+        for overlap in ("read", "graph-read", "frame", "other", "reset"):
+            with self.subTest(overlap=overlap):
+                c = self.client = f._catalog_client()
+                if overlap == "graph-read":
+                    self.assertTrue(f._recover_source(c)["isSuccess"])
+                else:
+                    self.assertTrue(f._publish_source(c)["isSuccess"])
+                if overlap == "reset":
+                    def reset():
+                        c.clear_local_session()
+                        self.assertTrue(f._publish_source(c)["isSuccess"])
+
+                    self.assertFalse(self._wrong_copy(c, during=reset)["isSuccess"])
+                    self.assertTrue(self.check()["isSuccess"])
+                    continue
+                if overlap == "other":
+                    source = replace(c._source_receipts["artifact-1"], connection="conn-2")
+                    self.assertTrue(c._bind_source("other", source))
+                    with mock.patch.object(c, "_request", return_value={"httpStatus": 403}):
+                        self.assertFalse(c.execute("inspect", {"artifactId": "other"})["isSuccess"])
+                    self.assertTrue(self.check()["isSuccess"])
+                    continue
+                method = "_inspect_iso" if overlap == "frame" else "_read_bound_artifact"
+                original = getattr(c, method)
+
+                def before_close(*args, **kwargs):
+                    result = original(*args, **kwargs)
+                    self.assertTrue((result if overlap == "frame" else result[0])["isSuccess"])
+                    self.assertFalse(self._wrong_copy(c)["isSuccess"])
+                    return result
+
+                with mock.patch.object(c, method, side_effect=before_close):
+                    result = self.check() if overlap == "frame" else f._read_source(c, f._inspection())[0]
+                self.assertFalse(result["isSuccess"])
+                self.assertEqual(["catalog_publication_required"], self.refused())
+                self.assertEqual([], self.calls)
+                self.assertTrue(f._read_source(c, f._inspection())[0]["isSuccess"])
+                self.assertTrue(self.check()["isSuccess"])
+
     def test_iso_close_rechecks_the_original_source_after_last_inspection(self):
         f = self.fixture
         for graph in (False, True):
@@ -304,8 +411,12 @@ class FrameCheckTests(unittest.TestCase):
     def test_recheck_between_posts_and_before_return(self):
         for index in (1, 3, 5):
             for changed in ({"httpStatus": 403}, {**self.fixture._inspection(), "revision": 9007199254740994}):
-                self.refused(inspect={index: changed})
-                self.assertEqual(index // 2, len(self.posts))
+                with self.subTest(index=index, changed=changed.get("revision")):
+                    self.assertEqual(["catalog_source_unavailable"], self.refused(inspect={index: changed}))
+                    self.assertEqual(index // 2, len(self.posts))
+                    self.assertEqual(["catalog_publication_required"], self.refused())
+                    self.assertEqual([], self.calls)
+                    self.assertTrue(self.fixture._read_source(self.client, self.fixture._inspection())[0]["isSuccess"])
 
     def test_cancellation_timeout_and_account_change_withhold_the_verdict(self):
         for index in (2, 4):
@@ -406,29 +517,20 @@ class FrameCheckTests(unittest.TestCase):
         case.srv.RequestHandlerClass = FrameHandler
         return case, transport
 
-    def test_graph_shared_selection_through_bridge_and_pinned_transport(self):
-        case, transport = self._frame_server()
+    def _shared_selection(self, transport, case, responses, **ticket):
         case.client._clear_connection_bindings()
-        ticket = {"scopeId": "scope-status", "invocationRef": "6"*64, "graphHash": "a"*64, "rootJobId": "job-1"}
-        handle = {"payloadSchemaId": "external-media.retained-handle.v1", "artifactId": "artifact-1",
-                  "hashAlgorithm": "sha256", "contentHash": hashlib.sha256(transport.PAYLOAD).hexdigest(),
-                  "byteSize": len(transport.PAYLOAD)}
-        status = {"contractVersion": 1, "status": "Completed", "nextCursor": fixtures.observation_cursor("scope-status"),
-                  "projection": fixtures.observation_projection("scope-status", state="succeeded", artifacts=[handle])}
         responses = {
             "connections": {"connections": [transport.ready_connection("conn-1")],
                             "capturedAtUtc": "2026-11-19T20:00:00Z"},
             "browse": {"isSuccess": True, "connectionId": "conn-1", "result": {
                 "isSuccess": True, "collections": [],
                 "assets": [{"assetId": "cloud-selection:fixture", "displayName": "fixture.iso"}]}},
-            "graphPrepareAcquire": {**ticket, "expiresUtc": "2026-11-19T20:00:00Z"},
-            "graphSubmitAcquire": {**ticket, "status": "Completed", "output": {"artifactId": "artifact-1"}},
-            "graphStatus": {"contractVersion": 1, "invocationRef": ticket["invocationRef"], "status": status},
+            **responses,
         }
         paths = {transport.route(name).format(tenantId="tenant", **ticket): name for name in responses}
         outer = self
 
-        class GraphHandler(case.srv.RequestHandlerClass):
+        class SelectionHandler(case.srv.RequestHandlerClass):
             def transfer(self):
                 path = self.path.split("?", 1)[0]
                 if path not in paths:
@@ -438,7 +540,9 @@ class FrameCheckTests(unittest.TestCase):
                 outer.assertEqual(transport.OPS[name]["method"], self.command)
                 outer.assertEqual("Bearer fixture-token", self.headers["Authorization"])
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                if name == "graphPrepareAcquire":
+                if name == "browse":
+                    outer.assertEqual({"locationKind": "shared_with_me"}, json.loads(body)["location"])
+                if name in ("acquire", "graphPrepareAcquire"):
                     outer.assertIn(b"cloud-selection:fixture", body)
                 data = json.dumps(responses[name]).encode()
                 self.send_response(200)
@@ -450,7 +554,7 @@ class FrameCheckTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(data)
 
-        case.srv.RequestHandlerClass = GraphHandler
+        case.srv.RequestHandlerClass = SelectionHandler
         post, server, _ = case.read_bridge("normal", acquire=False)
 
         def read(action, payload):
@@ -465,12 +569,69 @@ class FrameCheckTests(unittest.TestCase):
         request = self.fixture._acquisition()
         request["selectionRef"] = page["assets"][0]["assetId"]
         request["publication"].update(fileName="fixture.iso", allowedPurposes=["storage", "drive-diagnostics.inspect", "production"])
+        return post, read, request, list(paths)
+
+    def test_direct_shared_selection_integrity_recovery_and_release_over_tls(self):
+        case, transport = self._frame_server()
+        record = self.fixture._inspection()
+        del record["httpStatus"]
+        published = {**record, "tenantId": {"value": "tenant"}, "artifactId": {"value": "artifact-1"}}
+        post, read, request, paths = self._shared_selection(transport, case, {
+            "acquire": {"isSuccess": True, "publication": {"record": published}},
+            "release": {**record, "state": "Tombstoned", "revision": record["revision"] + 1},
+        })
+        acquired = read("acquire", request)
+        self.assertEqual(paths[:-1], case.srv.calls)
+        self.assertEqual(record["contentSha256"], acquired["contentSha256"])
+        self.assertEqual(record["sizeBytes"], acquired["byteSize"])
+        target = {"retainedArtifactId": acquired["retainedArtifactId"], "connectionId": request["connectionId"]}
+        retained = {**target, "purpose": "drive-diagnostics.inspect"}
+        case.srv.mode = "corrupt"
+        self.assertEqual(["engine_verified_read_integrity_mismatch"], read("verifiedRead", retained)["reasonCodes"])
+        case.srv.mode = "normal"
+
+        def blocked():
+            before = case.srv.calls.copy()
+            self.assertEqual(["catalog_publication_required"], post("dicomCatalog", target)["reasonCodes"])
+            self.assertEqual(["catalog_publication_required"], read("dicomFrame", target)["reasonCodes"])
+            self.assertEqual(before, case.srv.calls)
+
+        blocked()
+        typed = {"artifactId": target["retainedArtifactId"], "connectionId": target["connectionId"],
+                 "purpose": retained["purpose"]}
+        self.assertTrue(read("verifiedRead", typed)["isSuccess"])
+        blocked()
+        verified = read("verifiedRead", retained)
+        self.assertEqual(record["contentSha256"], verified["contentSha256"])
+        self.assertEqual(record["sizeBytes"], verified["verifiedBytesRead"])
+        self.assertTrue(verified["acquisitionRevisionVerified"])
+        frame = read("dicomFrame", target)
+        self.assertEqual("publicationRevision", frame["sourceBinding"])
+        self.assertTrue(frame["frameDeliveryVerified"])
+        self.assertFalse(frame["displayVerified"] or frame["openVerified"])
+        self.assertTrue(post("release", {**target, "purpose": "cleanup", "idempotencyKey": "cleanup-1"})["isSuccess"])
+        self.assertEqual(paths[-1], case.srv.calls[-1])
+        blocked()
+
+    def test_graph_shared_selection_through_bridge_and_pinned_transport(self):
+        case, transport = self._frame_server()
+        ticket = {"scopeId": "scope-status", "invocationRef": "6"*64, "graphHash": "a"*64, "rootJobId": "job-1"}
+        handle = {"payloadSchemaId": "external-media.retained-handle.v1", "artifactId": "artifact-1",
+                  "hashAlgorithm": "sha256", "contentHash": hashlib.sha256(transport.PAYLOAD).hexdigest(),
+                  "byteSize": len(transport.PAYLOAD)}
+        status = {"contractVersion": 1, "status": "Completed", "nextCursor": fixtures.observation_cursor("scope-status"),
+                  "projection": fixtures.observation_projection("scope-status", state="succeeded", artifacts=[handle])}
+        post, read, request, paths = self._shared_selection(transport, case, {
+            "graphPrepareAcquire": {**ticket, "expiresUtc": "2026-11-19T20:00:00Z"},
+            "graphSubmitAcquire": {**ticket, "status": "Completed", "output": {"artifactId": "artifact-1"}},
+            "graphStatus": {"contractVersion": 1, "invocationRef": ticket["invocationRef"], "status": status},
+        }, **ticket)
         self.assertTrue(post("graphPrepareAcquire", request)["isSuccess"])
         self.assertTrue(post("graphSubmitAcquire", {"graphKind": "acquire"})["isSuccess"])
         observed = post("graphStatus", {"graphKind": "acquire"})["retainedArtifact"]
         for key in ("contentHash", "byteSize"):
             self.assertEqual(handle[key], observed[key])
-        self.assertEqual(list(paths), case.srv.calls)
+        self.assertEqual(paths, case.srv.calls)
         target = {**case.target, "purpose": "drive-diagnostics.inspect"}
         case.srv.mode = "corrupt"
         self.assertEqual(["engine_verified_read_integrity_mismatch"], read("verifiedRead", target)["reasonCodes"])

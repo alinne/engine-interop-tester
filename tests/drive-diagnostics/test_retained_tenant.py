@@ -81,6 +81,10 @@ class RetainedTenantTests(unittest.TestCase):
                 self.assertEqual(expected, [call[0] for call in calls])
                 self.assertEqual(["catalog_source_unavailable"], result["reasonCodes"])
                 self.assertNotIn("reportedMetadataComplete", result)
+                blocked, calls, _, _ = self.f._catalog_call(self.client)
+                self.assertEqual(["catalog_publication_required"], blocked["reasonCodes"])
+                self.assertEqual([], calls)
+                self.assertTrue(self.f._read_source(self.client, self.record)[0]["isSuccess"])
 
     def test_cleanup_never_retires_a_source_on_a_foreign_confirmation(self):
         for action, state in (("release", "Tombstoned"), ("delete", "Deleted")):

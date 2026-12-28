@@ -577,6 +577,9 @@ class DriveClient:
         self._artifact_ids: dict[str, set[str]] = {}
         # Tenant-scoped IDs have one meaning for the lifetime of this owner view.
         self._source_receipts: dict[str, _SourceReceipt] = {}
+        # A repeated publication can confirm the same pin without checking the
+        # bytes. Keep failed checks with the retained ID until a bound reread.
+        self._iso_rechecks: set[str] = set()
         self._retired: dict[str, _CleanupReceipt] = {}
         # Only one completed retained read can qualify a graph source for
         # the diagnostic. A revision observed before a failed stream cannot.
@@ -837,10 +840,13 @@ class DriveClient:
                     if not stopped and (epoch != self._binding_epoch or artifact_id in self._retired
                                         or (success and replaced)):
                         stopped = "engine_verified_read_source_changed"
-                    if (success and not stopped and verified is not None and not verified.publication_revision
-                            and supplied.get("retainedArtifactId") == artifact_id and "artifactId" not in supplied
-                            and supplied.get("connectionId") == verified.connection):
-                        self._verified_graph_source = verified
+                    if not success or stopped:
+                        self._require_source_recheck(artifact_id, receipt, epoch)
+                    elif (verified is not None and supplied.get("retainedArtifactId") == artifact_id
+                          and "artifactId" not in supplied and supplied.get("connectionId") == verified.connection):
+                        self._iso_rechecks.discard(artifact_id)
+                        if not verified.publication_revision:
+                            self._verified_graph_source = verified
             if stopped:
                 return {"action": action, "isSuccess": False, "reasonCodes": [stopped]}
             return result
@@ -1757,6 +1763,23 @@ class DriveClient:
         body["collectionRef"] = collection_ref
         return body
 
+    def _require_source_recheck(self, artifact: str, source: _SourceReceipt | None, epoch: int) -> None:
+        """Settle a failed check under the read lock, including concurrent server copies."""
+        if epoch != self._binding_epoch or source is None or self._source_receipts.get(artifact) is not source:
+            return
+        self._iso_rechecks.add(artifact)
+        if self._verified_graph_source is source:
+            self._verified_graph_source = None
+        # An overlapping read may already have received its final matching
+        # inspection. It must not clear this failure as it closes.
+        active = self._active_read
+        if active is not None and self._artifact_checks.get(active) == (epoch, artifact):
+            active._stop("engine_verified_read_source_changed")
+
+    def _iso_eligible(self, artifact: str, source: _SourceReceipt) -> bool:
+        return (artifact not in self._iso_rechecks
+                and (source.publication_revision or self._verified_graph_source is source))
+
     def _iso_source_current(self) -> bool:
         """Check the original receipt, including the gap after the final Engine response."""
         with self._read_lock:
@@ -1768,7 +1791,7 @@ class DriveClient:
                     and artifact not in self._pending_receipts and artifact not in self._retired
                     and (self._binding_epoch, artifact) not in self._artifact_cleanups.values()
                     and self._source_receipts.get(artifact) is source
-                    and (source.publication_revision or self._verified_graph_source is source))
+                    and self._iso_eligible(artifact, source))
 
     def _inspect_iso(self, action: str, payload: Mapping[str, Any] | None, operation: Mapping[str, str],
                      control: VerifiedReadControl) -> dict[str, Any]:
@@ -1784,10 +1807,11 @@ class DriveClient:
         with self._read_lock:
             source = self._source_receipts.get(artifact)
             if (source is None or source.revision is None or not source.size
-                    or (not source.publication_revision and source is not self._verified_graph_source)
+                    or not self._iso_eligible(artifact, source)
                     or source.connection != owner or not _valid_opaque_artifact_id(artifact)):
                 return refused("catalog_publication_required")
             self._active_iso = (artifact, source)
+            epoch = self._binding_epoch
         binding = "publicationRevision" if source.publication_revision else "graphContent"
         def valid_route(route, name):
             return (route.get("operationId") == f"media.dicom.verified-{name}.read"
@@ -1820,10 +1844,13 @@ class DriveClient:
                 return False
             raw = self._request("GET", self._path(inspect["path"], "inspect", route),
                                 query={"purpose": "drive-diagnostics.inspect"}, body=None, read_control=control)
-            if raw.get("httpStatus") != 200:
-                return False
-            item = self._normalize_published_shape("inspect", raw, request=route, tenant_id=self.config.tenant_id)
-            return self._iso_source_current() and item.get("isSuccess") is True and source.matches(item)
+            if raw.get("httpStatus") == 200:
+                item = self._normalize_published_shape("inspect", raw, request=route, tenant_id=self.config.tenant_id)
+                if item.get("isSuccess") is True and source.matches(item):
+                    return self._iso_source_current()
+            with self._read_lock:
+                self._require_source_recheck(artifact, source, epoch)
+            return False
 
         if action == "dicomFrame":
             check = FrameCheck(self.config.tenant_id, artifact, source.revision, source.digest)
@@ -2607,6 +2634,7 @@ class DriveClient:
                 return False
             if self._source_receipts.pop(artifact, None) is self._verified_graph_source:
                 self._verified_graph_source = None
+            self._iso_rechecks.discard(artifact)
             self._pending_receipts.pop(artifact, None)
             for references in self._artifact_ids.values():
                 references.discard(artifact)
@@ -2624,6 +2652,7 @@ class DriveClient:
         self._selection_epochs.clear()
         self._artifact_ids = {}
         self._source_receipts.clear()
+        self._iso_rechecks.clear()
         self._retired.clear()
         self._verified_graph_source = None
         self._pending_receipts.clear()
@@ -3122,8 +3151,8 @@ class DriveClient:
                 stopped = self._close_read(control)
                 if stopped or not current():
                     result = failure(stopped or changed)
-                if (not result or not result.get("isSuccess")) and self._verified_graph_source is source:
-                    self._verified_graph_source = None
+                if not result or not result.get("isSuccess"):
+                    self._require_source_recheck(artifact, source, epoch)
         return result
 
     def _materialize(self, operation: Mapping[str, str], route: Mapping[str, Any],
@@ -3181,8 +3210,8 @@ class DriveClient:
         finally:
             with self._read_lock:
                 self._artifact_checks.pop(check, None)
-                if not accepted and source is not None and self._verified_graph_source is source:
-                    self._verified_graph_source = None
+                if not accepted:
+                    self._require_source_recheck(artifact, source, epoch)
 
     @staticmethod
     def _validate_authorization_url(value: Any) -> None:
