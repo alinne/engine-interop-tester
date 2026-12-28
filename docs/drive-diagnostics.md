@@ -59,8 +59,15 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    Direct browsing and graph preparation accept a folder or shared drive only after a
    successful browse for that connection returned the matching handle and location type.
    Each folder or shared drive in the page must have a `collectionId` and an explicit
-   `kind` of `folder` or `shared_drive`. One malformed row invalidates the page and its
-   cursor. A legacy folder list alone cannot supply a browse handle.
+   `kind` of `folder` or `shared_drive`. Duplicate folder handles, control characters
+   in folder or drive IDs, malformed rows and pagination fields outside the nested
+   result invalidate the whole page and its cursor. A legacy folder list alone
+   cannot supply a browse handle.
+   Any tenant, connection or provider named on a browse ticket, page or row
+   must match the active request. Engine still authorizes the operation.
+   Starting a direct browse discards an unsent browse preparation for that
+   connection. Submitted jobs remain available for status checks. A late reply
+   cannot replace a newer listing, advance its cursor or consume a new ticket.
    Files may have the same display name. Select by the handle returned for that file.
    The tester rejects a page if a file handle refers to two rows, also identifies a
    folder, or conflicts with another selection field on the file. A plain provider

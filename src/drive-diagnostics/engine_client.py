@@ -846,7 +846,7 @@ class DriveClient:
             return result
         if action == "materialize":
             return self._materialize(operation, route_body, request_body, payload, epoch)
-        chain = retry_page = attempt_id = None
+        chain = retry_page = attempt_id = submitted_browse = None
         path = self._path(operation["path"], action, route_body)
         if listing_epoch is not None:
             with self._read_lock:
@@ -856,15 +856,22 @@ class DriveClient:
                     return {"action": action, "isSuccess": False, "reasonCodes": ["browse_listing_changed"]}
                 if action in {"browse", "graphPrepareBrowse"}:
                     chain = self._browse_chain_for(body, payload, graph=action == "graphPrepareBrowse")
+                    if action == "browse":
+                        # Direct navigation replaces a local preparation, never
+                        # a submitted job that still needs status or cancellation.
+                        prepared = self._graph_bindings.get("browse")
+                        if (prepared and prepared.get("connectionId") == selected_connection
+                                and not prepared.get("submitted") and not prepared.get("cancelPending")):
+                            del self._graph_bindings["browse"]
                     if action == "browse" and payload.get("pageReceipt") and not payload.get("explicitRetry"):
                         # The browser can lose a reply after this bridge has advanced.
                         # Retain only the input position, never a cached page or grant.
                         retry_page = replace(chain, seen=chain.seen.copy())
                 elif action == "graphSubmitBrowse":
-                    binding = self._checked_submission("browse", route_body, request_body)
-                    chain = binding.get("pages")
-                    binding["submitted"] = True
-                    binding["statusTerminal"] = False
+                    submitted_browse = self._checked_submission("browse", route_body, request_body)
+                    chain = submitted_browse.get("pages")
+                    submitted_browse["submitted"] = True
+                    submitted_browse["statusTerminal"] = False
                 if action in {"browse", "graphPrepareBrowse", "graphSubmitBrowse"}:
                     self._browse_chain = self._browse_retry = None
                     self._browse_attempt = attempt_id = object()
@@ -915,15 +922,16 @@ class DriveClient:
         with self._read_lock:
             if action != "readiness" and epoch != self._binding_epoch:
                 return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
-            if action == "browse" and attempt_id is not self._browse_attempt:
-                return {"action": action, "isSuccess": False, "reasonCodes": ["browse_listing_changed"]}
+            superseded = attempt_id is not None and attempt_id is not self._browse_attempt
             # A completed publication still needs its receipt. An old refusal
             # must never retire a newer listing, even with the same connection ID.
-            if (listing_epoch is not None and listing_epoch != self._selection_epochs.get(selected_connection, 0)
-                    and not (action == "acquire" and result["isSuccess"])):
-                # Settle the original browse ticket without installing an older
-                # page, its continuation or any selections from before a refusal.
-                if action == "graphSubmitBrowse":
+            if superseded or (listing_epoch is not None
+                              and listing_epoch != self._selection_epochs.get(selected_connection, 0)
+                              and not (action == "acquire" and result["isSuccess"])):
+                # Only settle the original ticket. A new preparation may reuse
+                # its identifiers. Never publish the superseded page or cursor.
+                if (submitted_browse is not None and submitted_browse is self._graph_bindings.get("browse")
+                        and not submitted_browse.get("statusTerminal")):
                     projected = self._project_graph_result(action, raw_result, result, graph_kind="browse")
                     self._remember_graph_submit(action, projected)
                 return {"action": action, "isSuccess": False, "reasonCodes": ["browse_listing_changed"]}
@@ -1095,29 +1103,39 @@ class DriveClient:
         """Normalize published DTOs before their safe consumer projection."""
         normalized = dict(result)
         status = result.get("httpStatus")
-        if (action == "assets" or action == "browse" and status is None) and result.get("isSuccess") is True:
+        flat_browse = action == "browse" and status is None
+        if (action == "assets" or flat_browse) and result.get("isSuccess") is True:
             # Flat compatibility responses can carry explicit selectors too.
             # Check aliases before projection drops non-scalar fields.
             if not all(_valid_file_rows(result.get(key, []), require_identity=False)
                        for key in ("assets", "items")):
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
-        if action in {"collections", "assets"} and result.get("isSuccess") is True:
-            # Legacy items can also supply selection references. Reject an
-            # inconsistent page before projection can discard its provenance.
+        if (action in {"collections", "assets"} or flat_browse) and result.get("isSuccess") is True:
+            # Legacy lists filter mixed connections and providers by row.
+            # No list can grant handles from a different tenant. Check before
+            # the public projection removes tenant fields.
             owner = request.get("connectionId") if request else None
             items = result.get("items", [])
-            if (not isinstance(owner, str) or not _matches_browse_owner(result, owner)
+            if (not isinstance(owner, str) or not _matches_browse_owner(result, owner, tenant_id)
                     or result.get("incompleteSearch", False) is not False
-                    or not isinstance(items, list) or not all(_matches_browse_owner(row, owner) for row in items)):
+                    or not isinstance(items, list) or not all(_matches_browse_owner(row, owner, tenant_id) for row in items)):
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
+            for key in ("collections", "assets"):
+                rows = result.get(key, [])
+                if not isinstance(rows, list) or not all(
+                        isinstance(row, Mapping) and _matches_retained_tenant(row, tenant_id) for row in rows):
+                    return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
         invalid = {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
+        # Ticket identifiers alone cannot override a conflicting owner claim.
+        if (action in {"browse", "graphPrepareBrowse", "graphSubmitBrowse"} and request
+                and not _matches_browse_owner(result, request.get("connectionId"), tenant_id)):
+            return invalid
         if action in {"acquire", "graphSubmitAcquire"} and request:
             # A refusal can invalidate an existing selection. Check any explicit
             # provenance before normalization drops it, including on failures.
             for envelope in (result, result.get("publication")):
                 if isinstance(envelope, Mapping) and (
-                        not _matches_retained_tenant(envelope, tenant_id)
-                        or not _matches_browse_owner(envelope, request.get("connectionId"))
+                        not _matches_browse_owner(envelope, request.get("connectionId"), tenant_id)
                         or not _matches_acquire_selection(envelope, request.get("selectionRef"))):
                     return invalid
         if type(status) is not int or not 200 <= status < 300:
@@ -1173,15 +1191,14 @@ class DriveClient:
                             or result.get("reasonCodes", reasons) != reasons
                             or nested.get("incompleteSearch", False) is not False
                             or nested.get("continuationToken") is not None or nested.get("hasMore", False) is not False
-                            or any(not _matches_browse_owner(item, owner) or not _matches_retained_tenant(item, tenant_id)
-                                   for item in (result, nested))):
+                            or not _matches_browse_owner(nested, owner, tenant_id)):
                         return invalid
                 return {
                     "isSuccess": False,
                     "reasonCodes": reasons or ["engine_response_invalid"],
                     "httpStatus": status,
                 }
-            if not request or not _bound_browse_page(result, request.get("connectionId")):
+            if not request or not _bound_browse_page(result, request.get("connectionId"), tenant_id):
                 return invalid
             return {
                 "httpStatus": status, "isSuccess": True, "reasonCodes": _reason_codes(nested.get("reasonCodes")),
@@ -2755,8 +2772,8 @@ class DriveClient:
             connection_id = binding.get("connectionId")
             # Pagination belongs exclusively to the connection-bound result.
             if (raw.get("incompleteSearch", False) is not False
-                    or any(key in raw or key in graph_output for key in ("continuationToken", "nextPageToken", "hasMore"))
-                    or not _bound_browse_page(graph_output, connection_id)):
+                    or any(key in raw for key in ("continuationToken", "nextPageToken", "hasMore"))
+                    or not _bound_browse_page(graph_output, connection_id, self.config.tenant_id)):
                 return self._graph_binding_failure(output)
             page = graph_output["result"]
             collections = [_safe_record(item) for item in page["collections"] if isinstance(item, Mapping)]
@@ -3213,9 +3230,10 @@ def _has_artifact_alias(item: Mapping[str, Any]) -> bool:
     ))
 
 
-def _matches_browse_owner(item: Any, connection_id: str) -> bool:
+def _matches_browse_owner(item: Any, connection_id: str, tenant_id: str | None) -> bool:
     return (isinstance(item, Mapping) and item.get("connectionId", connection_id) == connection_id
-            and item.get("providerId", _PROVIDER_ID) == _PROVIDER_ID)
+            and item.get("providerId", _PROVIDER_ID) == _PROVIDER_ID
+            and _matches_retained_tenant(item, tenant_id))
 
 
 def _valid_browse_collection(row: Mapping[str, Any]) -> bool:
@@ -3223,10 +3241,11 @@ def _valid_browse_collection(row: Mapping[str, Any]) -> bool:
     # collection list can identify folders by an alias alone.
     ref = row.get("collectionId")
     drive = row.get("driveId")
-    return (isinstance(ref, str) and 0 < len(ref) <= 4096 and ref == ref.strip()
+    return (isinstance(ref, str) and 0 < len(ref) <= 4096 and ref == ref.strip() and ref.isprintable()
             and row.get("kind") in ("folder", "shared_drive")
             and row.get("collectionRef", ref) == ref and row.get("id", ref) == ref
-            and (drive is None or isinstance(drive, str) and 0 < len(drive) <= 4096 and drive == drive.strip()))
+            and (drive is None or isinstance(drive, str) and 0 < len(drive) <= 4096
+                 and drive == drive.strip() and drive.isprintable()))
 
 
 def _matches_acquire_selection(envelope: Mapping[str, Any], selection: Any) -> bool:
@@ -3242,7 +3261,11 @@ def _valid_file_rows(rows: Any, *, require_identity: bool, folder_ids: Iterable[
     """Reject ambiguous handles before exposing any row or advancing the cursor."""
     if not isinstance(rows, list):
         return False
-    seen = set(folder_ids)
+    seen: set[str] = set()
+    for ref in folder_ids:
+        if ref in seen:
+            return False
+        seen.add(ref)
     for row in rows:
         if not isinstance(row, Mapping):
             return False
@@ -3265,25 +3288,26 @@ def _valid_file_rows(rows: Any, *, require_identity: bool, folder_ids: Iterable[
     return True
 
 
-def _bound_browse_page(envelope: Mapping[str, Any], connection_id: Any) -> bool:
+def _bound_browse_page(envelope: Mapping[str, Any], connection_id: Any, tenant_id: str | None) -> bool:
     """Accept the whole page or none of it. Dropped rows would make a cursor ambiguous."""
     if (not isinstance(connection_id, str) or envelope.get("connectionId") != connection_id
-            or envelope.get("isSuccess") is not True or envelope.get("providerId", _PROVIDER_ID) != _PROVIDER_ID):
+            or envelope.get("isSuccess") is not True or not _matches_browse_owner(envelope, connection_id, tenant_id)):
         return False
     page = envelope.get("result")
     if not isinstance(page, Mapping) or page.get("isSuccess") is not True:
         return False
 
     cursor = page.get("continuationToken")
-    if (not _matches_browse_owner(page, connection_id) or "nextPageToken" in page
+    if (not _matches_browse_owner(page, connection_id, tenant_id) or "nextPageToken" in page
+            or any(key in envelope for key in ("continuationToken", "nextPageToken", "hasMore"))
             or any(part.get("incompleteSearch", False) is not False for part in (envelope, page))
             or cursor is not None and (not isinstance(cursor, str) or not cursor.strip() or len(cursor) > 4096)
             or "hasMore" in page and page["hasMore"] is not bool(cursor)):
         return False
     return (isinstance(page.get("collections"), list) and isinstance(page.get("assets"), list)
-            and all(_matches_browse_owner(row, connection_id) and _valid_browse_collection(row)
+            and all(_matches_browse_owner(row, connection_id, tenant_id) and _valid_browse_collection(row)
                     for row in page["collections"])
-            and all(_matches_browse_owner(row, connection_id) for row in page["assets"])
+            and all(_matches_browse_owner(row, connection_id, tenant_id) for row in page["assets"])
             and _valid_file_rows(page["assets"], require_identity=True,
                                  folder_ids=(row["collectionId"] for row in page["collections"])))
 
