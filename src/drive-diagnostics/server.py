@@ -312,6 +312,7 @@ def make_server(client, port=8765):
         def oauth_callback(self):
             if len(self.path) > 16384 or self.headers.get("Sec-Fetch-Mode") not in (None, "navigate"):
                 return self.reject(400)
+            provider_error = False
             try:
                 parsed = parse_qs(urlsplit(self.path).query, keep_blank_values=True, max_num_fields=12)
                 # Google may append these informational fields; they confer no
@@ -327,11 +328,17 @@ def make_server(client, port=8765):
                 if not self.server.can_dispatch():
                     return self.reject(409, "engine_read_in_progress")
                 result = client.complete_callback(query)
-                success = result.get("isSuccess") is True
+                provider_error = "error" in query
+                success = not provider_error and result.get("isSuccess") is True
             except Exception:
                 success = False
-            text = (b"Google sign-in returned successfully. You can return to the test app and check status.\n"
-                    if success else b"Google sign-in did not complete. Return to the test app and start a new sign-in attempt.\n")
+            if success:
+                text = b"Google sign-in returned successfully. You can return to the test app and choose Check sign-in result.\n"
+            elif provider_error:
+                text = b"Google sign-in did not complete. Return to the test app to sign in again.\n"
+            else:
+                text = (b"Google sign-in could not be confirmed. Return to the original test app tab and choose "
+                        b"Check sign-in result before starting a new sign-in.\n")
             self.send_body(200 if success else 400, text, "text/plain; charset=utf-8")
 
         def read_query(self, action, payload):

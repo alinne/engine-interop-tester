@@ -494,8 +494,10 @@ CSRF and cross-site checks. Only the fixed callback path accepts a cross-site to
 it checks the exact Host, bounds and de-duplicates query fields, and passes only state/code/error to
 the current Engine connection. Engine-issued state must match the current in-memory sign-in attempt
 and is consumed before forwarding, including on an unknown transport outcome. Starting another
-sign-in invalidates the previous callback. A failed/unknown callback requires a new sign-in; it is
-never retried automatically. Engine still validates provider state, PKCE, expiry and credentials.
+sign-in or signing out locally invalidates the previous callback, including any late reply.
+If the callback reply is interrupted, choose **Check sign-in result** in the original tab.
+This checks the same attempt without resending the code. Start again if Google denied consent
+or the attempt expired. Engine still validates provider state, PKCE, expiry and credentials.
 The callback sets no session cookie and returns fixed text without provider data. Access logs are
 suppressed. Engine transport retains normal TLS validation and any configured certificate pin.
 

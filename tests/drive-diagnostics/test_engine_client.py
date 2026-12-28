@@ -402,6 +402,7 @@ class DriveClientTests(unittest.TestCase):
         client = self.client()
         client.execute("start")
         for query in ({"state": "opaque-state"},
+                      {"state": "é", "code": "x"},
                       {"state": "opaque-state", "code": "a", "error": "b"},
                       {"state": "opaque-state", "code": "x" * 4097},
                       {"state": "opaque-state", "code": "a", "url": "https://evil.invalid"}):
@@ -411,6 +412,53 @@ class DriveClientTests(unittest.TestCase):
         with mock.patch.object(client, "_request", return_value={"isSuccess": False}) as request:
             self.assertFalse(client.complete_callback({"state": "opaque-state", "error": "access_denied"})["isSuccess"])
             self.assertEqual("access_denied", request.call_args.kwargs["query"]["error"])
+
+    def test_provider_denial_cannot_become_success_on_a_positive_relay_reply(self):
+        client = self.client()
+        client.execute("start")
+        result = client.complete_callback({"state": "opaque-state", "error": "access_denied"})
+        self.assertEqual({"isSuccess": False}, result)
+        self.assertEqual(["access_denied"], parse_qs(urlsplit(EngineHandler.calls[-1][1]).query)["error"])
+
+    def test_inflight_callback_only_confirms_its_original_signin(self):
+        for transition in ("reset", "start", "connections"):
+            with self.subTest(transition=transition):
+                client = self.client()
+                client.execute("start")
+                dispatch, resume = threading.Event(), threading.Event()
+                original = client._request
+                replies = []
+
+                def relay(*args, **kwargs):
+                    if not kwargs.get("callback_text"):
+                        return original(*args, **kwargs)
+                    dispatch.set()
+                    if not resume.wait(3):
+                        return {"isSuccess": False, "timedOut": True}
+                    return {"isSuccess": True}
+
+                def callback():
+                    replies.append(client.complete_callback({"state": "opaque-state", "code": "first"}))
+
+                with mock.patch.object(client, "_request", side_effect=relay):
+                    worker = threading.Thread(target=callback)
+                    worker.start()
+                    try:
+                        self.assertTrue(dispatch.wait(2))
+                        with self.assertRaisesRegex(DriveClientError, "callback_state_invalid"):
+                            callback()
+                        if transition == "reset":
+                            client.clear_local_session()
+                        else:
+                            # The fixture deliberately reuses the same state on every start.
+                            self.assertTrue(client.execute(transition)["isSuccess"])
+                    finally:
+                        resume.set()
+                        worker.join(4)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual([{"isSuccess": transition == "connections"}], replies)
+                if transition == "start":
+                    self.assertTrue(client.complete_callback({"state": "opaque-state", "code": "second"})["isSuccess"])
 
     def test_full_flow_sends_bearer_and_keeps_refs_bound(self):
         client = self.client()

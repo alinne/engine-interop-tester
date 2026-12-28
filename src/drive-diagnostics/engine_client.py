@@ -562,6 +562,7 @@ class DriveClient:
         self._binding_epoch = 0
         self.timeout = timeout
         self._contracts_path = Path(contracts_path) if contracts_path else Path(__file__).with_name("contracts.json")
+        self._signin_epoch = 0
         self._callback_state: str | None = None
         self._state: str | None = None
         self._signed_in_id: str | None = None
@@ -598,10 +599,16 @@ class DriveClient:
     def new_read_control() -> VerifiedReadControl:
         return VerifiedReadControl()
 
+    def _forget_signin(self) -> None:
+        # Called under _read_lock. Roster refreshes change the browse epoch,
+        # but must leave the current consent attempt intact.
+        self._signin_epoch += 1
+        self._state = self._callback_state = self._signed_in_id = None
+
     def clear_local_session(self) -> None:
         """Forget this tester's account view without changing Engine or Google."""
         with self._read_lock:
-            self._state = self._callback_state = self._signed_in_id = None
+            self._forget_signin()
             self._clear_connection_bindings()
 
     def stop_transports(self) -> None:
@@ -682,8 +689,8 @@ class DriveClient:
             # Neither an attempt nor its status can authorize those old IDs.
             with self._read_lock:
                 if action == "start":
-                    self._state = self._callback_state = None
-                if action != "connections":
+                    self._forget_signin()
+                elif action == "status":
                     self._signed_in_id = None
                 self._clear_connection_bindings()
                 epoch = self._binding_epoch
@@ -1047,21 +1054,34 @@ class DriveClient:
 
     def complete_callback(self, parameters: Mapping[str, str]) -> dict[str, Any]:
         """Relay one Engine-issued attempt; Engine owns PKCE and token exchange."""
+        parameters = dict(parameters)
         if (set(parameters) - {"state", "code", "error"}
                 or any(not isinstance(value, str) or not value or len(value) > 4096 for value in parameters.values())
+                or not parameters.get("state", "").isascii()
                 or ("code" in parameters) == ("error" in parameters)):
             raise DriveClientError("callback_parameters_invalid")
         state = parameters.get("state", "")
-        if not self._callback_state or not secrets.compare_digest(state, self._callback_state):
-            raise DriveClientError("callback_state_invalid")
-        # Consume before transport: a timeout is an unknown outcome, never a
-        # reason to replay a provider authorization code automatically.
-        self._callback_state = None
+        with self._read_lock:
+            if not self._callback_state or not secrets.compare_digest(state, self._callback_state):
+                raise DriveClientError("callback_state_invalid")
+            # Consume once before transport. Status can still reconcile a lost reply.
+            self._callback_state = None
+            attempt = self._signin_epoch
         operation = self._operation("callback")
         path = operation["path"].replace("{providerId}", _PROVIDER_ID)
-        result = self._request(operation["method"], self._path(path, "callback"),
-                               query=dict(parameters), body=None, callback_text=True)
-        return {"isSuccess": result.get("isSuccess") is True}
+        try:
+            result = self._request(operation["method"], self._path(path, "callback"),
+                                   query=parameters, body=None, callback_text=True)
+        except DriveClientError as error:
+            # A validated provider denial contains no authorization code.
+            # Losing the relay reply cannot change that consent decision.
+            if "error" not in parameters or str(error) not in {
+                    "engine_request_timeout", "engine_unreachable", "engine_request_interrupted"}:
+                raise
+            return {"isSuccess": False}
+        with self._read_lock:
+            return {"isSuccess": attempt == self._signin_epoch and "code" in parameters
+                    and result.get("isSuccess") is True}
 
     @staticmethod
     def _normalize_published_shape(
