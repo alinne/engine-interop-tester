@@ -452,10 +452,14 @@ python3 @check
 if ($LASTEXITCODE -ne 0) { throw "Project or registry mismatch" }
 ```
 
-Preserve the original report bytes and build receipt. The checker compares graph content,
-input and portable file digests, bindings, node rows and the shared registry projection.
-It cannot authenticate reports or establish Engine's canonical hashes independently.
-An individual flow check omits the project check. After the full set passes, review and
+Preserve the original report bytes and build receipt. The checker compares the complete
+reviewed v1 report with the expected graph content, file digests, bindings and node rows.
+The full project check requires exactly the eight declared files in the staging
+`flows` directory and one shared registry projection. Each graph has a distinct ID,
+graph digest and manifest digest. Both standalone Verify imports use the same document.
+An individual flow check cannot detect conflicts between flows. The checker cannot
+authenticate reports or establish Engine's canonical hashes independently.
+After the full set passes, review and
 commit only `catalog/project.json` and the eight unmodified `catalog/flows/<id>.graphspec.json`
 files from staging. Keep evidence outside the repo. An import proves wiring only.
 Runtime registration, provider fixtures, real execution and live Catalog readback each

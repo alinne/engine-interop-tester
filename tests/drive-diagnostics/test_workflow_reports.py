@@ -48,14 +48,16 @@ class WorkflowReportTests(unittest.TestCase):
     def portable(self, flow):
         return self.catalog / "flows" / (flow + ".graphspec.json")
 
-    def simulate(self, flow, projection=REGISTRY):
+    def simulate(self, flow, projection=REGISTRY, *, graph_pin=None, manifest_pin=None):
         raw = RAW / (flow + ".raw.graphspec.json")
         graph = json.loads(raw.read_bytes())
-        # Sentinels stand in for Engine-owned hashes. Never manufacture live proof.
+        # Distinct test sentinels, not Engine's canonical hashing algorithm.
+        graph_pin = graph_pin or hashlib.sha256(f"test-graph-{flow}".encode()).hexdigest()
+        manifest_pin = manifest_pin or hashlib.sha256(f"test-manifest-{flow}".encode()).hexdigest()
         manifest = dict(schemaId="linnaeus.graphspec.reproducibility.v1", graphSchemaVersion=1,
-                        graphSha256="4" * 64, nodeSchemaProjectionSha256=projection,
+                        graphSha256=graph_pin, nodeSchemaProjectionSha256=projection,
                         nodeSchemaAuthorityId="linnaeus.node-type-schema.native.v1",
-                        seeds={}, modelArtifacts=[], deterministicLimits=[], manifestSha256="5" * 64)
+                        seeds={}, modelArtifacts=[], deterministicLimits=[], manifestSha256=manifest_pin)
         save(self.portable(flow), dict(documentSchema="linnaeus.graphspec.portable.v1",
                                        graphSha256=manifest["graphSha256"], graph=graph, reproducibility=manifest))
         binary_digest = digest(self.portable(flow))
@@ -121,6 +123,29 @@ class WorkflowReportTests(unittest.TestCase):
         self.simulate(VERIFY, "9" * 64)
         self.check(VERIFY, accept=True)
         self.check()
+
+    def test_distinct_flows_cannot_reuse_another_graph_or_manifest_digest(self):
+        other = json.loads(self.portable(BROWSE).read_bytes())["reproducibility"]
+        for field, pin in (("graph_pin", other["graphSha256"]), ("manifest_pin", other["manifestSha256"])):
+            with self.subTest(field=field):
+                # All three Verify reports agree with their own document, including
+                # its new byte digest. Only a project-wide comparison can catch this.
+                self.simulate(VERIFY, **{field: pin})
+                self.check(VERIFY, accept=True)
+                self.check()
+
+    def test_full_staging_check_refuses_an_undeclared_portable_document(self):
+        self.portable("sensitive-example").write_bytes(self.portable(BROWSE).read_bytes())
+        self.check(BROWSE, accept=True)
+        self.check()
+
+    def test_v1_report_cannot_add_a_second_binding_or_qualification_claim(self):
+        for step in ("author", "import", "handle.import"):
+            with self.subTest(step=step):
+                self.simulate(VERIFY)
+                edit(self.reports / f"{VERIFY}.{step}.json",
+                     lambda r: r.update(ExternalInputs=[], runtimeVerified=True))
+                self.check(VERIFY)
 
     def test_verify_requires_both_separate_import_proofs(self):
         alternate = self.reports / f"{VERIFY}.handle.import.json"

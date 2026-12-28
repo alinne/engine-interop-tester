@@ -11,11 +11,20 @@ from pathlib import Path
 import re
 import stat
 import sys
+from typing import NamedTuple
 
 
 FIXTURES = Path(__file__).resolve().parent / "workflows"
 RAW = FIXTURES / "raw-drafts"
 VERIFY = "retained-media-verify"
+
+
+class FlowEvidence(NamedTuple):
+    portable: str
+    projection: str
+    graph_id: str
+    graph: str
+    manifest: str
 
 
 def require(condition, reason):
@@ -106,9 +115,28 @@ def check_flow(args, flow):
         fields = dict(expected, origin="authored" if author else "import", outputWritten=author,
                       inputSha256=source_hash if author else digest,
                       externalInputs=[dict(NodeId=instance, PortId=port)])
-        for key, value in fields.items():
-            match(report[key], value, key)
-    return digest, projection
+        # Compare the entire reviewed v1 report so a second binding or
+        # qualification claim cannot hide behind the expected fields.
+        match(report, fields, "author/import report")
+    return FlowEvidence(digest, projection, draft["graphId"], graph_hash, manifest["manifestSha256"])
+
+
+def check_project(directory, results):
+    # Only inspect the staging directory after every required file and its
+    # ancestors passed read(). Never open or descend into an unexpected entry.
+    expected = {f"{flow}.graphspec.json" for flow in results}
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            require(entry.name in expected, "unexpected flow")
+            expected.remove(entry.name)
+    require(not expected, "incomplete flow set")
+    evidence = list(results.values())
+    require(len({row.projection for row in evidence}) == 1, "mixed registry projections")
+    # Engine includes graphId in the graph hash and the graph hash in the
+    # manifest. These eight distinct graphs share only the registry projection.
+    require(len({row.graph_id for row in evidence}) == len(results), "repeated graph ID")
+    require(len({row.graph for row in evidence}) == len(results), "repeated graph digest")
+    require(len({row.manifest for row in evidence}) == len(results), "repeated manifest digest")
 
 
 def check(args):
@@ -124,9 +152,10 @@ def check(args):
     else:
         match(read(args.catalog / "project.json")[0], project, "project declaration")
     results = {flow: check_flow(args, flow) for flow in flows}
-    require(len({projection for _, projection in results.values()}) == 1, "mixed registry projections")
-    for flow, (digest, _) in results.items():
-        print(flow, digest)
+    if args.flow is None:
+        check_project(args.catalog / "flows", results)
+    for flow, evidence in results.items():
+        print(flow, evidence.portable)
     print(f"Checked report correspondence for {len(flows)} flow(s). Runtime not verified.")
 
 
