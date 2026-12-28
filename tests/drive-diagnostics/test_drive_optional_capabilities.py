@@ -1495,7 +1495,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         invocation = "4" * 64
         prepare = {"invocationRef": invocation, "scopeId": "scope-acquire",
                    "rootJobId": "job-acquire", "graphHash": "b" * 64, "expiresUtc": "2026-11-19T20:00:00Z",
-                   "isSuccess": True}
+                   "httpStatus": 200}
         submit = {"isSuccess": True, "invocationRef": invocation, "scopeId": "scope-acquire",
                   "rootJobId": "job-acquire", "graphHash": "b" * 64, "status": "Completed",
                   "output": {"artifactId": "artifact-1"}}
@@ -2155,7 +2155,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         first_invocation = "a" * 64
         second_invocation = "b" * 64
         first_prepare = {
-            "isSuccess": True, "invocationRef": first_invocation, "scopeId": "scope-old",
+            "httpStatus": 200, "invocationRef": first_invocation, "scopeId": "scope-old",
             "rootJobId": "job-1", "graphHash": "a" * 64, "expiresUtc": "2026-11-19T20:00:00Z",
         }
         first_submit = {
@@ -2171,7 +2171,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             },
         }
         second_prepare = {
-            "isSuccess": True, "invocationRef": second_invocation, "scopeId": "scope-new",
+            "httpStatus": 200, "invocationRef": second_invocation, "scopeId": "scope-new",
             "rootJobId": "job-new", "graphHash": "d" * 64, "expiresUtc": "2026-11-19T20:05:00Z",
         }
         with mock.patch.object(
@@ -2191,8 +2191,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_graph_prepare_rejects_a_second_prepare_before_reconciliation(self):
         prepare = {
-            "isSuccess": True, "invocationRef": "p" * 64, "scopeId": "scope-prepared",
-            "rootJobId": "job-prepared", "graphHash": "q" * 64,
+            "httpStatus": 200, "invocationRef": "a" * 64, "scopeId": "scope-prepared",
+            "rootJobId": "job-prepared", "graphHash": "b" * 64,
             "expiresUtc": "2026-11-19T20:00:00Z",
         }
         with mock.patch.object(self.client, "_request", return_value=prepare) as request:
@@ -2931,7 +2931,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_graph_prepare_submit_status_requires_reconciliation_before_new_attempt(self):
         prepare = {
-            "isSuccess": True, "invocationRef": "a" * 64, "scopeId": "scope-1",
+            "httpStatus": 200, "invocationRef": "a" * 64, "scopeId": "scope-1",
             "rootJobId": "job-1", "graphHash": "a" * 64, "expiresUtc": "2026-11-19T20:00:00Z",
         }
         submit = {"isSuccess": True, "invocationRef": "a" * 64, "scopeId": "scope-1",
@@ -2960,8 +2960,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_graph_prepare_strips_private_fields_and_rejects_unresolved_replacement(self):
         prepare = {
-            "isSuccess": True, "invocationRef": "p" * 64, "scopeId": "scope-prepare",
-            "rootJobId": "job-prepare", "graphHash": "q" * 64,
+            "httpStatus": 200, "invocationRef": "a" * 64, "scopeId": "scope-prepare",
+            "rootJobId": "job-prepare", "graphHash": "b" * 64,
             "expiresUtc": "2026-11-19T20:00:00Z",
         }
         with mock.patch.object(self.client, "_request", return_value=prepare) as request:
@@ -2986,8 +2986,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_graph_submit_transport_failure_consumes_ticket_until_reconciliation(self):
         prepare = {
-            "isSuccess": True, "invocationRef": "s" * 64, "scopeId": "scope-submit",
-            "rootJobId": "job-submit", "graphHash": "t" * 64,
+            "httpStatus": 200, "invocationRef": "c" * 64, "scopeId": "scope-submit",
+            "rootJobId": "job-submit", "graphHash": "d" * 64,
             "expiresUtc": "2026-11-19T20:00:00Z",
         }
         with mock.patch.object(
@@ -3004,8 +3004,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_graph_submit_only_completed_status_is_success_and_failed_acquire_never_recovers(self):
         base = {
-            "invocationRef": "u" * 64, "scopeId": "scope-status", "rootJobId": "job-status",
-            "graphHash": "v" * 64, "output": {"artifactId": "must-not-bind"}, "httpStatus": 200,
+            "invocationRef": "e" * 64, "scopeId": "scope-status", "rootJobId": "job-status",
+            "graphHash": "f" * 64, "output": {"artifactId": "must-not-bind"}, "httpStatus": 200,
         }
         for execution_status in ("Failed", "Cancelled", "CompletedWithFailures", "UnknownStatus"):
             with self.subTest(execution_status=execution_status):
@@ -3013,8 +3013,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 client._connection_ids = {"conn-1"}
                 client._selection_refs["conn-1"] = {"selection-1"}
                 prepare = {
-                    "isSuccess": True, "invocationRef": "u" * 64, "scopeId": "scope-status",
-                    "rootJobId": "job-status", "graphHash": "v" * 64,
+                    "httpStatus": 200, "invocationRef": "e" * 64, "scopeId": "scope-status",
+                    "rootJobId": "job-status", "graphHash": "f" * 64,
                     "expiresUtc": "2026-11-19T20:00:00Z",
                 }
                 with mock.patch.object(client, "_request", side_effect=[prepare, {**base, "status": execution_status}]):
@@ -3067,7 +3067,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 self.assertNotIn("rows", result)
 
     def test_graph_cancel_sends_only_idempotency_intent_and_uses_bound_ticket(self):
-        prepare = {"isSuccess": True, "invocationRef": "c" * 64, "scopeId": "scope-2",
+        prepare = {"httpStatus": 200, "invocationRef": "c" * 64, "scopeId": "scope-2",
                    "rootJobId": "job-2", "graphHash": "d" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
         response = self._cancel_reply()
         with mock.patch.object(self.client, "_request", side_effect=[prepare, response]) as request:
@@ -3139,7 +3139,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             self.assertEqual(2, request.call_count)
 
     def test_page_graph_rejects_unbound_outer_cursor(self):
-        ticket = {"isSuccess": True, "invocationRef": "a" * 64, "scopeId": "scope-browse",
+        ticket = {"httpStatus": 200, "invocationRef": "a" * 64, "scopeId": "scope-browse",
                   "rootJobId": "job-browse", "graphHash": "b" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
         response = {**ticket, "status": "Completed", "continuationToken": "unbound",
                     "output": {"connectionId": "conn-1", "isSuccess": True,
@@ -3153,7 +3153,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_page_graph_cross_account_operations_refused_before_dispatch(self):
         self.client._connection_ids.add("conn-2")
-        ticket = {"isSuccess": True, "invocationRef": "a" * 64, "scopeId": "scope-browse",
+        ticket = {"httpStatus": 200, "invocationRef": "a" * 64, "scopeId": "scope-browse",
                   "rootJobId": "job-browse", "graphHash": "b" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
         with mock.patch.object(self.client, "_request", return_value=ticket) as request:
             self.client.execute("graphPrepareBrowse", {"connectionId": "conn-1"})
@@ -3171,7 +3171,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_graph_browse_output_projects_bound_page_and_remembers_selection(self):
         invocation = "f" * 64
-        prepare = {"isSuccess": True, "invocationRef": invocation, "scopeId": "scope-browse",
+        prepare = {"httpStatus": 200, "invocationRef": invocation, "scopeId": "scope-browse",
                    "rootJobId": "job-browse", "graphHash": "a" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
         submit = {
             "isSuccess": True, "invocationRef": invocation, "scopeId": "scope-browse",
@@ -3201,13 +3201,13 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         self.assertIn("selection-graph", self.client._selection_refs["conn-1"])
 
     def test_graph_browse_cloud_selection_and_folder_refs_round_trip_to_acquire(self):
-        invocation = "z" * 64
-        prepare = {"isSuccess": True, "invocationRef": invocation, "scopeId": "scope-roundtrip",
-                   "rootJobId": "job-roundtrip", "graphHash": "q" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
+        invocation = "a" * 64
+        prepare = {"httpStatus": 200, "invocationRef": invocation, "scopeId": "scope-roundtrip",
+                   "rootJobId": "job-roundtrip", "graphHash": "b" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
         cloud_selection = "cloud-selection:conn-1:asset-1"
         submit = {
             "isSuccess": True, "invocationRef": invocation, "scopeId": "scope-roundtrip",
-            "rootJobId": "job-roundtrip", "graphHash": "q" * 64, "status": "Completed",
+            "rootJobId": "job-roundtrip", "graphHash": "b" * 64, "status": "Completed",
             "output": {
                 "isSuccess": True, "connectionId": "conn-1",
                 "result": {
@@ -3219,7 +3219,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 },
             },
         }
-        with mock.patch.object(self.client, "_request", side_effect=[prepare, submit, {"isSuccess": True}, {"isSuccess": True}]) as request:
+        with mock.patch.object(self.client, "_request", side_effect=[
+                prepare, submit, {"isSuccess": True}, {**prepare, "invocationRef": "e" * 64, "scopeId": "scope-acquire"},
+        ]) as request:
             self.client.execute("graphPrepareBrowse", {"connectionId": "conn-1", "locationKind": "my_drive_root"})
             result = self.client.execute("graphSubmitBrowse", {"graphKind": "browse"})
             self.assertTrue(result["isSuccess"])
@@ -3245,9 +3247,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         self.assertEqual(cloud_selection, request.call_args_list[3].kwargs["body"]["selectionRef"])
 
     def test_graph_browse_rejects_malformed_page_shape_or_conflicting_connection(self):
-        invocation = "m" * 64
-        prepare = {"isSuccess": True, "invocationRef": invocation, "scopeId": "scope-shape",
-                   "rootJobId": "job-shape", "graphHash": "s" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
+        invocation = "b" * 64
+        prepare = {"httpStatus": 200, "invocationRef": invocation, "scopeId": "scope-shape",
+                   "rootJobId": "job-shape", "graphHash": "c" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
         for page in (
             {"isSuccess": True, "collections": {}, "assets": []},
             {"isSuccess": True, "connectionId": "conn-2", "collections": [], "assets": []},
@@ -3257,7 +3259,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 client._connection_ids = {"conn-1"}
                 submit = {
                     "isSuccess": True, "invocationRef": invocation, "scopeId": "scope-shape",
-                    "rootJobId": "job-shape", "graphHash": "s" * 64, "status": "Completed",
+                    "rootJobId": "job-shape", "graphHash": "c" * 64, "status": "Completed",
                     "output": {"isSuccess": True, "connectionId": "conn-1", "result": page},
                 }
                 with mock.patch.object(client, "_request", side_effect=[prepare, submit]):
@@ -3269,8 +3271,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 self.assertNotIn("assets", result)
 
     def test_graph_submit_http_failure_preserves_sanitized_reason_and_requires_reconciliation(self):
-        invocation = "h" * 64
-        prepare = {"isSuccess": True, "invocationRef": invocation, "scopeId": "scope-http",
+        invocation = "e" * 64
+        prepare = {"httpStatus": 200, "invocationRef": invocation, "scopeId": "scope-http",
                    "rootJobId": "job-http", "graphHash": "c" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
         failure = {
             "isSuccess": False,
@@ -3308,7 +3310,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
     def test_graph_acquire_output_remembers_only_matching_bound_artifact(self):
         invocation = "1" * 64
         self.client._selection_refs["conn-1"] = {"selection-graph"}
-        prepare = {"isSuccess": True, "invocationRef": invocation, "scopeId": "scope-acquire",
+        prepare = {"httpStatus": 200, "invocationRef": invocation, "scopeId": "scope-acquire",
                    "rootJobId": "job-acquire", "graphHash": "b" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
         submit = {"isSuccess": True, "invocationRef": invocation, "scopeId": "scope-acquire",
                   "rootJobId": "job-acquire", "graphHash": "b" * 64, "status": "Completed",
@@ -3346,7 +3348,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         for invalid in ("artifact", "owner", "tenant", "disconnected"):
             with self.subTest(invalid=invalid):
                 payload = self._acquisition()
-                prepare = {"isSuccess": True, "invocationRef": "1" * 64, "scopeId": "scope-acquire",
+                prepare = {"httpStatus": 200, "invocationRef": "1" * 64, "scopeId": "scope-acquire",
                            "rootJobId": "job-acquire", "graphHash": "b" * 64, "expiresUtc": "2099-01-01T00:00:00Z"}
                 self.client._connection_ids.add("conn-1")
                 self.client._selection_refs["conn-1"] = {"selection-1"}

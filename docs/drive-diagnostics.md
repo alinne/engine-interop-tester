@@ -127,6 +127,13 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    ID against the same rules used to read it. It never selects a policy or creates a key
    on your behalf.
 
+   Prepare must return a complete Engine ticket for the selected account and file.
+   The tester checks the invocation, scope, root job, graph hash and UTC expiry.
+   Engine decides whether the ticket has expired. If Status, Watch or Cancel
+   names a different account, file or job, the tester keeps the last confirmed
+   cursor and the pending download. Use Status with the original ticket before
+   starting another acquisition.
+
    If Engine explicitly reports a source change, a rejected selection or an access
    denial, browse again before choosing that file. The tester removes the rejected
    choice and any matching unsubmitted acquisition preparation. Other files and

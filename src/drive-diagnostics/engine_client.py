@@ -9,6 +9,7 @@ prevent a UI from mixing accounts or collections.
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime
 import errno
 import ipaddress
 import json
@@ -1146,7 +1147,7 @@ class DriveClient:
         if (action in {"browse", "graphPrepareBrowse", "graphSubmitBrowse"} and request
                 and not _matches_browse_owner(result, request.get("connectionId"), tenant_id)):
             return invalid
-        if action in {"acquire", "graphSubmitAcquire"} and request:
+        if action in {"acquire", "graphPrepareAcquire", "graphSubmitAcquire"} and request:
             # A refusal can invalidate an existing selection. Check any explicit
             # provenance before normalization drops it, including on failures.
             for envelope in (result, result.get("publication")):
@@ -1154,6 +1155,15 @@ class DriveClient:
                         not _matches_browse_owner(envelope, request.get("connectionId"), tenant_id)
                         or not _matches_acquire_selection(envelope, request.get("selectionRef"))):
                     return invalid
+        if action in {"graphPrepareBrowse", "graphPrepareAcquire"}:
+            # Only a complete ExternalMediaGraphPrepareResponse can become
+            # a launch ticket. Never project handles from a refusal.
+            if result.get("isSuccess") is False:
+                return {**invalid, "reasonCodes": _failure_reason_codes(result) or invalid["reasonCodes"]}
+            if not _valid_graph_prepare(result):
+                return invalid
+            ticket = {key: result[key] for key in ("invocationRef", "scopeId", "rootJobId", "graphHash", "expiresUtc")}
+            return {**ticket, "httpStatus": status, "isSuccess": True, "reasonCodes": []}
         if type(status) is not int or not 200 <= status < 300:
             if action in {"acquire", "inspect", "verify", "release", "delete"} and result.get("isSuccess") is not False:
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
@@ -1360,10 +1370,6 @@ class DriveClient:
             provider_reasons = _reason_codes(provider.get("reasonCodes"))
             return {**normalized, "isSuccess": False, "reasonCodes": provider_reasons or ["google_drive_provider_not_ready"]}
 
-        if action in {"graphPrepareBrowse", "graphPrepareAcquire"}:
-            required = ("invocationRef", "scopeId", "rootJobId", "graphHash", "expiresUtc")
-            if all(isinstance(result.get(key), str) and result.get(key) for key in required):
-                return {**normalized, "isSuccess": True, "reasonCodes": _reason_codes(result.get("reasonCodes"))}
         if action in {"graphWatch", "graphStatus", "graphSubmitBrowse", "graphSubmitAcquire"} and (
                 "isSuccess" in result and result["isSuccess"] is not True):
             return invalid
@@ -2746,6 +2752,15 @@ class DriveClient:
             and invocation != binding.get("invocationRef")
         ):
             return self._graph_binding_failure(output)
+        if action in {"graphStatus", "graphWatch", "graphCancel"}:
+            # Observation routes carry an opaque ticket, not the original
+            # request. Check explicit claims against that ticket under the
+            # binding lock before a reply can advance a cursor or settle it.
+            snapshot = raw.get({"graphStatus": "status", "graphWatch": "watch", "graphCancel": "tree"}[action])
+            projection = snapshot.get("projection") if isinstance(snapshot, Mapping) else None
+            for envelope in (raw, snapshot, projection):
+                if isinstance(envelope, Mapping) and not _matches_graph_claims(envelope, binding, self.config.tenant_id):
+                    return self._graph_binding_failure(output)
         if action == "graphCancel":
             # GraphJobExecutionControlResult has no mandatory success flag.
             # Validate the complete tree before indexing it. An acknowledgement
@@ -3420,6 +3435,42 @@ def _file_selector(row: Mapping[str, Any], *, browse: bool) -> str | None:
 def _valid_cloud_selection_ref(value: str) -> bool:
     """Recognize only bounded Engine-issued cloud-selection handles."""
     return bool(re.fullmatch(r"cloud-selection:[A-Za-z0-9][A-Za-z0-9._:-]{0,255}", value))
+
+
+def _valid_graph_prepare(reply: Mapping[str, Any]) -> bool:
+    """Check the published ticket shape. Engine owns the expiry decision."""
+    if (type(reply.get("httpStatus")) is not int or reply["httpStatus"] != 200
+            or reply.get("isSuccess", True) is not True or reply.get("reasonCodes", []) != []
+            or _has_artifact_alias(reply) or any(key in reply for key in (
+                "output", "publication", "record", "result", "status", "watch", "assets", "collections"))):
+        return False
+    invocation, scope = reply.get("invocationRef"), reply.get("scopeId")
+    root, digest, expiry = reply.get("rootJobId"), reply.get("graphHash"), reply.get("expiresUtc")
+    if (not isinstance(invocation, str) or not _valid_graph_invocation_ref(invocation)
+            or reply.get("graphInvocationRef", invocation) != invocation
+            or not isinstance(scope, str) or not _valid_graph_scope_id(scope)
+            or not isinstance(root, str) or not root.strip() or not root.isprintable()
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9A-Fa-f]{64}", digest)
+            or not isinstance(expiry, str) or not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?(?:Z|\+00:00)", expiry)):
+        return False
+    try:
+        return datetime.fromisoformat(expiry.replace("Z", "+00:00")).replace(tzinfo=None) != datetime.min
+    except ValueError:
+        return False
+
+
+def _matches_graph_claims(envelope: Mapping[str, Any], binding: Mapping[str, Any], tenant_id: str) -> bool:
+    if not _matches_browse_owner(envelope, binding.get("connectionId"), tenant_id):
+        return False
+    if any(key in envelope and envelope[key] != binding.get(key)
+           for key in ("scopeId", "rootJobId", "graphHash", "invocationRef")):
+        return False
+    if envelope.get("graphInvocationRef", binding.get("invocationRef")) != binding.get("invocationRef"):
+        return False
+    if any(key in envelope for key in ("selectionRef", "opaqueSelectionRef", "assetId")):
+        return _matches_acquire_selection(envelope, binding.get("requestBody", {}).get("selectionRef"))
+    return True
 
 
 def _valid_graph_scope_id(value: str) -> bool:
