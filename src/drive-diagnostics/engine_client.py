@@ -688,6 +688,7 @@ class DriveClient:
             return catalog
         body: dict[str, Any] | None = None
         query: dict[str, str] = {}
+        listing_epoch = None
         if action == "readiness":
             query = {"productId": self.config.product_id, "environmentId": self.config.environment_id, "providerId": _PROVIDER_ID}
         elif action == "start":
@@ -706,8 +707,16 @@ class DriveClient:
             query = self.config.owner_scope
         elif action == "graphCancel":
             body = self._reserve_cancel(payload, during_submit=during_submit)
-        elif action in {"collections", "assets", "browse", "acquire", "inspect", "verifiedRead", "verify", "materialize", "revoke",
-                        "graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse", "graphSubmitAcquire", "graphStatus", "graphWatch"}:
+        elif action in {"collections", "assets", "browse", "acquire", "graphPrepareBrowse", "graphPrepareAcquire",
+                        "graphSubmitBrowse"}:
+            # Pin the listing generation while resolving folder/selection references.
+            # Otherwise a refusal between validation and dispatch can make old
+            # handles appear to belong to the new account.
+            with self._read_lock:
+                body = self._bound_body(action, payload)
+                listing_epoch = self._selection_epochs.get(body["connectionId"], 0)
+        elif action in {"inspect", "verifiedRead", "verify", "materialize", "revoke",
+                        "graphSubmitAcquire", "graphStatus", "graphWatch"}:
             body = self._bound_body(action, payload)
 
         # Artifact access is defined as a GET by the Engine contract. Its
@@ -807,13 +816,12 @@ class DriveClient:
             return self._materialize(operation, route_body, request_body, payload, epoch)
         chain = retry_page = attempt_id = None
         path = self._path(operation["path"], action, route_body)
-        listing_epoch = None
-        if action in {"assets", "browse", "graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse"}:
+        if listing_epoch is not None:
             with self._read_lock:
                 if epoch != self._binding_epoch:
                     return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
-                if action in {"assets", "browse", "graphSubmitBrowse"}:
-                    listing_epoch = self._selection_epochs.get(selected_connection, 0)
+                if listing_epoch != self._selection_epochs.get(selected_connection, 0):
+                    return {"action": action, "isSuccess": False, "reasonCodes": ["browse_listing_changed"]}
                 if action in {"browse", "graphPrepareBrowse"}:
                     chain = self._browse_chain_for(body, payload, graph=action == "graphPrepareBrowse")
                     if action == "browse" and payload.get("pageReceipt") and not payload.get("explicitRetry"):
@@ -831,7 +839,7 @@ class DriveClient:
         if action in {"acquire", "graphSubmitAcquire"}:
             try:
                 result = self._submit_acquire(operation["method"], path, query, request_body,
-                                              epoch=epoch, control=read_control,
+                                              epoch=epoch, listing_epoch=listing_epoch, control=read_control,
                                               graph_route=route_body if action == "graphSubmitAcquire" else None)
             except DriveClientError:
                 # A reset can interrupt the transport at any stage, including
@@ -877,7 +885,10 @@ class DriveClient:
                 return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
             if action == "browse" and attempt_id is not self._browse_attempt:
                 return {"action": action, "isSuccess": False, "reasonCodes": ["browse_listing_changed"]}
-            if listing_epoch is not None and listing_epoch != self._selection_epochs.get(selected_connection, 0):
+            # A completed publication still needs its receipt. An old refusal
+            # must never retire a newer listing, even with the same connection ID.
+            if (listing_epoch is not None and listing_epoch != self._selection_epochs.get(selected_connection, 0)
+                    and not (action == "acquire" and result["isSuccess"])):
                 # Settle the original browse ticket without installing an older
                 # page, its continuation or any selections from before a refusal.
                 if action == "graphSubmitBrowse":
@@ -896,6 +907,22 @@ class DriveClient:
                     applied["pageReceipt"] = chain.receipt
             return applied
 
+    def _retire_listing(self, connection: str) -> None:
+        """Forget provider navigation, preserving tenant artifacts and submitted job recovery."""
+        self._selection_epochs[connection] = self._selection_epochs.get(connection, 0) + 1
+        for references in (self._selection_refs, self._asset_ids, self._collection_ids):
+            references.pop(connection, None)
+        self._browse_locations = {key: value for key, value in self._browse_locations.items()
+                                  if key[0] != connection}
+        if self._browse_chain and self._browse_chain.connection == connection:
+            self._browse_chain = None
+        if self._browse_retry and self._browse_retry.connection == connection:
+            self._browse_retry = None
+        for kind, binding in tuple(self._graph_bindings.items()):
+            if (binding.get("connectionId") == connection and not binding.get("submitted")
+                    and not binding.get("cancelPending")):
+                del self._graph_bindings[kind]
+
     def _reject_selection(self, request: Mapping[str, Any]) -> None:
         """Retire one choice under the same lock as page publication."""
         connection, selection = request["connectionId"], request["selectionRef"]
@@ -912,6 +939,14 @@ class DriveClient:
                         graph_kind: str | None, requested_cursor: Mapping[str, Any] | None) -> dict[str, Any]:
         """Apply a sanitized response to the current owner view under _read_lock. No I/O."""
         selected_connection = route_body.get("connectionId") if route_body is not None else None
+        # Only a validated direct operation can identify this binding change.
+        # An HTTP failure or a failed graph job has no such provenance.
+        status = raw_result.get("httpStatus")
+        if (type(status) is int and status == 200 and not result["isSuccess"]
+                and ((action == "browse" and result["reasonCodes"] == ["cloud_browse_connection_changed"])
+                     or (action == "acquire" and result["reasonCodes"] == ["cloud_download_connection_changed"]))):
+            self._retire_listing(selected_connection)
+            return {**result, "connectionChanged": True}
         if action in {"graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse", "graphSubmitAcquire", "graphStatus", "graphWatch", "graphCancel"}:
             result = self._project_graph_result(
                 action, raw_result, result, graph_kind=graph_kind,
@@ -1078,6 +1113,18 @@ class DriveClient:
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
             if result.get("isSuccess") is not True or nested_success is not True:
                 reasons = _reason_codes(nested.get("reasonCodes")) or _reason_codes(result.get("reasonCodes"))
+                if "cloud_browse_connection_changed" in reasons:
+                    owner = request.get("connectionId") if request else None
+                    if (not owner or result.get("connectionId") != owner or result["isSuccess"] or nested_success
+                            or nested.get("assets") != [] or nested.get("collections") != []
+                            or nested.get("reasonCodes") != ["cloud_browse_connection_changed"]
+                            or result.get("reasonCodes", reasons) != reasons
+                            or result.get("assets", []) != [] or result.get("collections", []) != []
+                            or any(not _matches_browse_owner(item, owner) or not _matches_retained_tenant(item, tenant_id)
+                                   or _has_artifact_alias(item) or item.get("incompleteSearch", False) is not False
+                                   or item.get("continuationToken") is not None or item.get("nextPageToken") is not None
+                                   or item.get("hasMore", False) is not False for item in (result, nested))):
+                        return invalid
                 return {
                     "isSuccess": False,
                     "reasonCodes": reasons or ["engine_response_invalid"],
@@ -1098,6 +1145,11 @@ class DriveClient:
                 if publication.get("isSuccess", False) is not False or publication.get("record") is not None:
                     return invalid
                 reasons = _reason_codes(result.get("reasonCodes")) or _reason_codes(publication.get("reasonCodes"))
+                if ("cloud_download_connection_changed" in reasons
+                        and (reasons != ["cloud_download_connection_changed"]
+                             or any(item.get("reasonCodes", reasons) != reasons or _has_artifact_alias(item)
+                                    or item.get("record") is not None for item in (result, publication)))):
+                    return invalid
                 return {
                     "isSuccess": False,
                     "reasonCodes": reasons or ["engine_response_invalid"],
@@ -1815,14 +1867,16 @@ class DriveClient:
         if result.get("isSuccess") is not True:
             reasons = [code for code in result.get("reasonCodes", []) if code in _ACQUIRE_FAILURE_CODES]
             return {"action": "acquire", "isSuccess": False,
-                    "reasonCodes": reasons or ["diagnostic_request_failed"]}
+                    "reasonCodes": reasons or ["diagnostic_request_failed"],
+                    **({"connectionChanged": True} if result.get("connectionChanged") is True else {})}
         record = result["publication"]
         return {"action": "acquire", "isSuccess": True, "reasonCodes": [],
                 "retainedArtifactId": result["retainedArtifactId"], "byteSize": record["byteSize"],
                 "contentSha256": record["contentSha256"]}
 
     def _submit_acquire(self, method: str, path: str, query: Mapping[str, str],
-                        body: Mapping[str, Any], *, epoch: int, graph_route: Mapping[str, Any] | None,
+                        body: Mapping[str, Any], *, epoch: int, listing_epoch: int | None,
+                        graph_route: Mapping[str, Any] | None,
                         control: VerifiedReadControl | None) -> dict[str, Any]:
         # Both retained acquisition routes execute inline before sending headers.
         # Only a submitted graph has an Engine cancellation endpoint.
@@ -1836,6 +1890,8 @@ class DriveClient:
                 raise DriveClientError("connection_binding_changed")
             if self._stopping or self._inline_wait is not None:
                 raise DriveClientError("graph_submit_unavailable" if graph else "acquire_unavailable")
+            if not graph and listing_epoch != self._selection_epochs.get(body["connectionId"], 0):
+                raise DriveClientError("browse_listing_changed")
             if body["selectionRef"] not in self._selection_refs.get(body["connectionId"], set()):
                 raise DriveClientError("unknown_selection_reference")
             # Claim the wait and consume its one-shot ticket together. A local

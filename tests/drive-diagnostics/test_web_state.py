@@ -1579,8 +1579,34 @@ async function read(binding) {
     'switch-settings':2,
     'failed-verify':2, 'failed-catalog':2, 'failed-frame':2, 'failed-read':2,
     'failed-digest':2, 'failed-mode':2, 'rejected-change':2, 'rejected-denial':2, 'ambiguous':2,
-    'graph-rejection':2, 'graph-unbound':2}[scenario];
+    'graph-rejection':2, 'graph-unbound':2, 'binding-browse':2, 'binding-acquire':2}[scenario];
   choose(which);
+  if (scenario.startsWith('binding-')) {
+    replies.push(ticket);
+    await el('graph-prepare-acquire').click();
+    vm.runInContext("folderRecords.set('previous', {collectionId:'previous', kind:'folder'}); " +
+      "browseContext={connectionId:'first',locationKind:'folder',locationRef:'previous'}; " +
+      "folderTrail.push({location:browseContext}); continuationToken='old'; pageReceipt='old';", ctx);
+    el('folder').value = 'previous';
+    if (scenario === 'binding-browse') {
+      replies.push({action:'browse', isSuccess:false, connectionChanged:true, reasonCodes:['cloud_browse_connection_changed']});
+      await ctx.run('browse', {connectionId:'first'});
+    } else {
+      replies.push(pending, closed({action:'acquire', isSuccess:false, connectionChanged:true,
+        reasonCodes:['cloud_download_connection_changed']}));
+      await el('acquire').click();
+    }
+    assert.equal(ctx.selectedSelectionRef(), '');
+    assert.equal(el('assets').children.length, 0);
+    assert.equal(el('folder').value, '');
+    assert.equal(el('connection').value, 'first');
+    assert.equal(vm.runInContext('preparedGraph', ctx), null);
+    assert.equal(el('graph-invocation-ref').value, '');
+    assert.equal(vm.runInContext('folderRecords.size + folderTrail.length', ctx), 0);
+    assert.equal(vm.runInContext('continuationToken || pageReceipt || browseContext', ctx), null);
+    assert.match(el('status').textContent, /connection changed.*browse again/i);
+    return;
+  }
   if (scenario === 'graph-rejection' || scenario === 'graph-unbound') {
     replies.push(ticket);
     await el('graph-prepare-acquire').click();
@@ -1820,7 +1846,7 @@ async function read(binding) {
                          "switch-settings",
                          "failed-verify", "failed-catalog", "failed-frame", "failed-read",
                          "failed-digest", "failed-mode", "rejected-change", "rejected-denial", "ambiguous",
-                         "graph-rejection", "graph-unbound"):
+                         "graph-rejection", "graph-unbound", "binding-browse", "binding-acquire"):
             with self.subTest(scenario=scenario):
                 result = subprocess.run(["node", "-e", script, str(app), scenario],
                                         capture_output=True, text=True, timeout=10)

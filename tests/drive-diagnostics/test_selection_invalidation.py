@@ -35,6 +35,158 @@ class SelectionInvalidationTests(unittest.TestCase):
                     self.client.execute(action, self.payload)
             send.assert_not_called()
 
+    def seed_navigation(self):
+        for owner in ("conn-1", "conn-2"):
+            self.client._remember_collections({"collections": [{"collectionId": "folder", "kind": "folder"}]},
+                                              owner, browse=True)
+            self.client._asset_ids[owner] = {"file"}
+        self.client._artifact_ids["conn-1"] = {"published"}
+
+    def assert_listing_retired(self):
+        self.assert_rejected_locally()
+        self.assertEqual({"conn-2": {"selection-1"}}, self.client._selection_refs)
+        self.assertEqual({"conn-2": {"folder"}}, self.client._collection_ids)
+        self.assertEqual({"conn-2": {"file"}}, self.client._asset_ids)
+        self.assertEqual({("conn-2", "folder"): ("folder", None)}, self.client._browse_locations)
+        self.assertEqual({"published"}, self.client._artifact_ids["conn-1"])
+        with self.assertRaisesRegex(fixtures.DriveClientError, "browse_location_invalid"):
+            self.client._bound_body("browse", {"connectionId": "conn-1", "locationKind": "folder",
+                                               "locationRef": "folder"})
+
+    def test_changed_browse_binding_retires_all_old_choices_then_allows_a_fresh_root(self):
+        self.seed_navigation()
+        self.prepare("selection-2")
+        reply = {"httpStatus": 200, "connectionId": "conn-1", "isSuccess": False,
+                 "result": {"isSuccess": False, "collections": [], "assets": [],
+                            "reasonCodes": ["cloud_browse_connection_changed"]}}
+        with mock.patch.object(self.client, "_request", return_value=reply):
+            result = self.client.execute("browse", {"connectionId": "conn-1"})
+        self.assertFalse(result["isSuccess"])
+        self.assert_listing_retired()
+        self.assertTrue(result["connectionChanged"])
+        self.assertNotIn("acquire", self.client._graph_bindings)
+        page = self.fixture._file_selection_page(self.client, False, [{"selectionRef": "fresh"}])
+        self.assertTrue(page["isSuccess"])
+        self.assertEqual({"fresh"}, self.client._selection_refs["conn-1"])
+
+    def test_download_binding_change_clears_both_cursor_positions_and_unsent_browse(self):
+        self.seed_navigation()
+        ticket = {"httpStatus": 200, "scopeId": "browse", "invocationRef": "b" * 64,
+                  "rootJobId": "job", "graphHash": "c" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
+        with mock.patch.object(self.client, "_request", return_value=ticket):
+            self.assertTrue(self.client.execute("graphPrepareBrowse", {"connectionId": "conn-1"})["isSuccess"])
+        self.client._browse_chain = fixtures.module._BrowseChain(False, "conn-1", {}, set(), "next")
+        self.client._browse_retry = fixtures.module._BrowseChain(False, "conn-1", {}, set(), "prior")
+        reply = {"httpStatus": 200, "isSuccess": False, "publication": {},
+                 "reasonCodes": ["cloud_download_connection_changed"]}
+        with mock.patch.object(self.client, "_request", return_value=reply):
+            result = self.client.acquire_for_ticket(self.payload, fixtures.module.VerifiedReadControl())
+        self.assert_listing_retired()
+        self.assertTrue(result["connectionChanged"])
+        self.assertIsNone(self.client._browse_chain)
+        self.assertIsNone(self.client._browse_retry)
+        self.assertNotIn("browse", self.client._graph_bindings)
+
+    def test_ambiguous_or_foreign_browse_failure_cannot_disarm_current_choices(self):
+        failure = {"isSuccess": False, "assets": [], "collections": [],
+                   "reasonCodes": ["cloud_browse_connection_changed"]}
+        for changes in ({"isSuccess": True}, {"httpStatus": 502}, {"providerId": "other"},
+                        {"connectionId": "conn-2"}, {"connectionId": None}, {"tenantId": "other"},
+                        {"reasonCodes": ["unrelated"]}, {"assets": [{}]}, {"items": [{}]},
+                        {"httpStatus": 200.0, "reasonCodes": failure["reasonCodes"]},
+                        {"result": {**failure, "continuationToken": "old"}},
+                        {"result": {**failure, "connectionId": "conn-2"}},
+                        {"result": {**failure, "isSuccess": True}}, {"result": {**failure, "assets": [{}]}}):
+            with self.subTest(changes=changes):
+                reply = {"httpStatus": 200, "connectionId": "conn-1", "isSuccess": False, "result": failure, **changes}
+                with mock.patch.object(self.client, "_request", return_value=reply):
+                    result = self.client.execute("browse", {"connectionId": "conn-1"})
+                self.assertFalse(result.get("connectionChanged"))
+                self.assertIn("selection-1", self.client._selection_refs["conn-1"])
+
+    def test_submitted_job_and_unrelated_cursor_survive_a_changed_download_binding(self):
+        self.fixture._pending_submit(self.client)
+        self.client._connection_ids.add("conn-2")
+        self.client._selection_refs["conn-1"].add("selection-2")
+        binding = self.client._graph_bindings["acquire"]
+        pending = dict(self.client._pending_receipts)
+        chain = fixtures.module._BrowseChain(False, "conn-2", {}, set(), "next")
+        self.client._browse_chain = chain
+        self.payload.update(artifactId="other", selectionRef="selection-2")
+        self.assertEqual(["cloud_download_connection_changed"], self.reject("cloud_download_connection_changed"))
+        self.assertIs(binding, self.client._graph_bindings["acquire"])
+        self.assertTrue(binding["submitted"])
+        self.assertEqual(pending, self.client._pending_receipts)
+        self.assertIs(chain, self.client._browse_chain)
+        self.assertNotIn("conn-1", self.client._selection_refs)
+
+    def test_http_errors_and_foreign_acquisition_failures_do_not_clear_navigation(self):
+        for changes in ({"httpStatus": 502}, {"httpStatus": 403}, {"connectionId": "conn-2"},
+                        {"httpStatus": 200.0}, {"retainedArtifactId": "other"},
+                        {"reasonCodes": ["cloud_download_connection_changed", "unrelated"]},
+                        {"publication": {"reasonCodes": ["unrelated"]}},
+                        {"publication": {"record": {}}}, {"publication": {"tenantId": "other"}}):
+            with self.subTest(changes=changes):
+                self.reject("cloud_download_connection_changed", **changes)
+                self.assertEqual({"selection-1", "selection-2"}, self.client._selection_refs["conn-1"])
+
+    def test_late_download_refusal_cannot_retire_a_replacement_listing(self):
+        def late_refusal(*args, **kwargs):
+            changed = {"httpStatus": 200, "connectionId": "conn-1", "isSuccess": False,
+                       "result": {"isSuccess": False, "collections": [], "assets": [],
+                                  "reasonCodes": ["cloud_browse_connection_changed"]}}
+            with mock.patch.object(self.client, "_request", return_value=changed):
+                self.assertTrue(self.client.execute("browse", {"connectionId": "conn-1"})["connectionChanged"])
+            page = self.fixture._file_selection_page(self.client, False, [{"selectionRef": "fresh"}])
+            self.assertTrue(page["isSuccess"])
+            return {"httpStatus": 200, "isSuccess": False, "publication": {},
+                    "reasonCodes": ["cloud_download_connection_changed"]}
+        with mock.patch.object(self.client, "_request", side_effect=late_refusal):
+            result = self.client.acquire_for_ticket(self.payload, fixtures.module.VerifiedReadControl())
+        self.assertFalse(result["isSuccess"])
+        self.assertFalse(result.get("connectionChanged"))
+        self.assertEqual({"fresh"}, self.client._selection_refs["conn-1"])
+
+    def test_old_download_cannot_claim_reused_selector_after_binding_change(self):
+        submit = self.client._submit_acquire
+
+        def change_before_claim(*args, **kwargs):
+            with self.client._read_lock:
+                self.client._retire_listing("conn-1")
+                self.client._selection_refs["conn-1"] = {"selection-1"}
+            return submit(*args, **kwargs)
+
+        with mock.patch.object(self.client, "_submit_acquire", side_effect=change_before_claim), \
+                mock.patch.object(self.client, "_request", side_effect=AssertionError("old selection sent")) as send:
+            with self.assertRaisesRegex(fixtures.DriveClientError, "^browse_listing_changed$"):
+                self.client.execute("acquire", self.payload)
+            send.assert_not_called()
+
+    def test_binding_change_preserves_a_completed_publication_receipt(self):
+        def late_success(*args, **kwargs):
+            with self.client._read_lock:
+                self.client._retire_listing("conn-1")
+            record = {**self.fixture._inspection(), "tenantId": {"value": "tenant"},
+                      "artifactId": {"value": "artifact-1"}}
+            del record["httpStatus"]
+            return {"httpStatus": 200, "isSuccess": True, "publication": {"record": record}}
+        with mock.patch.object(self.client, "_request", side_effect=late_success):
+            result = self.client.acquire_for_ticket(self.payload, fixtures.module.VerifiedReadControl())
+        self.assertTrue(result["isSuccess"])
+        self.assertIn("artifact-1", self.client._source_receipts)
+        self.assertNotIn("conn-1", self.client._selection_refs)
+
+    def test_binding_change_during_browse_preparation_cannot_install_an_old_ticket(self):
+        def change_account(*args, **kwargs):
+            self.reject("cloud_download_connection_changed")
+            return {"httpStatus": 200, "scopeId": "browse", "invocationRef": "b" * 64,
+                    "rootJobId": "job", "graphHash": "c" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
+        with mock.patch.object(self.client, "_request", side_effect=change_account):
+            result = self.client.execute("graphPrepareBrowse", {"connectionId": "conn-1"})
+        self.assertFalse(result["isSuccess"])
+        self.assertNotIn("browse", self.client._graph_bindings)
+        self.assertNotIn("invocationRef", result)
+
     def test_source_rejection_is_scoped_and_a_new_listing_can_restore_eligibility(self):
         for code in ("cloud_download_source_changed", "cloud_download_source_changed_since_selection",
                      "cloud_retained_selection_ineligible", "cloud_retained_selection_invalid"):

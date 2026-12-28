@@ -113,9 +113,17 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    If Engine explicitly reports a source change, a rejected selection or an access
    denial, browse again before choosing that file. The tester removes the rejected
    choice and any matching unsubmitted acquisition preparation. Other files and
-   submitted jobs keep their state. A failed job in Status or Watch does not identify
-   a rejected file. A generic failure, including HTTP 502, also leaves the cause
-   unresolved. Check Engine before retrying. For recovery after a lost
+   submitted jobs keep their state.
+
+   If Engine confirms that the Drive connection changed, start at a root location
+   and select the file again. The tester clears that connection's folders, files,
+   page and retry cursors, and unsubmitted graph preparations. Published receipts
+   and submitted jobs remain available for recovery. A failed job in Status or
+   Watch cannot identify a rejected file. The current download route can return
+   HTTP 502 when the account changes. That response leaves the cause unresolved,
+   so the tester keeps the listing. Check Engine before retrying.
+
+   For recovery after a lost
    response, use the acquisition graph from the start. Inspecting an artifact by ID
    alone cannot associate it with an interrupted direct request.
 

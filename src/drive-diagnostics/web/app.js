@@ -296,6 +296,18 @@ function unsafeCursorPosition(cursor) {
   return Array.isArray(cursor?.jobCursors) &&
     cursor.jobCursors.some(row => !Number.isSafeInteger(row?.afterSequence));
 }
+function discardPreparation() {
+  const ticket = preparedGraph?.ticket;
+  preparedGraph = null;
+  // The visible fields may already describe a different submitted job.
+  if (ticket && ticket.graphKind === byId("graph-kind").value
+      && ticket.graphScopeId === byId("graph-scope-id").value.trim()
+      && ticket.graphInvocationRef === byId("graph-invocation-ref").value.trim()) {
+    byId("graph-scope-id").value = "";
+    byId("graph-invocation-ref").value = "";
+    byId("graph-cursor").value = "";
+  }
+}
 function retireRejectedSelection(payload, reasons) {
   if (!payload.selectionRef || payload.selectionRef !== selectedSelectionRef()
       || payload.connectionId !== connectionId() || !Array.isArray(reasons)) return "";
@@ -314,14 +326,7 @@ function retireRejectedSelection(payload, reasons) {
   const ticket = preparedGraph?.ticket;
   if (ticket?.graphKind === "acquire" && ticket.connectionId === payload.connectionId
       && preparedGraph.selectionRef === payload.selectionRef) {
-    preparedGraph = null;
-    if (ticket.graphKind === byId("graph-kind").value
-        && ticket.graphScopeId === byId("graph-scope-id").value.trim()
-        && ticket.graphInvocationRef === byId("graph-invocation-ref").value.trim()) {
-      byId("graph-scope-id").value = "";
-      byId("graph-invocation-ref").value = "";
-      byId("graph-cursor").value = "";
-    }
+    discardPreparation();
   }
   if (selectedRow) {
     selectedRow.first.replaceChildren();
@@ -452,6 +457,18 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
   byId("result").textContent = JSON.stringify(diagnostic, null, 2);
   if (action === "materialize" && success) {
     byId("status").textContent = "Engine confirmed a server copy of " + data.sizeBytes + " bytes. The file was not opened.";
+  }
+  if (!success && data.connectionChanged === true && payload.connectionId === connectionId()
+      && Array.isArray(data.reasonCodes) && (
+        (action === "browse" && data.reasonCodes.includes("cloud_browse_connection_changed"))
+        || (action === "acquire" && data.reasonCodes.includes("cloud_download_connection_changed")))) {
+    discardPreparation();
+    clearFolderTrail();
+    folderRecords.clear();
+    byId("folder").replaceChildren(new Option("Browse to load folders", ""));
+    clearFiles();
+    byId("status").textContent = "This Drive connection changed. Browse again from a root location and select a file.";
+    return;
   }
   if (action === "acquire" && !success) {
     byId("status").textContent = checkStoppedRead
@@ -790,7 +807,8 @@ function validateAcquireResult(result, payload) {
   if (!result.isSuccess) {
     if (!result.reasonCodes.length || result.reasonCodes.length > 32 || result.reasonCodes.some(code =>
       typeof code !== "string" || !/^[a-z0-9_:-]{1,128}$/.test(code))) throw new SyntaxError();
-    return {action:"acquire", isSuccess:false, reasonCodes:result.reasonCodes};
+    return {action:"acquire", isSuccess:false, reasonCodes:result.reasonCodes,
+      ...(result.connectionChanged === true ? {connectionChanged:true} : {})};
   }
   const limit = Number(payload.maximumBytes);
   if (Object.keys(result).length !== 6 || result.reasonCodes.length ||
@@ -1004,7 +1022,7 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
   if (action === "browse") {
     if (!payload.continuationToken) browseHistory.clear();
     clearGraphPages();
-    if (preparedGraph?.ticket.graphKind === "browse") preparedGraph = null;
+    if (preparedGraph?.ticket.graphKind === "browse") discardPreparation();
   }
   if (action === "graphPrepareBrowse") {
     if (!payload.continuationToken) clearGraphPages();
