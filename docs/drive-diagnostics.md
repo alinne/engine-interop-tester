@@ -454,7 +454,17 @@ if the Engine commit changes. Set `$catalog` to a fresh approved staging directo
 an empty `flows` directory. Set `$reports` to a separate, empty evidence directory.
 Use physical paths. The authoring tool verifies the assembly version and digest.
 
+The first command checks the reviewed project, eight drafts and nine input sets
+against their combined SHA-256. Keep both fixture directories free of extra files
+or folders. The report checker repeats both checks even for a single flow.
+Only the fixture comparison treats CRLF and LF as equivalent.
+Engine reports still need the exact source and portable file hashes. If the
+inputs change, review the wiring and update the pin before regenerating all
+affected exports and reports. Passing this check does not qualify a graph.
+
 ```powershell
+python3 -I -B tests/drive-diagnostics/check_workflow_reports.py --check-drafts
+if ($LASTEXITCODE -ne 0) { throw "Reviewed workflow inputs have changed" }
 $author = "$HOME/.codex/skills/linnaeus-node-workflow/scripts/author-graph.ps1"
 $fixtures = "tests/drive-diagnostics/workflows"
 $raw = "$fixtures/raw-drafts"
