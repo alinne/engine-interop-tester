@@ -5,6 +5,44 @@ import unittest
 
 
 class WebStateTests(unittest.TestCase):
+    def test_tester_controls_wait_for_a_valid_initial_session(self):
+        script = r"""
+const assert = require('node:assert/strict'), vm = require('node:vm'), fs = require('node:fs');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+async function check(mode) {
+  const elements = new Map();
+  function el(id) {
+    if (!elements.has(id)) elements.set(id, {value:'', dataset:{}, textContent:'', inert:true,
+      addEventListener() {}, removeAttribute() {}, replaceChildren() {}});
+    return elements.get(id);
+  }
+  let reply;
+  const context = vm.createContext({
+    document:{getElementById:el,querySelectorAll:() => []}, URL, AbortSignal,
+    Option:function(text, value) { this.text = text; this.value = value; },
+    fetch:url => {
+      assert.equal(url, '/session');
+      return new Promise(resolve => { reply = resolve; });
+    }
+  });
+  vm.runInContext(source, context);
+  assert.equal(el('tester').inert, true);
+  if (mode === 'expired') context.expireSession();
+  reply({ok:true,json:async () => ({csrf:mode === 'malformed' ? null : 'test', readBusy:false})});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(el('tester').inert, mode !== 'ready');
+  assert.equal(Boolean(vm.runInContext('csrf', context)), mode === 'ready');
+  if (mode === 'ready') assert.equal(el('session-start').hidden, true);
+  else assert.match(el('session-start').textContent, /reload/i);
+}
+(async () => { for (const mode of ['ready','malformed','expired']) await check(mode); })()
+  .catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        web = Path(__file__).parents[2] / "src/drive-diagnostics/web"
+        result = subprocess.run(["node", "-e", script, str(web / "app.js")], capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn('<main id="tester" inert>', (web / "index.html").read_text(encoding="utf-8"))
+
     def test_start_clears_previous_account_before_network_completes(self):
         script = r"""
 const assert = require('node:assert/strict');
@@ -153,14 +191,17 @@ function el(id) {
   return elements.get(id);
 }
 let settle;
+const hints = [];
 const controls = [el('clear-local-session'), el('connection'), el('revoke')];
 const ui = vm.createContext({
+  BroadcastChannel: class { postMessage(message) { hints.push(message); } },
   document: {getElementById: el, querySelectorAll: selector => selector === 'button, select' ? controls : []},
   Option: function(text, value) { this.text = text; this.value = value; },
   fetch: async (url, options) => {
     if (url === '/session') return {ok:true, json:async () => ({csrf:'test'})};
     requests.push(JSON.parse(options.body));
-    return new Promise(resolve => { settle = data => resolve({ok:true, json:async () => data}); });
+    return new Promise(resolve => { settle = (data, token) => resolve({ok:true,
+      headers:{get:key => key === 'X-Drive-CSRF' ? token : null}, json:async () => data}); });
   }, URL, AbortSignal
 });
 const evaluate = code => vm.runInContext(code, ui);
@@ -207,8 +248,10 @@ const button = el('clear-local-session');
   assert.equal(el('connection').disabled, true);
   assert.equal(el('revoke').disabled, true);
   const retry = button.click();
-  settle({isSuccess:true, action:'clearLocalSession', reasonCodes:[]});
+  settle({isSuccess:true, action:'clearLocalSession', reasonCodes:[]}, 'fresh');
   await retry;
+  assert.equal(evaluate('csrf'), 'fresh');
+  assert.ok(hints.length && hints.every(message => message === 'signed-out'));
   assert.equal(el('status').dataset.failed, 'false');
   assert.match(el('status').textContent, /signed out of the tester/i);
   assert.ok(controls.every(element => !element.disabled));
@@ -220,6 +263,97 @@ const button = el('clear-local-session');
         result = subprocess.run(["node", "-e", script, str(web / "app.js")], capture_output=True, text=True, timeout=10)
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn('id="clear-local-session"', (web / "index.html").read_text(encoding="utf-8"))
+
+    def test_other_tabs_clear_after_reset_and_cannot_restore_late_results(self):
+        script = r"""
+const assert = require('node:assert/strict'), vm = require('node:vm'), fs = require('node:fs');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const flush = () => new Promise(resolve => setImmediate(resolve));
+async function check(mode) {
+  const elements = new Map(), events = {}, sent = [];
+  let channel, token = 'old', settle;
+  function el(id) {
+    if (!elements.has(id)) elements.set(id, {
+      value:'', defaultValue:'', textContent:'', dataset:{}, children:[],
+      addEventListener(type, fn) { this[type] = fn; },
+      replaceChildren(...children) { this.children = children; this.value = ''; },
+      removeAttribute(name) { delete this[name]; }
+    });
+    return elements.get(id);
+  }
+  const controls = ['connection','clear-local-session','graph-cancel','revoke'].map(el);
+  const ui = vm.createContext({
+    document:{getElementById:el,querySelectorAll:key => key === 'button, select' ? controls : []},
+    addEventListener(type, fn) { events[type] = fn; },
+    BroadcastChannel:class { constructor() {
+      if (mode !== 'hint') throw new Error('unavailable');
+      channel = this;
+    }},
+    Option:function(text, value) { this.text = text; this.value = value; },
+    fetch:async (url, options) => {
+      if (url === '/session') return {ok:true,json:async () => ({csrf:token,readBusy:false})};
+      sent.push(options.headers['X-Drive-CSRF']);
+      return new Promise(resolve => { settle = (status, body) =>
+        resolve({ok:status === 200,status,json:async () => body}); });
+    }, URL, AbortSignal
+  });
+  const evaluate = code => vm.runInContext(code, ui);
+  evaluate(source);
+  await flush();
+  el('connection').value = 'previous';
+  el('assets').children = ['previous-file'];
+  el('consent').href = 'https://accounts.google.com/previous';
+  el('artifact-id').value = el('result').textContent = 'previous-artifact';
+  el('graph-invocation-ref').value = 'previous-graph';
+  evaluate("selected = {selectionRef:'previous-file'}; signInAttempt = 'previous-attempt';");
+  if (mode === 'hint') {
+    channel.onmessage({data:'signed-out'});
+    await flush();
+    assert.equal(el('connection').value, 'previous', 'a hint alone cannot establish a new session');
+  }
+  if (mode === 'cleanup') {
+    ui.requireCleanup();
+    token = 'other';
+    await ui.checkCleanup();
+    assert.equal(el('assets').children.length, 0);
+    assert.equal(el('cancel-read').hidden, true);
+    assert.match(el('status').textContent, /reload/i);
+    assert.ok(controls.every(el => el.disabled));
+    assert.deepEqual(sent, []);
+    return;
+  }
+  const pending = ui.run('connections');
+  token = 'other';
+  if (mode === 'reject') {
+    settle(403, {isSuccess:false,reasonCodes:['diagnostic_request_denied']});
+  } else {
+    if (mode === 'hint') channel.onmessage({data:'signed-out'});
+    else if (mode === 'focus') events.focus();
+    else events.pageshow({persisted:true});
+    await flush();
+    assert.equal(el('assets').children.length, 0);
+    settle(200, {isSuccess:true, connections:[{connectionId:'previous',displayName:'previous'}]});
+  }
+  await pending;
+  assert.equal(el('consent').href, undefined);
+  assert.equal(el('assets').children.length, 0);
+  assert.equal(el('connection').value, '');
+  assert.equal(el('graph-invocation-ref').value, '');
+  assert.equal(el('artifact-id').value, '');
+  assert.doesNotMatch(el('result').textContent, /previous/);
+  assert.match(el('status').textContent, /reload/i);
+  assert.ok(evaluate('!csrf && !selected && !signInAttempt && !activeRequest'));
+  assert.ok(controls.every(el => el.disabled));
+  await ui.run('connections');
+  await el('clear-local-session').click();
+  assert.deepEqual(sent, ['old']);
+}
+(async () => { for (const mode of ['hint','focus','restore','reject','cleanup']) await check(mode); })()
+  .catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        app = Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js"
+        result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
 
     def test_connection_boundaries_clear_file_policy_and_action_drafts(self):
         script = r"""
@@ -297,6 +431,7 @@ function checkReset(boundary) {
     def test_folder_navigation(self):
         self._run_browse_scenarios(("nav-my-drive", "nav-shared-with-me", "nav-shared-drives",
                                     "nav-graph", "nav-retry", "nav-denied", "nav-reset", "nav-late",
+                                    "nav-unreachable", "nav-timeout", "nav-mixed", "nav-provider",
                                     "nav-depth", "nav-shortcut", "nav-root"))
 
     def _run_browse_scenarios(self, scenarios):
@@ -341,9 +476,10 @@ async function click(id, reply) {
   element(id).click();
   await new Promise(resolve => setImmediate(resolve));
 }
-function checkStopped(reason) {
+function checkStopped(reasonOrReply) {
   assert.equal(element('status').dataset.failed, 'true');
-  assert.deepEqual(result(), {isSuccess: false, reasonCodes: [reason]});
+  assert.deepEqual(result(), typeof reasonOrReply === 'string'
+    ? {isSuccess: false, reasonCodes: [reasonOrReply]} : reasonOrReply);
   assert.equal(element('next-page').hidden, true);
   assert.equal(element('pagination').hidden, true);
   assert.equal(element('folder').children.length, 1);
@@ -405,8 +541,10 @@ async function navigation(scenario) {
     await click('graph-next-page', ticket('b'));
     await click('graph-submit', graphPage('b', 'more'));
   } else {
-    await click('open-folder', listing(null, 'child-cursor'));
-    if (scenario === 'nav-shared-drives' || scenario === 'nav-shared-with-me') {
+    const retry = scenario === 'nav-shared-drives' || scenario === 'nav-shared-with-me';
+    const receipt = retry ? {pageReceipt: 'f'.repeat(32)} : {};
+    await click('open-folder', {...listing(null, 'child-cursor'), ...receipt});
+    if (retry) {
       await click('next-page', new Error('offline'));
       assert.deepEqual(result().reasonCodes, ['diagnostic_transport_failed']);
       assert.equal(path(), label + ' › Archive › Series <A>');
@@ -418,7 +556,8 @@ async function navigation(scenario) {
     await click('next-page', listing(scenario === 'nav-shortcut' ? shortcut
       : {collectionRef:'unopened', kind:'folder'}, 'more'));
     assert.deepEqual(requests.at(-1), {connectionId:'first', locationKind:'folder',
-      locationRef:second.collectionRef, ...scope, continuationToken:'child-cursor'});
+      locationRef:second.collectionRef, ...scope, continuationToken:'child-cursor',
+      ...receipt, ...(retry ? {explicitRetry: true} : {})});
   }
   assert.equal(path(), label + ' › Archive › Series <A>');
   if (scenario === 'nav-shortcut') {
@@ -459,18 +598,27 @@ async function navigation(scenario) {
     assert.equal(element('folder').children.length, 1);
     return;
   }
-  if (scenario === 'nav-denied') {
-    await click('folder-back', {isSuccess:false, reasonCodes:['cloud_external_media_access_denied']});
-    checkStopped('cloud_external_media_access_denied');
+  if (['nav-denied', 'nav-mixed', 'nav-provider'].includes(scenario)) {
+    const refusal = {isSuccess:false, reasonCodes:['cloud_external_media_access_denied']};
+    if (scenario === 'nav-mixed') refusal.reasonCodes.push('diagnostic_transport_failed');
+    if (scenario === 'nav-provider') Object.assign(refusal, {action:'browse', reasonCodes:['engine_unreachable']});
+    await click('folder-back', refusal);
+    checkStopped(refusal);
+    await checkCannotContinue();
     assert.equal(path(), '');
     assert.equal(back.hidden, true);
     return;
   }
-  if (scenario === 'nav-retry') {
-    await click('folder-back', new Error('offline'));
-    checkStopped('diagnostic_transport_failed');
+  if (['nav-retry', 'nav-unreachable', 'nav-timeout'].includes(scenario)) {
+    const reason = scenario === 'nav-retry' ? 'diagnostic_transport_failed'
+      : scenario === 'nav-unreachable' ? 'engine_unreachable' : 'engine_request_timeout';
+    await click('folder-back', scenario === 'nav-retry' ? new Error('offline')
+      : {isSuccess:false, reasonCodes:[reason]});
+    checkStopped(reason);
+    await checkCannotContinue();
     assert.deepEqual(requests.at(-1), parent);
     assert.equal(back.hidden, false);
+    assert.match(element('status').textContent, /Back one level/i);
     assert.equal(path(), '');
   } else if (scenario !== 'nav-graph') {
     choose({collectionRef:'unopened'});
@@ -493,7 +641,10 @@ async function navigation(scenario) {
   element('connection').value = 'first';
   if (process.argv[2].startsWith('nav-')) return navigation(process.argv[2]);
   element('view').value = 'shared-with-me';
-  await click('folders', page('A'));
+  const receipt = 'b'.repeat(32);
+  const issueReceipt = ['retry', 'retry-limit', 'retry-engine', 'retry-timeout', 'retry-refused',
+    'retry-view-change'].includes(process.argv[2]);
+  await click('folders', {...page('A'), ...(issueReceipt ? {pageReceipt: receipt} : {})});
   assert.equal(element('next-page').hidden, false);
   switch (process.argv[2]) {
     case 'repeat':
@@ -504,17 +655,58 @@ async function navigation(scenario) {
       checkStopped('continuation_token_repeated');
       await checkCannotContinue();
       break;
-    case 'retry':
+    case 'retry-view-change':
       await click('next-page', new Error('offline'));
-      assert.deepEqual(result().reasonCodes, ['diagnostic_transport_failed']);
+      assert.deepEqual(requests.at(-1), {connectionId:'first', locationKind:'shared_with_me',
+        continuationToken:'A', pageReceipt:receipt});
+      assert.equal(element('next-page').hidden, false);
+      element('view').value = 'my-drive';
+      element('view').change();
+      assert.equal(element('next-page').hidden, true);
+      await checkCannotContinue();
+      await click('folders', {...page('A'), pageReceipt:'c'.repeat(32)});
+      assert.deepEqual(requests.at(-1), {connectionId:'first', locationKind:'my_drive_root'});
+      await click('next-page', page(null));
+      assert.deepEqual(requests.at(-1), {connectionId:'first', locationKind:'my_drive_root',
+        continuationToken:'A', pageReceipt:'c'.repeat(32)});
+      break;
+    case 'retry':
+    case 'retry-engine':
+    case 'retry-timeout':
+    case 'retry-limit':
+    case 'retry-refused': {
+      assert.ok(!element('result').textContent.includes(receipt));
+      const bridge = process.argv[2] === 'retry-timeout' ? 'engine_request_timeout'
+        : process.argv[2] === 'retry-engine' ? 'engine_unreachable' : null;
+      if (process.argv[2] === 'retry-refused') {
+        await click('next-page', {isSuccess:false, reasonCodes:['engine_unreachable']});
+        checkStopped('engine_unreachable');
+        await checkCannotContinue();
+        break;
+      }
+      await click('next-page', bridge
+        ? {action:'browse', isSuccess:false, reasonCodes:[bridge], pageRetryable:true}
+        : new Error('offline'));
+      assert.equal(requests[1].pageReceipt, receipt);
+      assert.equal(requests[1].explicitRetry, undefined);
+      assert.deepEqual(result().reasonCodes, [bridge || 'diagnostic_transport_failed']);
       assert.equal(element('next-page').hidden, false);
       assert.equal(element('status').dataset.failed, 'true');
-      await click('next-page', page('B'));
-      assert.deepEqual(requests[2], requests[1]);
+      if (process.argv[2] === 'retry-limit') {
+        await click('next-page', new Error('offline'));
+        checkStopped('diagnostic_transport_failed');
+        await checkCannotContinue();
+        break;
+      }
+      await click('next-page', {...page('B'), pageReceipt:'d'.repeat(32)});
+      assert.deepEqual(requests[2], {...requests[1], explicitRetry:true});
       assert.equal(requests[2].continuationToken, 'A');
       await click('next-page', page('A'));
+      assert.equal(requests[3].explicitRetry, undefined);
+      assert.equal(requests[3].pageReceipt, 'd'.repeat(32));
       checkStopped('continuation_token_repeated');
       break;
+    }
     case 'expired':
       await click('next-page', {isSuccess: false, reasonCodes: ['cloud_pagination_cursor_invalid']});
       checkStopped('cloud_pagination_cursor_invalid');
@@ -591,11 +783,11 @@ async function navigation(scenario) {
     case 'folder-retry':
       element('folder').value = 'folder1';
       element('folder').change();
-      await click('open-folder', page('A'));
+      await click('open-folder', {...page('A'), pageReceipt:receipt});
       await click('next-page', new Error('offline'));
       await click('next-page', page('B'));
       assert.deepEqual(requests.at(-1), {connectionId: 'first', locationKind: 'folder',
-        locationRef: 'folder1', continuationToken: 'A'});
+        locationRef: 'folder1', continuationToken: 'A', pageReceipt:receipt, explicitRetry:true});
       assert.equal(result().isSuccess, true);
       break;
     case 'graph':
@@ -1054,6 +1246,9 @@ async function navigation(scenario) {
     def test_graph_observation_only_keeps_current_selection(self):
         self._run_browse_scenarios(("observation-status", "observation-watch"))
 
+    def test_page_retry_boundary(self):
+        self._run_browse_scenarios(("retry-engine", "retry-timeout", "retry-limit", "retry-refused"))
+
     def test_browse_page_lifetime(self):
         self._run_browse_scenarios(("repeat", "cycle", "retry", "expired", "reset", "late", "late-failure",
                          "folder-retry", "graph", "revoke", "bound", "last", "late-acquire",
@@ -1079,7 +1274,7 @@ async function navigation(scenario) {
         self.assertIn('id="graph-next-page"', page)
         self.assertNotIn('id="files"', page)
         self.assertNotIn('shared-drive-folder', page)
-        self.assertIn('run("browse", {...browseContext, continuationToken})', source)
+        self._run_browse_scenarios(("retry-view-change",))
         self.assertIn('clearFiles({resetBrowse: false, clearArtifact: true})', source)
         self.assertIn('clearFiles({clearArtifact: true});', source)
 
@@ -1390,6 +1585,27 @@ vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
     {assetId: 'cloud-selection:connection-1:asset-2', displayName: 'second.iso'}]);
   const choose = element('assets').children[0].children[0].children[0];
   choose.listener();
+  element('maximum-bytes').value = '1073741824';
+  element('maximum-duration').value = '3600';
+  element('publication-role').value = 'source';
+  for (const action of ['acquire', 'graph-prepare-acquire']) {
+    await listeners.get(action + ':click')();
+    assert.equal(requests.length, 0, 'blank acquisition must stay local');
+    for (const name of ['artifact ID', 'file name', 'retention policy', 'idempotency key']) {
+      assert.ok(element('acquisition-hint').textContent.toLowerCase().includes(name.toLowerCase()), name);
+    }
+  }
+  const complete = {'artifact-id':'fixture-1', 'publication-file-name':'one.dcm',
+    'publication-retention-policy':'policy:test', 'publication-idempotency':'attempt-1'};
+  for (const [id, value] of Object.entries(complete)) element(id).value = value;
+  for (const [id, bad] of [['artifact-id','bad/path'], ['maximum-bytes','9007199254740992'],
+      ['maximum-duration','3601'], ['publication-role','  '], ['publication-idempotency','   ']]) {
+    const previous = element(id).value;
+    element(id).value = bad;
+    await listeners.get('acquire:click')();
+    assert.equal(requests.length, 0);
+    element(id).value = previous;
+  }
   await listeners.get('acquire:click')();
   await listeners.get('graph-prepare-acquire:click')();
   assert.equal(requests[0].action, 'acquireBegin');
@@ -1410,9 +1626,10 @@ vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
   choose.listener();
   for (const id of ['artifact-id', 'maximum-bytes', 'maximum-duration',
                     'publication-consent-purposes', 'publication-retention-policy', 'publication-idempotency']) {
+    const previous = element(id).value;
     element(id).value = '42';
     await refused();
-    element(id).value = '';
+    element(id).value = previous;
   }
   await submit();
   assert.equal(requests.length, 3);
@@ -1424,7 +1641,8 @@ vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
   context.renderAssets([{assetId: 'provider-file-id', displayName: 'raw.bin', mimeType: 'application/octet-stream'}]);
   element('assets').children[0].children[0].children[0].listener();
   await listeners.get('acquire:click')();
-  assert.equal(requests[3].payload.selectionRef, '');
+  assert.equal(requests.length, 3, 'provider file IDs cannot start acquisition');
+  assert.match(element('acquisition-hint').textContent, /select.*file/i);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         app = Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js"
@@ -1485,6 +1703,10 @@ async function read(binding) {
   el('maximum-bytes').value = '100';
   el('artifact-id').value = id;
   el('publication-file-name').value = 'misleading.iso';
+  el('publication-role').value = 'source';
+  el('publication-retention-policy').value = 'policy:test';
+  el('publication-idempotency').value = 'attempt-1';
+  el('maximum-duration').value = '3600';
   const assets = [
     {displayName:'misleading.iso', mimeType:' Application/DICOM ; transfer-syntax=1'},
     {displayName:'image.DCM', mimeType:'application/octet-stream'},
@@ -1501,8 +1723,95 @@ async function read(binding) {
     'switch-acquire':2, 'switch-frame':2, 'switch-folder':2, 'switch-recovery':2, 'switch-closed':2,
     'switch-settings':2,
     'failed-verify':2, 'failed-catalog':2, 'failed-frame':2, 'failed-read':2,
-    'failed-digest':2, 'failed-mode':2}[scenario];
+    'failed-digest':2, 'failed-mode':2, 'rejected-change':2, 'rejected-denial':2, 'ambiguous':2,
+    'graph-rejection':2, 'graph-unbound':2, 'binding-browse':2, 'binding-acquire':2,
+    'binding-conflict':2, 'binding-graph-conflict':2, 'binding-assets-conflict':2}[scenario];
   choose(which);
+  if (scenario.startsWith('binding-')) {
+    const graphConflict = scenario === 'binding-graph-conflict';
+    replies.push(ticket);
+    await el(graphConflict ? 'graph-prepare-browse' : 'graph-prepare-acquire').click();
+    vm.runInContext("folderRecords.set('previous', {collectionId:'previous', kind:'folder'}); " +
+      "browseContext={connectionId:'first',locationKind:'folder',locationRef:'previous'}; " +
+      "folderTrail.push({location:browseContext}); continuationToken='old'; pageReceipt='old';", ctx);
+    el('folder').value = 'previous';
+    if (scenario.endsWith('-conflict')) {
+      const action = graphConflict ? 'graphSubmitBrowse' : scenario === 'binding-assets-conflict' ? 'assets' : 'browse';
+      replies.push({action, isSuccess:false, listingRetired:true, reasonCodes:['browse_handle_conflict']});
+      if (graphConflict) {
+        await el('graph-submit').click();
+        assert.equal(requests.at(-1).action, action);
+        assert.equal(requests.at(-1).payload.connectionId, 'first');
+      } else {
+        await ctx.run(action, {connectionId:'first'});
+      }
+    } else if (scenario === 'binding-browse') {
+      replies.push({action:'browse', isSuccess:false, connectionChanged:true, reasonCodes:['cloud_browse_connection_changed']});
+      await ctx.run('browse', {connectionId:'first'});
+    } else {
+      replies.push(pending, closed({action:'acquire', isSuccess:false, connectionChanged:true,
+        reasonCodes:['cloud_download_connection_changed']}));
+      await el('acquire').click();
+    }
+    assert.equal(ctx.selectedSelectionRef(), '');
+    assert.equal(el('assets').children.length, 0);
+    assert.equal(el('folder').value, '');
+    assert.equal(el('connection').value, 'first');
+    assert.equal(vm.runInContext('preparedGraph', ctx), null);
+    // A submitted job remains available for status checks. An unsent ticket is retired.
+    assert.equal(el('graph-invocation-ref').value, graphConflict ? ticket.invocationRef : '');
+    assert.equal(vm.runInContext('graphBrowsePage', ctx), null);
+    assert.equal(el('graph-next-page').hidden, true);
+    assert.equal(vm.runInContext('folderRecords.size + folderTrail.length', ctx), 0);
+    assert.equal(vm.runInContext('continuationToken || pageReceipt || browseContext', ctx), null);
+    assert.match(el('status').textContent, scenario.endsWith('-conflict')
+      ? /file and a folder.*browse again/i : /connection changed.*browse again/i);
+    return;
+  }
+  if (scenario === 'graph-rejection' || scenario === 'graph-unbound') {
+    replies.push(ticket);
+    await el('graph-prepare-acquire').click();
+    replies.push({action:'graphSubmitAcquire', isSuccess:false, reasonCodes:['cloud_external_media_access_denied'],
+      ...(scenario === 'graph-rejection' ? {selectionRejected:true} : {})});
+    await el('graph-submit').click();
+    assert.equal(requests.length, 2);
+    assert.equal(el('graph-scope-id').value, ticket.scopeId);
+    assert.equal(el('graph-invocation-ref').value, ticket.invocationRef);
+    assert.equal(ctx.selectedSelectionRef(), scenario === 'graph-rejection' ? '' : 'selection-2');
+    if (scenario === 'graph-rejection') assert.match(el('status').textContent, /browse again/i);
+    assert.ok(!('selectionRef' in requests[1].payload));
+    return;
+  }
+  if (scenario.startsWith('rejected-') || scenario === 'ambiguous') {
+    replies.push(ticket);
+    await el('graph-prepare-acquire').click();
+    const reason = scenario === 'ambiguous' ? 'cloud_external_media_operation_failed'
+      : scenario === 'rejected-change' ? 'cloud_download_source_changed_since_selection' : 'cloud_external_media_access_denied';
+    replies.push(pending, closed({action:'acquire', isSuccess:false, reasonCodes:[reason]}));
+    await el('acquire').click();
+    controls(false);
+    assert.equal(requests.length, 3);
+    if (scenario === 'ambiguous') {
+      assert.equal(ctx.selectedSelectionRef(), 'selection-2');
+      assert.match(el('status').textContent, /Check.*Engine.*before retrying/);
+      assert.ok(vm.runInContext('preparedGraph', ctx));
+      return;
+    }
+    assert.equal(ctx.selectedSelectionRef(), '');
+    assert.match(el('status').textContent, scenario === 'rejected-change' ? /changed/i : /access/i);
+    assert.match(el('status').textContent, /browse again/i);
+    assert.equal(vm.runInContext('preparedGraph', ctx), null);
+    assert.equal(el('assets').children[which].children[0].children.length, 0);
+    await el('graph-submit').click();
+    await el('acquire').click();
+    assert.equal(requests.length, 3);
+    choose(1);
+    assert.equal(ctx.selectedSelectionRef(), 'selection-1');
+    replies.push(ticket);
+    await el('graph-prepare-acquire').click();
+    assert.equal(requests.at(-1).payload.selectionRef, 'selection-1');
+    return;
+  }
   if (scenario.startsWith('switch-')) {
     const frame = scenario === 'switch-frame';
     if (frame) {
@@ -1533,7 +1842,7 @@ async function read(binding) {
       assert.equal(el('cancel-read').textContent, 'Check wait status');
       if (scenario === 'switch-settings') {
         const key = el('publication-idempotency');
-        for (const value of ['changed', '']) {
+        for (const value of ['changed', 'attempt-1']) {
           key.value = value;
           key.input?.();
         }
@@ -1697,7 +2006,9 @@ async function read(binding) {
                          "switch-acquire", "switch-frame", "switch-folder", "switch-recovery", "switch-closed",
                          "switch-settings",
                          "failed-verify", "failed-catalog", "failed-frame", "failed-read",
-                         "failed-digest", "failed-mode"):
+                         "failed-digest", "failed-mode", "rejected-change", "rejected-denial", "ambiguous",
+                         "graph-rejection", "graph-unbound", "binding-browse", "binding-acquire",
+                         "binding-conflict", "binding-graph-conflict", "binding-assets-conflict"):
             with self.subTest(scenario=scenario):
                 result = subprocess.run(["node", "-e", script, str(app), scenario],
                                         capture_output=True, text=True, timeout=10)
@@ -1736,6 +2047,8 @@ const context = vm.createContext({
 });
 vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
 (async () => {
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(vm.runInContext('csrf', context), 'test');
   const ticket = {connectionId: 'connection-1', graphKind: 'acquire', graphScopeId: 'scope:original', graphInvocationRef: 'a'.repeat(64)};
   element('connection').value = ticket.connectionId;
   const preparedPayload = context.graphAcquirePayload();
@@ -1804,6 +2117,8 @@ const context = vm.createContext({
 });
 vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
 (async () => {
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(vm.runInContext('csrf', context), 'test');
   element('connection').value = 'connection-1';
   const payload = context.graphAcquirePayload();
   context.render('graphPrepareAcquire', {isSuccess:true, scopeId:'scope:original', invocationRef:'a'.repeat(64)}, null, payload);
@@ -1872,10 +2187,15 @@ const context=vm.createContext({document:{getElementById:element,querySelectorAl
     if(request.action==='graphCancel'){cancelSignal=options.signal;return Promise.reject(new Error('timeout'));}
     return Promise.resolve(response({isSuccess:false,reasonCodes:['unexpected_request']}));}});
 vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),context);
-(async()=>{element('connection').value='connection-1';const payload=context.graphAcquirePayload();
+(async()=>{
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(vm.runInContext('csrf', context), 'test');
+  element('connection').value='connection-1';const payload=context.graphAcquirePayload();
   context.render('graphPrepareAcquire',{isSuccess:true,scopeId:'scope:timeout',invocationRef:'b'.repeat(64)},null,payload);
   const submitPromise=listeners.get('graph-submit:click')();await Promise.resolve();element('graph-cancel-idempotency').value='cancel-timeout';listeners.get('graph-cancel:click')();
-  await Promise.resolve();await Promise.resolve();assert.equal(cancelSignal.timeoutMarker,true);assert.match(element('graph-cancel-status').textContent,/response was unavailable/);assert.equal(element('graph-cancel').disabled,true);
+  // Let the rejected cancellation reach its handler before settling submission.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(cancelSignal.timeoutMarker,true);assert.match(element('graph-cancel-status').textContent,/response was unavailable/);assert.equal(element('graph-cancel').disabled,true);
   submitResolve(response({isSuccess:true,action:'graphSubmitAcquire'}));await submitPromise;
   context.render('graphPrepareAcquire',{isSuccess:true,scopeId:'scope:next',invocationRef:'d'.repeat(64)},null,payload);
   context.syncPendingGraphCancelButton();
@@ -2246,7 +2566,7 @@ async function check() {
   assert.equal(cancel.disabled, false);
   assert.match(element('read-progress').textContent, /cleanup/i);
   for (const state of [{csrf:'test',readBusy:true}, new Error('offline'),
-                       {csrf:'other',readBusy:false}, {csrf:'test'}, {csrf:'test',readBusy:0}]) {
+                       {csrf:null,readBusy:false}, {csrf:'test'}, {csrf:'test',readBusy:0}]) {
     sessions.push(state);
     await cancel.click();
     assert.equal(element('verified-read').disabled, true);

@@ -17,7 +17,10 @@ Supply configuration through the launcher's environment, never URL parameters or
   explicit loopback addresses. No credentials, path, query or fragment in the origin.
 - `ENGINE_CERTIFICATE_SHA256`: required for remote HTTPS; the approved Engine TLS leaf certificate
   SHA-256 pin. Normal CA and hostname validation also remain enabled.
-- `ENGINE_ACCESS_TOKEN`: an authorized Engine access token, not a Google access token.
+- `ENGINE_ACCESS_TOKEN` supplies the authorized Engine session for Drive and artifact inspection.
+- The launcher can supply `ENGINE_DICOM_CATALOG_ACCESS_TOKEN` for an independently authorized
+  catalog reader. Add `ENGINE_DICOM_FRAME_ACCESS_TOKEN` for frame checks. A frame reader
+  requires a catalog reader. Omit unused variables entirely. See [ISO reader sessions](#iso-reader-sessions).
 - `ENGINE_CONSUMER_ID`: the authorized tester consumer identity registered with Engine.
 - `ENGINE_PRODUCT_ID`, `ENGINE_ENVIRONMENT_ID`: the configured Engine OAuth app registration.
 - `ENGINE_TENANT_ID`, `ENGINE_WORKSPACE_ID`, `ENGINE_USER_ID`: the existing authorized owner scope.
@@ -41,8 +44,18 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    The tester keeps the consent URL and OAuth state out of the diagnostic panel.
    To change accounts, finish any pending read or status check and choose **Sign out of tester**.
    This clears the current tab and the loopback tester’s shared account bindings, including
-   the consent attempt and any unread result. Close other tester tabs first because they can
-   still display earlier results. If confirmation is lost, retry sign-out before continuing.
+   the consent attempt and any unread result. The bridge rejects requests from the old
+   session, including requests still arriving when sign-out finished. Only the tab that
+   received confirmation can continue without reloading. Other tabs check the session on
+   a sign-out notice, on focus and on return from browser history. While these checks are
+   pending, the tab withholds incoming results, even if a download already finished. If
+   the session changed or the tab cannot confirm it, the tab clears its view and asks
+   for a reload. When sign-out is refused during an active read, finish or cancel that
+   read and retry sign-out. A suspended or offline tab may still
+   show earlier results until it reconnects and checks. Close those tabs before sharing
+   the screen. If confirmation is lost, the tab checks whether the original session
+   is still active. Retry sign-out only when offered. If the session changed or the
+   check failed, reload the tab before signing in again.
    Google stays signed in. Engine keeps its credentials, saved connections, retained files
    and running jobs. Use **Sign in with Google** to choose the next account, then check the
    result and browse again. **Revoke selected connection** remains a separate provider action.
@@ -54,12 +67,24 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    Direct browsing and graph preparation accept a folder or shared drive only after a
    successful browse for that connection returned the matching handle and location type.
    Each folder or shared drive in the page must have a `collectionId` and an explicit
-   `kind` of `folder` or `shared_drive`. One malformed row invalidates the page and its
-   cursor. A legacy folder list alone cannot supply a browse handle.
+   `kind` of `folder` or `shared_drive`. Duplicate folder handles, control characters
+   in folder or drive IDs, malformed rows and pagination fields outside the nested
+   result invalidate the whole page and its cursor. A legacy folder list alone
+   cannot supply a browse handle.
+   Any tenant, connection or provider named on a browse ticket, page or row
+   must match the active request. Engine still authorizes the operation.
+   Starting a direct browse discards an unsent browse preparation for that
+   connection. Submitted jobs remain available for status checks. A late reply
+   cannot replace a newer listing, advance its cursor or consume a new ticket.
    Files may have the same display name. Select by the handle returned for that file.
    The tester rejects a page if a file handle refers to two rows, also identifies a
-   folder, or conflicts with another selection field on the file. A plain provider
-   file ID can describe a row but cannot authorize a download. Direct acquisition
+   folder, or conflicts with another selection field on the file. If a handle
+   changes between file and folder across pages on the same connection, the tester
+   rejects the new page and its cursor. It clears the listing and unsent requests.
+   Browse again from a root location. This check covers direct and graph browsing
+   and explicit file selections from legacy listings. Submitted jobs, retained
+   files and other connections remain available. A plain provider file ID can
+   describe a row but cannot authorize a download. Direct acquisition
    and graph preparation both require one selection from the current connection.
    Engine checks that the selection is still valid and that the account still has access.
    **Back one level** opens the first page of the previous location with a fresh
@@ -68,9 +93,14 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    graph first. The tab remembers up to 128 locations and shows an ellipsis when
    earlier entries fall off. **Browse selected view** returns to the root. Changing
    accounts or views clears the path, as does a refusal from Engine. If a network
-   interruption prevents the return, choose **Back one level** again to retry.
+   interruption between the browser, bridge or Engine prevents the return, choose
+   **Back one level** again to request a fresh listing. No files stay selected.
    If the next page fails to load over the network, the folder path stays visible.
-   Retry the same page with **Load next page**. A refused or expired cursor ends that listing.
+   Choose **Load next page** once to retry the interrupted page. The local bridge binds the
+   retry to the last direct browse request and asks Engine to check access and read the page
+   again. This works even if the reply was lost after Engine returned the page. A second
+   interruption, refusal, or expired cursor ends the listing. Browse the location again
+   to restart. The retry never submits a graph or repeats an import.
    Switching connections, refreshing the list, starting or checking sign-in, and successful
    revocation also reset the file name, subject IDs, purposes, retention settings, output path,
    and action keys to their page defaults. Byte and time limits stay as entered. Browsing a
@@ -100,6 +130,49 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    the selected connection matches the one that acquired the file. Re-entering the ID
    cannot bypass that check.
 
+   Before direct acquisition or graph preparation, enter an opaque artifact ID, a positive
+   byte limit, a duration of 1–3600 seconds, a file name, a role, an approved retention
+   policy ID and an idempotency key for this publication. The tester checks the artifact
+   ID against the same rules used to read it. It never selects a policy or creates a key
+   on your behalf.
+
+   For a direct acquisition, the bridge checks the publication record against the
+   selected Drive connection and the SHA-256 fingerprint of the exact selection handle.
+   It requires the source kind `external-media` and provider `google-drive` even when
+   Engine reuses identical content or returns an earlier publication. Missing or
+   conflicting evidence leaves the acquisition unconfirmed. Check the original
+   artifact and idempotency key before retrying. A matching file hash alone cannot
+   identify the selected file. The bridge keeps this metadata out of the browser.
+
+   Graph preparation uses a separate binding. Prepare must return a complete Engine
+   ticket for the selected account and file.
+   The tester checks the invocation, scope, root job, graph hash and UTC expiry.
+   Engine decides whether the ticket has expired. If Status, Watch or Cancel
+   names a different account, file or job, the tester keeps the last confirmed
+   cursor and the pending download. Use Status with the original ticket before
+   starting another acquisition.
+
+   If Engine explicitly reports a source change, a rejected selection or an access
+   denial, browse again before choosing that file. The tester removes the rejected
+   choice and any matching unsubmitted acquisition preparation. Other files and
+   submitted jobs keep their state. Any returned selection handles must agree
+   with the chosen file. A plain provider asset ID can accompany a selection.
+   A conflicting handle, a failed graph job with output, or an ambiguous HTTP
+   error leaves the selection in place. Use Status with the original ticket
+   to check a submitted job before trying again.
+
+   If Engine confirms that the Drive connection changed, start at a root location
+   and select the file again. The tester clears that connection's folders, files,
+   page and retry cursors, and unsubmitted graph preparations. Published receipts
+   and submitted jobs remain available for recovery. A failed job in Status or
+   Watch cannot identify a rejected file. The current download route can return
+   HTTP 502 when the account changes. That response leaves the cause unresolved,
+   so the tester keeps the listing. Check Engine before retrying.
+
+   For recovery after a lost
+   response, use the acquisition graph from the start. Inspecting an artifact by ID
+   alone cannot associate it with an interrupted direct request.
+
    **Inspect** compares the published size, SHA-256 and any known revision with the
    receipt. **Verify** asks Engine to check integrity. Engine's acknowledgement omits
    revision and content identity, so for a known receipt the tester also inspects the
@@ -107,8 +180,7 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    the same purpose. The two observations must match each other and the receipt.
    These checks cannot establish an atomic read or open a file. Without a receipt,
    Verify describes only the current Engine artifact. A pending graph must return
-   its retained handle before Verify can run. After a failed check, run **Verified
-   read** again before requesting an ISO catalog or frame.
+   its retained handle before Verify can run.
 
    Tombstone and delete require an explicit purpose and idempotency key;
    permanent delete additionally requires the fixed UI confirmation. The UI never auto-acquires,
@@ -179,8 +251,21 @@ count, then run **Verified read** on that retained item in the same connection. 
 tester compares both values with the full stream and checks the observed revision
 before and after reading. A successful result remains `graphContent`. The acquisition
 revision is unknown. A typed ID, a pending graph or inspection alone cannot enable
-these checks. After a failed check or cancelled read, verify the bytes again. After
-an account reset, start a fresh acquisition.
+these checks. After an account reset, start a fresh acquisition.
+
+If **Inspect**, **Verify**, **Verified read** or **Materialize** fails for a
+retained source, the tester blocks ISO catalog and frame requests for that
+source. This includes a cancelled read, a copy failure that reaches the
+tester while a read is finishing, and a denied, mismatched or interrupted
+source inspection before, between or after ISO requests. A late failure from a superseded receipt cannot block
+its replacement. Select the retained item in the original
+connection and run **Verified read** again. Entering its ID by hand, repeating
+the publication or checking metadata alone cannot restore access. If the
+revision or bytes have changed, acquire the new version under a fresh ID.
+
+Verified reads, ISO catalogs and frame checks require a complete response.
+The tester rejects a `Content-Range` header even when the status is 200
+and the body otherwise matches the expected length and digest.
 
 The tester uses the selected Drive file's name and MIME type to guide the ISO
 controls. For a graph it remembers the hint for the submitted connection,
@@ -194,20 +279,38 @@ name nor your confirmation proves the format. Engine validates the image when
 you request metadata or a frame. Changing the file or editing the artifact ID
 clears the binding. Typing the original ID back in cannot restore it.
 
-**Inspect ISO metadata** returns counts only. **Verify first ISO frame** starts a fresh
-catalog check and requests one frame through the projected Engine route. The broker must
-include the verified DICOM frame feature and the caller must have catalog and frame read
-access. The tester uses the configured Engine credential and never asks the browser for a
-member path, a hash, a generation or a revision. A denied request ends the check.
+### ISO reader sessions
 
-Each ISO action checks the projected Engine `auth.whoami` path against its reviewed SHA-256
-before sending credentials. A route change requires review of the Engine projection, the
-shell guard and this runtime pin together. The action calls that route over pinned HTTPS with
-the same credential used for the catalog. The response must identify the configured tenant
-exactly. A missing route, ambiguous reply or tenant mismatch stops the check before artifact
-inspection. The tester discards session and principal details, never caches this result and
-offers no browser action to query the identity. Cancellation and the action deadline cover
-this request too. The broker still authorizes each medical read.
+**Inspect ISO metadata** returns counts only. **Verify first ISO frame** requests a fresh
+catalog and one frame. The selected broker must support each requested operation and
+authorize every read. The tester cannot grant access or combine broker profiles. Only use
+Engine API credentials issued for this consumer. Never copy Google tokens or private app
+host credentials into the tester. The browser cannot supply the reader, route, member path,
+hash, generation or revision. A denial stops the check without trying another credential.
+
+With both reader variables absent, the original single-session behavior remains. The
+tester checks the tenant with that credential before inspection. A successful Drive
+connection alone does not establish permission to read medical data.
+
+When a catalog reader is configured, all sessions must be distinct and use the same
+pinned HTTPS broker, tenant and consumer. Inspection requires `media-artifact.read`.
+It can retain ordinary Drive permissions but cannot use a reserved publisher or medical
+reader identity or medical read scopes. The catalog principal `isolated-dicom-catalog`
+must have the `DicomCatalogReader` role with only `media-artifact.dicom-catalog.read`.
+A frame check also requires `isolated-dicom-frame` with the `DicomFrameReader` role
+and only `media-artifact.dicom-frame.read`. Each dedicated credential goes only to its
+reviewed read route and the broker's `auth.whoami` endpoint.
+
+The tester checks each session before use and again before accepting success. This mode
+requires the broker to return its instance ID and the session ID even on versions where
+those fields are optional. A missing identity, changed principal, role, scope, session
+or lifetime, or a different broker or tenant stops the check. Identity comparisons stay
+inside the current action. Each request shares its deadline and cancellation control.
+Review any changed route together with the Engine projection and the tester's route pins.
+
+The loopback HTTPS fixtures in `tests/drive-diagnostics/test_reader_binding.py` exercise
+these checks with synthetic sessions. They cannot establish that an installed broker
+offers the required combination of Drive, inspection and medical readers.
 
 The first verified DICOM instance in UTF-8 path order must be a Secondary Capture candidate
 with explicit VR little endian transfer syntax. A reported frame count other than one
@@ -363,7 +466,17 @@ if the Engine commit changes. Set `$catalog` to a fresh approved staging directo
 an empty `flows` directory. Set `$reports` to a separate, empty evidence directory.
 Use physical paths. The authoring tool verifies the assembly version and digest.
 
+The first command checks the reviewed project, eight drafts and nine input sets
+against their combined SHA-256. Keep both fixture directories free of extra files
+or folders. The report checker repeats both checks even for a single flow.
+Only the fixture comparison treats CRLF and LF as equivalent.
+Engine reports still need the exact source and portable file hashes. If the
+inputs change, review the wiring and update the pin before regenerating all
+affected exports and reports. Passing this check does not qualify a graph.
+
 ```powershell
+python3 -I -B tests/drive-diagnostics/check_workflow_reports.py --check-drafts
+if ($LASTEXITCODE -ne 0) { throw "Reviewed workflow inputs have changed" }
 $author = "$HOME/.codex/skills/linnaeus-node-workflow/scripts/author-graph.ps1"
 $fixtures = "tests/drive-diagnostics/workflows"
 $raw = "$fixtures/raw-drafts"
@@ -396,10 +509,14 @@ python3 @check
 if ($LASTEXITCODE -ne 0) { throw "Project or registry mismatch" }
 ```
 
-Preserve the original report bytes and build receipt. The checker compares graph content,
-input and portable file digests, bindings, node rows and the shared registry projection.
-It cannot authenticate reports or establish Engine's canonical hashes independently.
-An individual flow check omits the project check. After the full set passes, review and
+Preserve the original report bytes and build receipt. The checker compares the complete
+reviewed v1 report with the expected graph content, file digests, bindings and node rows.
+The full project check requires exactly the eight declared files in the staging
+`flows` directory and one shared registry projection. Each graph has a distinct ID,
+graph digest and manifest digest. Both standalone Verify imports use the same document.
+An individual flow check cannot detect conflicts between flows. The checker cannot
+authenticate reports or establish Engine's canonical hashes independently.
+After the full set passes, review and
 commit only `catalog/project.json` and the eight unmodified `catalog/flows/<id>.graphspec.json`
 files from staging. Keep evidence outside the repo. An import proves wiring only.
 Runtime registration, provider fixtures, real execution and live Catalog readback each
@@ -463,8 +580,10 @@ CSRF and cross-site checks. Only the fixed callback path accepts a cross-site to
 it checks the exact Host, bounds and de-duplicates query fields, and passes only state/code/error to
 the current Engine connection. Engine-issued state must match the current in-memory sign-in attempt
 and is consumed before forwarding, including on an unknown transport outcome. Starting another
-sign-in invalidates the previous callback. A failed/unknown callback requires a new sign-in; it is
-never retried automatically. Engine still validates provider state, PKCE, expiry and credentials.
+sign-in or signing out locally invalidates the previous callback, including any late reply.
+If the callback reply is interrupted, choose **Check sign-in result** in the original tab.
+This checks the same attempt without resending the code. Start again if Google denied consent
+or the attempt expired. Engine still validates provider state, PKCE, expiry and credentials.
 The callback sets no session cookie and returns fixed text without provider data. Access logs are
 suppressed. Engine transport retains normal TLS validation and any configured certificate pin.
 
@@ -563,6 +682,10 @@ add no Engine endpoint or compliance event.
   validation and the configured pin still precede any authenticated request. The tester uses
   CPython's per-connection `http.client` hook `_create_connection`. Controlled reads fail
   before dialing if that hook is unavailable. Run the transport suite on interpreter upgrades.
+- The acquisition record must identify the configured tenant. Engine normally omits the
+  tenant from consumer records. If an acquisition envelope, inspection, verification or
+  cleanup reply includes a tenant, it must match before the tester accepts the result.
+  A conflicting inspection stops the next read or discards a result already in flight.
 - For a tombstone or deletion, the tester checks the selected account against any known owner
   before sending the request. The reply must match the requested artifact and state, any known
   hash and byte count, and the original account and acquisition. A state change must advance a
@@ -588,3 +711,21 @@ add no Engine endpoint or compliance event.
 The schema covers message shapes. The bridge checks byte budgets, ticket ownership and lifetime.
 The browser checks source correspondence, revision range and progress across replies. The diagnostic
 verification script runs the request and reply fixtures alongside the server and browser tests.
+
+### Reproduce account switching and Drive graph selections
+
+Run from the tester checkout with Python 3, Node.js with built-in fetch, OpenSSL and POSIX
+file descriptors. The existing verification suite also discovers these tests.
+
+```sh
+cd tests/drive-diagnostics
+python3 -B -m unittest -v test_account_handoff test_graph_journeys
+```
+
+The account checks run two isolated copies of the shipped browser script against one
+loopback bridge. They hold the final read response during sign-out and verify that the
+second account can select and acquire its own file. DOM events and delivery timing are
+simulated. The graph checks exercise both file choices under all three Drive locations,
+including empty and duplicate-name pages, cross-account refusal, failed reads, recovery
+and cleanup. The endpoints use scripted replies over local TLS. Live Google access,
+Engine graph execution, decoding and opening the selected source require separate runs.

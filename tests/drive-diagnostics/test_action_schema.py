@@ -128,6 +128,22 @@ class DiagnosticSchemaTests(unittest.TestCase):
             cases.append((False, {"action": action, "payload": payload}))
         self.check_cases(cases)
 
+    def test_page_retry_shapes(self):
+        page = {"continuationToken": "opaque", "pageReceipt": TICKET}
+        cases = [
+            (True, {"action": "browse", "payload": page}),
+            (True, {"action": "browse", "payload": {**page, "explicitRetry": True}}),
+            (True, {"action": "graphSubmitBrowse", "payload": {"explicitRetry": True}}),
+            (False, {"action": "graphPrepareBrowse", "payload": page}),
+            (False, {"action": "connections", "payload": page}),
+            (False, {"action": "browse", "payload": {"pageReceipt": TICKET}}),
+            (False, {"action": "browse", "payload": {**page, "continuationToken": ""}}),
+            (False, {"action": "browse", "payload": {"continuationToken": "opaque", "explicitRetry": True}}),
+        ]
+        for value in (None, 1, TICKET.upper(), TICKET[1:], TICKET + "\n"):
+            cases.append((False, {"action": "browse", "payload": {**page, "pageReceipt": value}}))
+        self.check_cases(cases)
+
     def test_read_reply_envelopes(self):
         failure = {"action": "verifiedRead", "isSuccess": False, "reasonCodes": ["verified_read_expired"]}
         success = {"action": "verifiedRead", "isSuccess": True, "reasonCodes": [], "diagnosticOnly": True,

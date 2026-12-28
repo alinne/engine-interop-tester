@@ -9,7 +9,8 @@
 </script>
 </head>
 <body>
-<main>
+<p id="session-start" role="status">Connecting to the local tester…</p>
+<main id="tester" inert>
 <header>
 <span class="eyebrow">EXTERNAL CONNECTIONS / ENGINE INTEROP TESTER</span>
 <h1>Google Drive test bench</h1>
@@ -37,7 +38,7 @@
 <button data-action="connections">Refresh connections</button>
 <button id="clear-local-session" disabled>Sign out of tester</button>
 </div>
-<p class="hint">Clears this tab and the tester’s saved selections. Google stays signed in. Engine keeps your connections and files.</p>
+<p class="hint">Clears the tester’s saved selections. Reload other tester tabs before using them again. Google stays signed in. Engine keeps your connections and files.</p>
 <label for="connection">Engine connection</label>
 <select id="connection">
 <option value="">Load connections first</option>
@@ -96,18 +97,20 @@
 <span class="number">04</span>
 <h2>Retain &amp; inspect</h2>
 <p id="selection" role="status" aria-live="polite">Select one downloadable file.</p>
+<p>Complete the required fields for direct or graph acquisition. Use an approved retention policy and a unique idempotency key for each new publication. Choose the graph for status tracking and cancellation.</p>
 <div class="form-grid">
-<label for="artifact-id">Opaque retained artifact ID (acquire or reload)</label>
-<input id="artifact-id" maxlength="160" placeholder="vault-drive-study-001">
+<label for="artifact-id">Opaque retained artifact ID (required for acquire or reload)</label>
+<input id="artifact-id" required maxlength="160" placeholder="drive-test-001">
+<small>Start with a letter or digit. Use up to 160 letters, digits, periods, underscores, colons or hyphens.</small>
 <p class="hint">For a post-reload inspection, enter the retained artifact ID returned by Engine. Engine checks access against the authenticated owner scope.</p>
-<label for="maximum-bytes">Maximum bytes</label>
-<input id="maximum-bytes" inputmode="numeric" value="1073741824">
-<label for="maximum-duration">Maximum duration (seconds)</label>
-<input id="maximum-duration" inputmode="numeric" value="3600">
-<label for="publication-file-name">Retained file name</label>
-<input id="publication-file-name" maxlength="512" placeholder="study.dcm">
-<label for="publication-role">Retention role</label>
-<input id="publication-role" maxlength="256" value="source">
+<label for="maximum-bytes">Maximum bytes (required)</label>
+<input id="maximum-bytes" required inputmode="numeric" value="1073741824">
+<label for="maximum-duration">Maximum duration (1–3600 seconds, required)</label>
+<input id="maximum-duration" required inputmode="numeric" value="3600">
+<label for="publication-file-name">Retained file name (required)</label>
+<input id="publication-file-name" required maxlength="512" placeholder="study.dcm">
+<label for="publication-role">Retention role (required)</label>
+<input id="publication-role" required maxlength="256" value="source">
 <label for="publication-kind">Artifact kind</label>
 <select id="publication-kind"><option value="SourceMedia">Source media</option></select>
 <label for="publication-classification">Data classification</label>
@@ -119,13 +122,14 @@
 <small>Engine also requires the production purpose for ISO checks. Include it only when authorized for this file.</small>
 <label for="publication-consent-purposes">Consent-required purposes (optional)</label>
 <input id="publication-consent-purposes" placeholder="">
-<label for="publication-retention-policy">Retention policy ID</label>
-<input id="publication-retention-policy" placeholder="Existing Engine retention policy ID">
+<label for="publication-retention-policy">Retention policy ID (required)</label>
+<input id="publication-retention-policy" required placeholder="Existing Engine retention policy ID">
 <label for="publication-retention-class">Retention class</label>
 <select id="publication-retention-class"><option value="Tier1_Operational">Tier 1 operational</option><option value="Tier2_Audit">Tier 2 audit</option></select>
-<label for="publication-idempotency">Publication idempotency key</label>
-<input id="publication-idempotency" placeholder="drive-diagnostics-attempt-001">
+<label for="publication-idempotency">Publication idempotency key (required)</label>
+<input id="publication-idempotency" required maxlength="256" placeholder="drive-diagnostics-attempt-001">
 </div>
+<p id="acquisition-hint" role="alert"></p>
 <div class="buttons">
 <button id="acquire">Acquire selected file</button>
 <button id="inspect">Inspect retained artifact</button>

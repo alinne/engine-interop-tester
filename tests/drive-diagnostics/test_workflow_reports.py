@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -48,14 +49,16 @@ class WorkflowReportTests(unittest.TestCase):
     def portable(self, flow):
         return self.catalog / "flows" / (flow + ".graphspec.json")
 
-    def simulate(self, flow, projection=REGISTRY):
+    def simulate(self, flow, projection=REGISTRY, *, graph_pin=None, manifest_pin=None):
         raw = RAW / (flow + ".raw.graphspec.json")
         graph = json.loads(raw.read_bytes())
-        # Sentinels stand in for Engine-owned hashes. Never manufacture live proof.
+        # Distinct test sentinels, not Engine's canonical hashing algorithm.
+        graph_pin = graph_pin or hashlib.sha256(f"test-graph-{flow}".encode()).hexdigest()
+        manifest_pin = manifest_pin or hashlib.sha256(f"test-manifest-{flow}".encode()).hexdigest()
         manifest = dict(schemaId="linnaeus.graphspec.reproducibility.v1", graphSchemaVersion=1,
-                        graphSha256="4" * 64, nodeSchemaProjectionSha256=projection,
+                        graphSha256=graph_pin, nodeSchemaProjectionSha256=projection,
                         nodeSchemaAuthorityId="linnaeus.node-type-schema.native.v1",
-                        seeds={}, modelArtifacts=[], deterministicLimits=[], manifestSha256="5" * 64)
+                        seeds={}, modelArtifacts=[], deterministicLimits=[], manifestSha256=manifest_pin)
         save(self.portable(flow), dict(documentSchema="linnaeus.graphspec.portable.v1",
                                        graphSha256=manifest["graphSha256"], graph=graph, reproducibility=manifest))
         binary_digest = digest(self.portable(flow))
@@ -78,8 +81,8 @@ class WorkflowReportTests(unittest.TestCase):
                 completedDraftContainers=0, requiredInputsValid=True, runtimeQualification="not-run",
                 outputWritten=author))
 
-    def check(self, flow=None, *, accept=False):
-        cmd = [sys.executable, "-I", "-B", str(CHECK), "--catalog", str(self.catalog),
+    def check(self, flow=None, *, accept=False, checker=CHECK):
+        cmd = [sys.executable, "-I", "-B", str(checker), "--catalog", str(self.catalog),
                "--reports", str(self.reports), "--engine-commit", COMMIT, "--engine-graphs-sha256", ASSEMBLY]
         if flow is not None:
             cmd.extend(["--flow", flow])
@@ -99,6 +102,81 @@ class WorkflowReportTests(unittest.TestCase):
         self.assertEqual(8, len(list((self.catalog / "flows").iterdir())))
         self.assertEqual(9, len(list(RAW.glob("*.external-inputs.json"))))
         self.check(accept=True)
+
+    def isolated_drafts(self):
+        checker = self.root / CHECK.name
+        shutil.copyfile(CHECK, checker)
+        fixtures = self.root / "workflows"
+        shutil.copytree(FIXTURES, fixtures, symlinks=True)
+        self.assertFalse(any(path.is_symlink() for path in fixtures.rglob("*")))
+        return checker, fixtures / "raw-drafts"
+
+    def preflight(self, checker, *, accept=False, extra=()):
+        result = subprocess.run([sys.executable, "-I", "-B", str(checker), "--check-drafts", *extra],
+                                capture_output=True, text=True, timeout=10)
+        if accept:
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertIn("8 drafts and 9 input sets", result.stdout)
+            self.assertIn("Engine validation not verified", result.stdout)
+        else:
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn("REFUSED", result.stderr)
+            self.assertNotIn("sensitive-example", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertEqual("", result.stdout)
+
+    def test_matching_reports_cannot_hide_a_lost_acquire_verify_edge(self):
+        checker, raw = self.isolated_drafts()
+        graph = raw / f"{COMBINED}.raw.graphspec.json"
+        self.check(COMBINED, accept=True, checker=checker)
+        edit(graph, lambda g: g.update(edges=[]))
+        portable = self.portable(COMBINED)
+        edit(portable, lambda doc: doc.update(graph=json.loads(graph.read_bytes())))
+        for step, source in [("author", graph), ("import", portable)]:
+            edit(self.reports / f"{COMBINED}.{step}.json",
+                 lambda r: r.update(handoffs=[], handoffCount=0, inputSha256=digest(source),
+                                    portableSha256=digest(portable)))
+        self.check(COMBINED, checker=checker)
+        self.check(checker=checker)
+
+    def test_preflight_preserves_line_endings_and_both_verify_options(self):
+        checker, raw = self.isolated_drafts()
+        self.preflight(checker, accept=True)
+        for path in raw.iterdir():
+            path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+        self.preflight(checker, accept=True)
+        self.preflight(checker, extra=("--flow", COMBINED))
+        (raw / f"{VERIFY}.handle-alternative.external-inputs.json").unlink()
+        self.preflight(checker)
+
+    def test_extra_entries_cannot_extend_the_reviewed_inventory(self):
+        checker, raw = self.isolated_drafts()
+        for directory in (raw.parent, raw):
+            with self.subTest(directory=directory.name):
+                extra = directory / "sensitive-example.json"
+                save(extra, {})
+                self.preflight(checker)
+                self.check(COMBINED, checker=checker)
+                extra.unlink()
+        (raw / "unexpected").mkdir()
+        self.preflight(checker)
+
+    def test_preflight_refuses_unreviewed_wiring_before_engine_authoring(self):
+        checker, raw = self.isolated_drafts()
+        req = dict(nodeId="verify", portId="request")
+        handle = dict(nodeId="verify", portId="handle")
+        for flow, rows in [(VERIFY, []), (VERIFY, [req, handle]),
+                           (COMBINED, [dict(nodeId="acquire", portId="request"), req]),
+                           (VERIFY, [req, dict(nodeId="verify", portId="unknown")]),
+                           (VERIFY, [dict(nodeId="sensitive-example", portId="request")])]:
+            with self.subTest(flow=flow, rows=rows):
+                path = raw / f"{flow}.external-inputs.json"
+                original = path.read_bytes()
+                save(path, rows)
+                self.preflight(checker)
+                path.write_bytes(original)
+        edit(raw / f"{COMBINED}.raw.graphspec.json", lambda g: g.update(edges=[]))
+        self.preflight(checker)
 
     def test_reviewed_input_set_has_not_drifted_with_the_simulator(self):
         # Preserve reviewed IDs, edges, inputs and config independently of the simulator.
@@ -121,6 +199,29 @@ class WorkflowReportTests(unittest.TestCase):
         self.simulate(VERIFY, "9" * 64)
         self.check(VERIFY, accept=True)
         self.check()
+
+    def test_distinct_flows_cannot_reuse_another_graph_or_manifest_digest(self):
+        other = json.loads(self.portable(BROWSE).read_bytes())["reproducibility"]
+        for field, pin in (("graph_pin", other["graphSha256"]), ("manifest_pin", other["manifestSha256"])):
+            with self.subTest(field=field):
+                # All three Verify reports agree with their own document, including
+                # its new byte digest. Only a project-wide comparison can catch this.
+                self.simulate(VERIFY, **{field: pin})
+                self.check(VERIFY, accept=True)
+                self.check()
+
+    def test_full_staging_check_refuses_an_undeclared_portable_document(self):
+        self.portable("sensitive-example").write_bytes(self.portable(BROWSE).read_bytes())
+        self.check(BROWSE, accept=True)
+        self.check()
+
+    def test_v1_report_cannot_add_a_second_binding_or_qualification_claim(self):
+        for step in ("author", "import", "handle.import"):
+            with self.subTest(step=step):
+                self.simulate(VERIFY)
+                edit(self.reports / f"{VERIFY}.{step}.json",
+                     lambda r: r.update(ExternalInputs=[], runtimeVerified=True))
+                self.check(VERIFY)
 
     def test_verify_requires_both_separate_import_proofs(self):
         alternate = self.reports / f"{VERIFY}.handle.import.json"

@@ -2,9 +2,13 @@
 let csrf = "";
 let signInAttempt = null;
 let selected = null;
+let selectedRow = null;
+const ARTIFACT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 let retainedArtifact = null;
 let retainedArtifactDetails = null;
 let continuationToken = null;
+let pageReceipt = null;
+let retryPage = false;
 let browseContext = null;
 // Bound local history to CloudAssetPaginationCursorStore.MaxPages. These are
 // opaque Engine cursors. Only Engine can decide whether one is still valid.
@@ -15,6 +19,7 @@ let pendingActions = 0;
 let cleanupPending = false;
 let checkStoppedRead = null;
 let localResetPending = false;
+let sessionExpired = false;
 let folderRecords = new Map();
 // Browser history records the route taken, including shortcuts. Never infer
 // parents from provider paths or keep page contents, tickets or cursors here.
@@ -119,11 +124,15 @@ function restoreGraphTicket(ticket) {
 }
 function clearFiles({resetBrowse = true, clearArtifact = false} = {}) {
   selected = null;
+  selectedRow = null;
+  byId("acquisition-hint").textContent = "";
   byId("selection").textContent = "Select one downloadable file.";
   byId("assets").replaceChildren();
   byId("pagination").hidden = true;
   byId("next-page").hidden = true;
   continuationToken = null;
+  pageReceipt = null;
+  retryPage = false;
   if (resetBrowse) {
     forgetRecovery();
     browseContext = null;
@@ -288,8 +297,57 @@ function unsafeCursorPosition(cursor) {
   return Array.isArray(cursor?.jobCursors) &&
     cursor.jobCursors.some(row => !Number.isSafeInteger(row?.afterSequence));
 }
+function discardPreparation() {
+  const ticket = preparedGraph?.ticket;
+  preparedGraph = null;
+  // The visible fields may already describe a different submitted job.
+  if (ticket && ticket.graphKind === byId("graph-kind").value
+      && ticket.graphScopeId === byId("graph-scope-id").value.trim()
+      && ticket.graphInvocationRef === byId("graph-invocation-ref").value.trim()) {
+    byId("graph-scope-id").value = "";
+    byId("graph-invocation-ref").value = "";
+    byId("graph-cursor").value = "";
+  }
+}
+function retireRejectedSelection(payload, reasons) {
+  if (!payload.selectionRef || payload.selectionRef !== selectedSelectionRef()
+      || payload.connectionId !== connectionId() || !Array.isArray(reasons)) return "";
+  let message;
+  if (reasons.includes("cloud_external_media_access_denied")) {
+    message = "Engine denied access. Check permissions and browse again.";
+  } else if (reasons.includes("cloud_download_source_changed")
+      || reasons.includes("cloud_download_source_changed_since_selection")) {
+    message = "The selected file changed. Browse again to select the current version.";
+  } else if (reasons.includes("cloud_retained_selection_invalid")
+      || reasons.includes("cloud_retained_selection_ineligible")) {
+    message = "This selection is no longer available. Browse again to choose a file.";
+  } else return "";
+
+  // Keep other rows and any submitted job's recovery coordinates intact.
+  const ticket = preparedGraph?.ticket;
+  if (ticket?.graphKind === "acquire" && ticket.connectionId === payload.connectionId
+      && preparedGraph.selectionRef === payload.selectionRef) {
+    discardPreparation();
+  }
+  if (selectedRow) {
+    selectedRow.first.replaceChildren();
+    selectedRow.availability.textContent = "Browse again";
+  }
+  selected = selectedRow = null;
+  byId("selection").textContent = message;
+  return message;
+}
 function render(action, data, retryToken = null, payload = {}, expectedConnection = null) {
   let next = null;
+  const nextReceipt = data.pageReceipt;
+  if (action === "browse" && nextReceipt !== undefined) {
+    data = {...data};
+    delete data.pageReceipt;
+    if (typeof nextReceipt !== "string" || !/^[a-f0-9]{32}$/.test(nextReceipt)) {
+      data = {isSuccess: false, reasonCodes: ["diagnostic_response_invalid"]};
+      retryToken = null;
+    }
+  }
   const graphBrowse = action === "graphSubmitBrowse";
   if (graphBrowse && data.isSuccess && (!graphBrowsePage || data.graphOutput?.kind !== "browse"
       || data.graphOutput.connectionId !== graphBrowsePage.connectionId
@@ -401,10 +459,31 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
   if (action === "materialize" && success) {
     byId("status").textContent = "Engine confirmed a server copy of " + data.sizeBytes + " bytes. The file was not opened.";
   }
+  const changed = data.connectionChanged === true && Array.isArray(data.reasonCodes) && (
+    (action === "browse" && data.reasonCodes.includes("cloud_browse_connection_changed"))
+    || (action === "acquire" && data.reasonCodes.includes("cloud_download_connection_changed")));
+  const conflict = data.listingRetired === true && ["browse", "graphSubmitBrowse", "assets"].includes(action)
+    && Array.isArray(data.reasonCodes) && data.reasonCodes.length === 1 && data.reasonCodes[0] === "browse_handle_conflict";
+  if (!success && payload.connectionId === connectionId() && (changed || conflict)) {
+    discardPreparation();
+    clearFolderTrail();
+    folderRecords.clear();
+    byId("folder").replaceChildren(new Option("Browse to load folders", ""));
+    clearFiles();
+    byId("status").textContent = conflict
+      ? "The same selection identified a file and a folder. Browse again from a root location."
+      : "This Drive connection changed. Browse again from a root location and select a file.";
+    return;
+  }
   if (action === "acquire" && !success) {
     byId("status").textContent = checkStoppedRead
       ? "Choose Check wait status to recover the original request. Check Engine before retrying."
-      : "Check the artifact in Engine before retrying. Engine may have finished the download even if the request was interrupted.";
+      : retireRejectedSelection(payload, data.reasonCodes)
+        || "Check the artifact in Engine before retrying. Engine may have finished the download even if the request was interrupted.";
+  } else if (action === "graphSubmitAcquire" && !success && data.selectionRejected === true
+      && pendingGraphSubmission && !pendingGraphSubmission.invalidated) {
+    const message = retireRejectedSelection(pendingGraphSubmission, data.reasonCodes);
+    if (message) byId("status").textContent = message + " Check graph status before retrying.";
   } else if (isTicketedRead(action) && data.reasonCodes?.includes("verified_read_closure_unconfirmed")) {
     byId("status").textContent = "Read may still be stopping. Choose Check read status before starting another action.";
   }
@@ -487,10 +566,13 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
     }
     if (success) {
       recordFolder(graphBrowse ? browseContext : payload);
-    } else if (payload === folderTrail.at(-2)?.location
-        && data.reasonCodes?.includes("diagnostic_transport_failed")) {
-      // Back changes the intended location. Retain the parent for a fresh retry.
+    } else if (!graphBrowse && payload === folderTrail.at(-2)?.location
+        && data.action === undefined && Array.isArray(data.reasonCodes) && data.reasonCodes.length === 1
+        && ["diagnostic_transport_failed", "engine_unreachable", "engine_request_timeout"].includes(data.reasonCodes[0])) {
+      // Only a local transport failure lacks an action. A provider refusal
+      // cannot authorize a retry by including a transport-looking reason.
       showFolderPath("");
+      byId("status").textContent = "Couldn’t reach the folder. Choose Back one level to try again.";
     } else if (!retryToken) {
       // A retryable continuation still belongs to the displayed folder.
       clearFolderTrail();
@@ -507,6 +589,11 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
     renderAssets(success ? (data.assets || data.items || []) : []);
     // Never send a graph result's cursor through the direct browse action.
     continuationToken = graphBrowse ? null : (success ? next : retryToken);
+    if (continuationToken) {
+      retryPage = !!retryToken;
+      pageReceipt = retryPage ? payload.pageReceipt : nextReceipt;
+      if (retryPage) byId("status").textContent = "Page interrupted. Choose Load next page to retry once.";
+    }
     if (!continuationToken) browseHistory.clear();
     if (!success && !retryToken) browseContext = null;
   }
@@ -541,6 +628,7 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
     preparedGraph = {
       ticket: {graphKind: action === "graphPrepareBrowse" ? "browse" : "acquire",
         connectionId: payload.connectionId, graphScopeId: data.scopeId, graphInvocationRef: data.invocationRef},
+      selectionRef: action === "graphPrepareAcquire" ? payload.selectionRef : null,
       acquisition: action === "graphPrepareAcquire" ? JSON.stringify(payload) : null
     };
     byId("graph-kind").value = preparedGraph.ticket.graphKind;
@@ -603,6 +691,8 @@ function renderAssets(assets) {
           clearResult();
         }
         selected = asset;
+        selectedRow = {first, availability};
+        byId("acquisition-hint").textContent = "";
         byId("selection").textContent = asset.displayName || asset.assetId;
       });
       const first = document.createElement("td");
@@ -644,6 +734,7 @@ const readProgress = byId("read-progress");
 readCancel.hidden = true;
 let stopRead = null;
 function requireCleanup() {
+  if (sessionExpired) return;
   // Drop all ticket and payload references. A different selection may
   // observe only whether the local worker has actually finished.
   checkStoppedRead = null;
@@ -661,9 +752,7 @@ async function checkCleanup() {
   if (readCancel.disabled) return;
   readCancel.disabled = true;
   try {
-    const response = await fetch("/session", {credentials:"same-origin", signal:AbortSignal.timeout(5000)});
-    if (!response.ok) return;
-    const state = await response.json();
+    const state = await checkTabSession();
     if (!csrf || state?.csrf !== csrf || state.readBusy !== false) return;
     cleanupPending = false;
     readProgress.textContent = "";
@@ -674,18 +763,38 @@ async function checkCleanup() {
   } catch (_) {
     // A lost status reply says nothing about the original read.
   } finally {
-    readCancel.disabled = false;
+    readCancel.disabled = sessionExpired;
   }
 }
 readCancel.addEventListener("click", () => cleanupPending ? checkCleanup() : stopRead ? stopRead() : checkStoppedRead?.resume());
 
-async function readAction(action, payload) {
+async function postAction(action, payload, signal) {
+  if (sessionExpired) throw new Error("diagnostic_session_expired");
+  const original = csrf;
   const response = await fetch("/action", {
-    method: "POST", credentials: "same-origin", signal: AbortSignal.timeout(5000),
-    headers: {"Content-Type": "application/json", "X-Drive-CSRF": csrf},
+    method: "POST", credentials: "same-origin", signal,
+    headers: {"Content-Type": "application/json", "X-Drive-CSRF": original},
     body: JSON.stringify({action, payload})
   });
+  if (original !== csrf) throw new Error("diagnostic_session_expired");
+  if (response.status === 403) expireSession();
+  if (sessionExpired) throw new Error("diagnostic_session_expired");
+  return response;
+}
+
+// A reply already in the browser can outlive a successful reset in another
+// tab. A check started before the reset cannot settle a later notice.
+const sessionChecks = new Set();
+async function actionBody(response) {
   const value = await response.json();
+  while (!sessionExpired && sessionChecks.size) await Promise.all(sessionChecks);
+  if (sessionExpired) throw new Error("diagnostic_session_expired");
+  return value;
+}
+
+async function readAction(action, payload) {
+  const response = await postAction(action, payload, AbortSignal.timeout(5000));
+  const value = await actionBody(response);
   if (action === "verifiedReadProgress" && response.status === 404 &&
       value?.reasonCodes?.[0] === "verified_read_unknown") return {state:"unknown"};
   if (!response.ok) throw new Error("read_control_unavailable");
@@ -725,12 +834,13 @@ function validateAcquireResult(result, payload) {
   if (!result.isSuccess) {
     if (!result.reasonCodes.length || result.reasonCodes.length > 32 || result.reasonCodes.some(code =>
       typeof code !== "string" || !/^[a-z0-9_:-]{1,128}$/.test(code))) throw new SyntaxError();
-    return {action:"acquire", isSuccess:false, reasonCodes:result.reasonCodes};
+    return {action:"acquire", isSuccess:false, reasonCodes:result.reasonCodes,
+      ...(result.connectionChanged === true ? {connectionChanged:true} : {})};
   }
   const limit = Number(payload.maximumBytes);
   if (Object.keys(result).length !== 6 || result.reasonCodes.length ||
       !payload.connectionId || payload.connectionId !== connectionId() ||
-      typeof result.retainedArtifactId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(result.retainedArtifactId) ||
+      typeof result.retainedArtifactId !== "string" || !ARTIFACT_ID.test(result.retainedArtifactId) ||
       result.retainedArtifactId !== payload.artifactId || byId("artifact-id").value.trim() !== payload.artifactId ||
       !Number.isSafeInteger(limit) || limit <= 0 || !Number.isSafeInteger(result.byteSize) ||
       result.byteSize < 0 || result.byteSize > limit ||
@@ -819,6 +929,7 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
         }
         value = await readAction("verifiedReadProgress", ticket);
       } catch (error) {
+        if (sessionExpired) return uncertain();
         if (error?.name === "SyntaxError") throw error;
         if (!observeOnly && !acquiring) cancel();
         if (++lost >= 3) return uncertain();
@@ -875,6 +986,68 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
   }
 }
 
+function clearSessionDisplay() {
+  signInAttempt = null;
+  hideConsent();
+  clearConnectionState();
+  setGraphCancelStatus("");
+  readProgress.textContent = "";
+  clearResult();
+}
+
+function expireSession(message = "The tester session changed. Reload this tab before continuing.") {
+  if (sessionExpired) return;
+  sessionExpired = localResetPending = true;
+  csrf = "";
+  checkStoppedRead = stopRead = null;
+  cleanupPending = false;
+  readCancel.hidden = true;
+  if (pendingGraphSubmission) pendingGraphSubmission.invalidated = true;
+  clearSessionDisplay();
+  document.querySelectorAll("button, select").forEach(control => control.disabled = true);
+  signInMessage(message, true);
+}
+
+// A hint carries no account data or credentials. Only the loopback bridge
+// knows the current session. Never adopt another tab's session in this view.
+async function checkTabSession({duringReset = false} = {}) {
+  const original = csrf;
+  if (!original || localResetPending !== duringReset) return;
+  try {
+    const response = await fetch("/session", {credentials:"same-origin", signal:AbortSignal.timeout(5000)});
+    const session = response.ok ? await response.json() : null;
+    if (csrf !== original || localResetPending !== duringReset) return;
+    if (response.status === 403) return expireSession();
+    if (typeof session?.csrf !== "string" || !session.csrf) return;
+    if (session.csrf !== original) return expireSession();
+    return session;
+  } catch (_) {
+    // Losing a focus check cannot settle an in-flight operation. Each POST
+    // must still pass the server's session check at dispatch.
+  }
+}
+function revalidateTab() {
+  if (!csrf || localResetPending) return;
+  const original = csrf;
+  const check = checkTabSession();
+  sessionChecks.add(check);
+  check.then(session => {
+    sessionChecks.delete(check);
+    // A refused reset leaves the session usable. When revalidation fails,
+    // clear only this view. A later sign-out can already own a fresh session.
+    if (!session && original === csrf && !localResetPending) expireSession();
+  });
+}
+let sessionChannel;
+try {
+  sessionChannel = new BroadcastChannel("drive-tester-session");
+  sessionChannel.onmessage = event => {
+    if (event.data === "signed-out") revalidateTab();
+  };
+} catch (_) { /* Storage-restricted tabs still check on focus and restore. */ }
+globalThis.addEventListener?.("focus", revalidateTab);
+globalThis.addEventListener?.("pageshow", event => { if (event.persisted) revalidateTab(); });
+
 async function clearLocalSession() {
   if (!csrf || pendingActions || cleanupPending || pendingGraphSubmission) return;
   if (checkStoppedRead) {
@@ -886,26 +1059,32 @@ async function clearLocalSession() {
   pendingActions++;
   localResetPending = true;
   controls.forEach(control => control.disabled = true);
-  signInAttempt = null;
-  hideConsent();
-  clearConnectionState();
-  readProgress.textContent = "";
-  clearResult();
+  clearSessionDisplay();
   signInMessage("Clearing the tester session…");
   try {
-    const reply = await readAction("clearLocalSession", {});
-    if (reply?.action !== "clearLocalSession" || reply.isSuccess !== true ||
+    const response = await postAction("clearLocalSession", {}, AbortSignal.timeout(5000));
+    const reply = await response.json();
+    if (!response.ok || reply?.action !== "clearLocalSession" || reply.isSuccess !== true ||
         !Array.isArray(reply.reasonCodes) || reply.reasonCodes.length) throw new Error();
+    const fresh = response.headers?.get("X-Drive-CSRF");
+    if (!fresh || fresh === csrf) return expireSession();
+    csrf = fresh;
     localResetPending = false;
     signInMessage("Signed out of the tester. Sign in with Google or refresh saved connections.");
   } catch (_) {
-    // Losing the acknowledgement must not restore the old view or permit a new
-    // account to inherit it. Retrying this local reset has no provider effect.
+    // The bridge may already have rotated the session before the reply was
+    // lost. Only offer a retry for the same session, never adopt a replacement.
+    if (sessionExpired) return;
+    if (!await checkTabSession({duringReset: true})) {
+      return expireSession("Couldn’t confirm sign-out. Reload this tab before continuing.");
+    }
     signInMessage("This tab is clear. Sign-out wasn’t confirmed. Finish any active operation and retry sign-out.", true);
   } finally {
+    // Even a lost acknowledgement may have cleared the shared bindings.
+    try { sessionChannel?.postMessage("signed-out"); } catch (_) { /* Check on focus. */ }
     pendingActions--;
     if (!localResetPending) controls.forEach(control => control.disabled = false);
-    button.disabled = false;
+    button.disabled = sessionExpired;
     syncCatalogButton();
     syncPendingGraphCancelButton();
   }
@@ -939,13 +1118,15 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
   if (action === "browse") {
     if (!payload.continuationToken) browseHistory.clear();
     clearGraphPages();
-    if (preparedGraph?.ticket.graphKind === "browse") preparedGraph = null;
+    if (preparedGraph?.ticket.graphKind === "browse") discardPreparation();
   }
   if (action === "graphPrepareBrowse") {
     if (!payload.continuationToken) clearGraphPages();
     graphBrowsePage = null;
     byId("graph-next-page").hidden = true;
     continuationToken = null;
+    pageReceipt = null;
+    retryPage = false;
     browseHistory.clear();
     byId("pagination").hidden = true;
     byId("next-page").hidden = true;
@@ -958,6 +1139,9 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
     pendingGraphSubmission.request = request;
   }
   const isCurrent = () => activeRequest === request && request.connection === connectionId();
+  const retryToken = action === "browse" && !payload.explicitRetry && payload.pageReceipt
+    && payload.pageReceipt === pageReceipt && payload.continuationToken === continuationToken
+    ? continuationToken : null;
   pendingActions++;
   const buttons = document.querySelectorAll("button, select");
   buttons.forEach(button => button.disabled = true);
@@ -972,20 +1156,16 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
       if (isTicketedRead(action)) {
         data = await readWithProgress(action, payload, isCurrent, recovery);
       } else {
-        response = await fetch("/action", {method: "POST", credentials: "same-origin",
-          headers: {"Content-Type": "application/json", "X-Drive-CSRF": csrf},
-          body: JSON.stringify({action, payload})});
-        data = await response.json();
+        response = await postAction(action, payload);
+        data = await actionBody(response);
       }
     } catch (error) {
       if (!isCurrent()) return;
       const invalid = response?.ok === false || error?.name === "SyntaxError";
       // A manual retry is safe only for an interrupted read of this page.
       // Received Engine errors, including expired cursors, end the chain.
-      const retry = !invalid && action === "browse" && payload.continuationToken === continuationToken
-        ? continuationToken : null;
       const reason = invalid ? "diagnostic_response_invalid" : "diagnostic_transport_failed";
-      render(action, {isSuccess: false, reasonCodes: [reason]}, retry, payload, expectedConnection);
+      render(action, {isSuccess: false, reasonCodes: [reason]}, invalid ? null : retryToken, payload, expectedConnection);
       return;
     }
     if (!isCurrent()) return;
@@ -1026,7 +1206,10 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
         byId("artifact-id").value = "";
       }
     }
-    render(action, data, null, payload, expectedConnection);
+    const interrupted = response?.ok === true && data.action === "browse" && data.isSuccess === false
+      && data.pageRetryable === true && Array.isArray(data.reasonCodes) && data.reasonCodes.length === 1
+      && ["engine_unreachable", "engine_request_timeout"].includes(data.reasonCodes[0]);
+    render(action, data, interrupted ? retryToken : null, payload, expectedConnection);
     if (cancellationPending) {
       byId("status").textContent = "Cancellation was requested or is uncertain. Reconcile graph status or watch before using the acquisition.";
     }
@@ -1048,7 +1231,7 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
     if (activeRequest === request) activeRequest = null;
     acquisitionInputs.forEach(input => input.disabled = false);
     pendingActions--;
-    if (!pendingActions) {
+    if (!pendingActions && !localResetPending) {
       if (cleanupPending) requireCleanup();
       else buttons.forEach(button => button.disabled = false);
     }
@@ -1166,9 +1349,10 @@ byId("folders").addEventListener("click", () => {
 });
 byId("next-page").addEventListener("click", () => {
   if (!browseContext || !continuationToken) return;
-  run("browse", {...browseContext, continuationToken});
+  run("browse", {...browseContext, continuationToken, ...(pageReceipt ? {pageReceipt} : {}),
+    ...(retryPage ? {explicitRetry: true} : {})});
 });
-byId("acquire").addEventListener("click", () => run("acquire", graphAcquirePayload()));
+byId("acquire").addEventListener("click", () => startAcquisition("acquire"));
 byId("inspect").addEventListener("click", () => runRetained("inspect"));
 byId("verify").addEventListener("click", () => runRetained("verify", {purpose: byId("access-purpose").value.trim()}));
 byId("iso-frame").addEventListener("click", () => {
@@ -1215,6 +1399,34 @@ function graphAcquirePayload() {
     publication: publicationPayload()
   };
 }
+function startAcquisition(action) {
+  if (pendingActions || cleanupPending || checkStoppedRead || localResetPending) return;
+  const payload = graphAcquirePayload();
+  // Report the existing one-shot ticket before checking a second draft.
+  if (action === "graphPrepareAcquire" && preparedGraph) return run(action, payload);
+  const publication = payload.publication;
+  const hint = byId("acquisition-hint");
+  const invalid = [];
+  const positiveInteger = value => /^[0-9]{1,32}$/.test(value)
+    && Number.isSafeInteger(Number(value)) && Number(value) > 0;
+  if (!ARTIFACT_ID.test(payload.artifactId)) invalid.push("artifact ID");
+  if (!positiveInteger(payload.maximumBytes)) invalid.push("maximum bytes");
+  if (!positiveInteger(payload.maximumDurationSeconds) || Number(payload.maximumDurationSeconds) > 3600)
+    invalid.push("duration (1–3600 seconds)");
+  if (!publication.fileName) invalid.push("file name");
+  if (!publication.role) invalid.push("retention role");
+  if (!publication.retentionPolicyId) invalid.push("retention policy ID");
+  if (!publication.idempotencyKey) invalid.push("idempotency key");
+  hint.textContent = !payload.connectionId || !payload.selectionRef
+    ? "Select a connection and a downloadable file from the current listing."
+    : invalid.length ? "Enter valid values for the following fields — " + invalid.join(", ") + "." : "";
+  if (hint.textContent) {
+    clearResult("Acquisition did not start. Check the selection and required fields.");
+    byId("status").dataset.failed = "true";
+    return;
+  }
+  return run(action, payload);
+}
 function graphRecoveryPayload({includeCursor = false} = {}) {
   const scopeId = byId("graph-scope-id").value.trim();
   const invocationRef = byId("graph-invocation-ref").value.trim();
@@ -1247,7 +1459,7 @@ byId("graph-next-page").addEventListener("click", () => {
       || graphBrowsePage.connectionId !== connectionId()) return;
   return run("graphPrepareBrowse", graphBrowsePage);
 });
-byId("graph-prepare-acquire").addEventListener("click", () => run("graphPrepareAcquire", graphAcquirePayload()));
+byId("graph-prepare-acquire").addEventListener("click", () => startAcquisition("graphPrepareAcquire"));
 byId("graph-submit").addEventListener("click", () => {
   if (pendingActions || cleanupPending || checkStoppedRead) return;
   const ticket = preparedGraph?.ticket;
@@ -1269,6 +1481,8 @@ byId("graph-submit").addEventListener("click", () => {
     submittedMediaHint = {...ticket, artifactId: byId("artifact-id").value.trim(),
       hint: selectedMediaHint(selectedSelectionRef())};
     pendingGraphSubmission = {
+      connectionId: ticket.connectionId,
+      selectionRef: selectedSelectionRef(),
       ticket: Object.freeze({
         connectionId: ticket.connectionId,
         graphKind: "acquire",
@@ -1322,11 +1536,9 @@ byId("graph-cancel").addEventListener("click", () => {
     };
     // This request intentionally does not call run(). It cannot replace the
     // submit request, render its late response, or infer graph settlement.
-    fetch("/action", {method: "POST", credentials: "same-origin", signal: AbortSignal.timeout(5000),
-      headers: {"Content-Type": "application/json", "X-Drive-CSRF": csrf},
-      body: JSON.stringify({action: "graphCancel", payload})})
+    postAction("graphCancel", payload, AbortSignal.timeout(5000))
       .then(async response => {
-        const data = await response.json();
+        const data = await actionBody(response);
         if (!response.ok || typeof data?.isSuccess !== "boolean") throw new Error("diagnostic_response_invalid");
         if (pendingGraphSubmission !== pending || pending.invalidated || connectionId() !== ticket.connectionId) return;
         if (data.isSuccess) {
@@ -1356,11 +1568,18 @@ byId("graph-cancel").addEventListener("click", () => {
   }
   run("graphCancel", {...recovery.payload, idempotencyKey});
 });
-fetch("/session", {credentials: "same-origin"}).then(response => {
+// A click before the initial session arrives would send an empty token and
+// look like an expired tab. Keep the form inert until it has a session.
+fetch("/session", {credentials: "same-origin", signal: globalThis.AbortSignal?.timeout?.(5000)}).then(response => {
   if (!response.ok) throw new Error();
   return response.json();
 }).then(session => {
+  if (sessionExpired || typeof session?.csrf !== "string" || !session.csrf) throw new Error();
   csrf = session.csrf;
   byId("clear-local-session").disabled = !csrf || !!pendingActions;
   if (session.readBusy === true) requireCleanup();
-}).catch(() => render("session", {isSuccess: false, reasonCodes: ["diagnostic_session_unavailable"]}));
+  byId("session-start").hidden = true;
+  byId("tester").inert = false;
+}).catch(() => {
+  byId("session-start").textContent = "The local tester session is unavailable. Reload this tab to try again.";
+});

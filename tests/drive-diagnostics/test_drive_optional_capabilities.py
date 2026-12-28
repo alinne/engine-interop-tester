@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -21,6 +22,15 @@ SPEC.loader.exec_module(module)
 Config = module.Config
 DriveClient = module.DriveClient
 DriveClientError = module.DriveClientError
+
+
+def drive_provenance(selection="selection-1", connection="conn-1"):
+    return {
+        "sourceKind": "external-media",
+        "sourceProvider": "google-drive",
+        "sourceConnectionId": connection,
+        "sourceSelectionFingerprint": hashlib.sha256(selection.encode("utf-8")).hexdigest(),
+    }
 
 
 OPTIONAL_CONTRACTS = {
@@ -213,6 +223,92 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 self.client.execute("browse", {**start, "continuationToken": "B"})
             self.assertEqual(3, request.call_count)
 
+    def test_page_retry_requires_the_exact_live_listing_and_only_one_attempt(self):
+        c = self.client
+        c._connection_ids.add("conn-2")
+        c._remember_collections({"collections": [
+            {"collectionId": f, "kind": "folder", "driveId": "d"} for f in ("f1", "f2")
+        ]}, "conn-1", browse=True)
+        start = {"connectionId": "conn-1", "locationKind": "folder", "locationRef": "f1",
+                 "driveId": "d", "pageSize": 20}
+        first = {"isSuccess": True, "assets": [], "collections": [], "continuationToken": "A"}
+        with mock.patch.object(c, "_request", side_effect=[
+                first, DriveClientError("engine_unreachable"), DriveClientError("engine_unreachable"),
+                first, first, first, {**first, "continuationToken": None}]) as request:
+            follow = {**start, "continuationToken": "A", "pageReceipt": c.execute("browse", start)["pageReceipt"]}
+            self.assertTrue(c.execute("browse", follow)["pageRetryable"])
+            retry = {**follow, "explicitRetry": True}
+            for changes in ({"connectionId": "conn-2"}, {"locationRef": "f2"}, {"driveId": "other"},
+                            {"pageSize": 30}, {"continuationToken": "other"}, {"pageReceipt": "0" * 32}):
+                with self.subTest(changes=changes), self.assertRaises(DriveClientError):
+                    c.execute("browse", {**retry, **changes})
+            with self.assertRaises(DriveClientError):
+                c.execute("graphPrepareBrowse", retry)
+            with self.assertRaises(DriveClientError):
+                c.execute("browse", follow)
+            self.assertEqual(2, request.call_count)
+            self.assertFalse(c.execute("browse", retry).get("pageRetryable"))
+            with self.assertRaises(DriveClientError):
+                c.execute("browse", retry)
+            # A fresh listing can legitimately receive the very same Engine token.
+            root = {"connectionId": "conn-1", "locationKind": "shared_drives"}
+            old = {**root, "continuationToken": "A", "pageReceipt": c.execute("browse", root)["pageReceipt"]}
+            c.execute("browse", root)
+            with self.assertRaises(DriveClientError):
+                c.execute("browse", {**old, "explicitRetry": True})
+            c._clear_connection_bindings()
+            c._connection_ids.add("conn-1")
+            fresh = c.execute("browse", root)
+            with self.assertRaises(DriveClientError):
+                c.execute("browse", old)
+            # If the original never reached the bridge, the current receipt is still usable.
+            self.assertTrue(c.execute("browse", {**old, "pageReceipt": fresh["pageReceipt"],
+                                                 "explicitRetry": True})["isSuccess"])
+            self.assertEqual(7, request.call_count)
+
+    def test_page_retry_never_restores_refused_malformed_or_cyclic_continuations(self):
+        start = {"connectionId": "conn-1", "locationKind": "shared_with_me"}
+        page = {"isSuccess": True, "assets": [], "collections": [], "continuationToken": "A"}
+        for invalid in (page, {**page, "incompleteSearch": True}, {**page, "httpStatus": 200},
+                        {"isSuccess": False, "reasonCodes": ["cloud_pagination_cursor_invalid"]},
+                        {"isSuccess": False, "reasonCodes": ["engine_unreachable"], "pageRetryable": True}):
+            with self.subTest(invalid=invalid), mock.patch.object(
+                    self.client, "_request", side_effect=[page, invalid]) as request:
+                receipt = self.client.execute("browse", start)["pageReceipt"]
+                follow = {**start, "continuationToken": "A", "pageReceipt": receipt}
+                result = self.client.execute("browse", follow)
+                self.assertFalse(result["isSuccess"])
+                self.assertNotIn("pageRetryable", result)
+                with self.assertRaises(DriveClientError):
+                    self.client.execute("browse", {**follow, "explicitRetry": True})
+                self.assertEqual(2, request.call_count)
+
+    def test_page_retry_cannot_replace_a_newer_listing_on_late_completion(self):
+        c = self.client
+        start = {"connectionId": "conn-1", "locationKind": "my_drive_root"}
+        page = {"isSuccess": True, "assets": [], "collections": [], "continuationToken": "A"}
+        for interrupted in (False, True):
+            def late(*args, **kwargs):
+                with mock.patch.object(c, "_request", return_value=page):
+                    replacement.update(c.execute("browse", start))
+                if interrupted:
+                    raise DriveClientError("engine_unreachable")
+                return {**page, "assets": [{"selectionRef": "discard"}], "continuationToken": "old"}
+
+            replacement = {}
+            with self.subTest(interrupted=interrupted), mock.patch.object(c, "_request", return_value=page) as req:
+                follow = {**start, "continuationToken": "A", "pageReceipt": c.execute("browse", start)["pageReceipt"]}
+                req.side_effect = late
+                result = c.execute("browse", follow)
+                self.assertFalse(result["isSuccess"])
+                self.assertFalse(result.get("pageRetryable"))
+                self.assertNotIn("discard", c._selection_refs.get("conn-1", set()))
+                with self.assertRaises(DriveClientError):
+                    c.execute("browse", {**follow, "explicitRetry": True})
+                req.side_effect = None
+                req.return_value = {**page, "continuationToken": None}
+                self.assertTrue(c.execute("browse", {**follow, "pageReceipt": replacement["pageReceipt"]})["isSuccess"])
+
     def test_page_cursor_late_response_cannot_rebind_same_connection(self):
         def late(*args, **kwargs):
             self.client._clear_connection_bindings()
@@ -229,7 +325,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_response_isolation_after_refresh_reuses_connection_id(self):
         target = {"connectionId": "conn-1"}
-        record = {**self._inspection(), "tenantId": {"value": "tenant"}, "artifactId": {"value": "artifact-1"}}
+        record = {**self._inspection(), "tenantId": {"value": "tenant"}, "artifactId": {"value": "artifact-1"},
+                  "metadata": drive_provenance()}
         del record["httpStatus"]
         for action, payload, reply in (
             ("collections", target, {"collections": [{"collectionId": "old-folder"}]}),
@@ -626,9 +723,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         cases = {
             "wrong-id": {"artifactId": {"value": "other"}},
             "tenant": {"tenantId": {"value": "other"}},
-            "account": {"metadata": {"sourceConnectionId": "conn-2"}},
-            "provider": {"metadata": {"sourceProvider": "other"}},
-            "selection": {"metadata": {"sourceSelectionFingerprint": "0" * 64}},
+            "account": {"metadata": drive_provenance(connection="conn-2")},
+            "provider": {"metadata": {**drive_provenance(), "sourceProvider": "other"}},
+            "selection": {"metadata": drive_provenance("selection-2")},
             "state": {"state": "Publishing"}, "hash": {"contentSha256": "abc"},
             "oversize": {"sizeBytes": 4097}, "negative": {"sizeBytes": -1}, "boolean": {"sizeBytes": True},
             "alias": {}, "many": {}, "missing": {}, "empty": {}, "foreign-envelope": {},
@@ -639,7 +736,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 c._connection_ids = {"conn-1"}
                 c._selection_refs["conn-1"] = {"selection-1"}
                 record = {"artifactId": {"value": "artifact-1"}, "tenantId": {"value": "tenant"},
-                          "state": "Published", "contentSha256": "d" * 64, "sizeBytes": 4096, "revision": 1, **change}
+                          "state": "Published", "contentSha256": "d" * 64, "sizeBytes": 4096, "revision": 1,
+                          "metadata": drive_provenance(), **change}
                 response = {"httpStatus": 200, "isSuccess": True, "publication": {"record": record}}
                 if scenario == "alias":
                     response["artifactId"] = "other"
@@ -1149,7 +1247,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         client._connection_ids = {"conn-1", "conn-2"}
         client._selection_refs["conn-1"] = {"selection-1"}
         record = {**self._inspection(), "tenantId": {"value": "tenant"},
-                  "artifactId": {"value": "artifact-1"}, **changes}
+                  "artifactId": {"value": "artifact-1"}, "metadata": drive_provenance(), **changes}
         del record["httpStatus"]
         response = {"httpStatus": 200, "isSuccess": True, "publication": {"record": record}}
         with mock.patch.object(client, "_request", return_value=response):
@@ -1328,7 +1426,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 c = DriveClient(self.client.config)
                 c._connection_ids = {"conn-1"}
                 c._selection_refs["conn-1"] = {"selection-1"}
-                record = {**self._inspection(), "tenantId": "tenant"}
+                record = {**self._inspection(), "tenantId": "tenant", "metadata": drive_provenance()}
                 del record["httpStatus"]
                 response = {"isSuccess": True, "httpStatus": 200, "publication": {"record": record}}
                 if scenario == "missing-status":
@@ -1409,7 +1507,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         invocation = "4" * 64
         prepare = {"invocationRef": invocation, "scopeId": "scope-acquire",
                    "rootJobId": "job-acquire", "graphHash": "b" * 64, "expiresUtc": "2026-11-19T20:00:00Z",
-                   "isSuccess": True}
+                   "httpStatus": 200}
         submit = {"isSuccess": True, "invocationRef": invocation, "scopeId": "scope-acquire",
                   "rootJobId": "job-acquire", "graphHash": "b" * 64, "status": "Completed",
                   "output": {"artifactId": "artifact-1"}}
@@ -1721,7 +1819,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 "record": {
                     "artifactId": {"value": "artifact-nested"},
                     "contentSha256": "a" * 64, "state": "Published", "tenantId": {"value": "tenant"},
-                    "metadata": {"sourceConnectionId": "conn-1", "sourceProvider": "google-drive"},
+                    "metadata": drive_provenance(),
                     "sizeBytes": 4096, "revision": 1,
                     "contentType": "application/dicom",
                 },
@@ -1752,7 +1850,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             self.assertEqual(1, request.call_count)
             request.return_value = {"isSuccess": True, "httpStatus": 200, "publication": {"record": {
                 "tenantId": {"value": "tenant"}, "artifactId": {"value": "artifact-1"}, "state": "Published",
-                "sizeBytes": 13, "revision": 1, "contentSha256": "a" * 64}}}
+                "sizeBytes": 13, "revision": 1, "contentSha256": "a" * 64, "metadata": drive_provenance()}}}
             acquired = self.client.execute("acquire", {
                 "connectionId": "conn-1", "selectionRef": "selection-1", "artifactId": "artifact-1",
                 "maximumBytes": "1000", "publication": {
@@ -2069,7 +2167,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         first_invocation = "a" * 64
         second_invocation = "b" * 64
         first_prepare = {
-            "isSuccess": True, "invocationRef": first_invocation, "scopeId": "scope-old",
+            "httpStatus": 200, "invocationRef": first_invocation, "scopeId": "scope-old",
             "rootJobId": "job-1", "graphHash": "a" * 64, "expiresUtc": "2026-11-19T20:00:00Z",
         }
         first_submit = {
@@ -2085,7 +2183,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             },
         }
         second_prepare = {
-            "isSuccess": True, "invocationRef": second_invocation, "scopeId": "scope-new",
+            "httpStatus": 200, "invocationRef": second_invocation, "scopeId": "scope-new",
             "rootJobId": "job-new", "graphHash": "d" * 64, "expiresUtc": "2026-11-19T20:05:00Z",
         }
         with mock.patch.object(
@@ -2105,8 +2203,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_graph_prepare_rejects_a_second_prepare_before_reconciliation(self):
         prepare = {
-            "isSuccess": True, "invocationRef": "p" * 64, "scopeId": "scope-prepared",
-            "rootJobId": "job-prepared", "graphHash": "q" * 64,
+            "httpStatus": 200, "invocationRef": "a" * 64, "scopeId": "scope-prepared",
+            "rootJobId": "job-prepared", "graphHash": "b" * 64,
             "expiresUtc": "2026-11-19T20:00:00Z",
         }
         with mock.patch.object(self.client, "_request", return_value=prepare) as request:
@@ -2845,7 +2943,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_graph_prepare_submit_status_requires_reconciliation_before_new_attempt(self):
         prepare = {
-            "isSuccess": True, "invocationRef": "a" * 64, "scopeId": "scope-1",
+            "httpStatus": 200, "invocationRef": "a" * 64, "scopeId": "scope-1",
             "rootJobId": "job-1", "graphHash": "a" * 64, "expiresUtc": "2026-11-19T20:00:00Z",
         }
         submit = {"isSuccess": True, "invocationRef": "a" * 64, "scopeId": "scope-1",
@@ -2874,8 +2972,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_graph_prepare_strips_private_fields_and_rejects_unresolved_replacement(self):
         prepare = {
-            "isSuccess": True, "invocationRef": "p" * 64, "scopeId": "scope-prepare",
-            "rootJobId": "job-prepare", "graphHash": "q" * 64,
+            "httpStatus": 200, "invocationRef": "a" * 64, "scopeId": "scope-prepare",
+            "rootJobId": "job-prepare", "graphHash": "b" * 64,
             "expiresUtc": "2026-11-19T20:00:00Z",
         }
         with mock.patch.object(self.client, "_request", return_value=prepare) as request:
@@ -2900,8 +2998,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_graph_submit_transport_failure_consumes_ticket_until_reconciliation(self):
         prepare = {
-            "isSuccess": True, "invocationRef": "s" * 64, "scopeId": "scope-submit",
-            "rootJobId": "job-submit", "graphHash": "t" * 64,
+            "httpStatus": 200, "invocationRef": "c" * 64, "scopeId": "scope-submit",
+            "rootJobId": "job-submit", "graphHash": "d" * 64,
             "expiresUtc": "2026-11-19T20:00:00Z",
         }
         with mock.patch.object(
@@ -2918,8 +3016,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_graph_submit_only_completed_status_is_success_and_failed_acquire_never_recovers(self):
         base = {
-            "invocationRef": "u" * 64, "scopeId": "scope-status", "rootJobId": "job-status",
-            "graphHash": "v" * 64, "output": {"artifactId": "must-not-bind"}, "httpStatus": 200,
+            "invocationRef": "e" * 64, "scopeId": "scope-status", "rootJobId": "job-status",
+            "graphHash": "f" * 64, "output": {"artifactId": "must-not-bind"}, "httpStatus": 200,
         }
         for execution_status in ("Failed", "Cancelled", "CompletedWithFailures", "UnknownStatus"):
             with self.subTest(execution_status=execution_status):
@@ -2927,8 +3025,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 client._connection_ids = {"conn-1"}
                 client._selection_refs["conn-1"] = {"selection-1"}
                 prepare = {
-                    "isSuccess": True, "invocationRef": "u" * 64, "scopeId": "scope-status",
-                    "rootJobId": "job-status", "graphHash": "v" * 64,
+                    "httpStatus": 200, "invocationRef": "e" * 64, "scopeId": "scope-status",
+                    "rootJobId": "job-status", "graphHash": "f" * 64,
                     "expiresUtc": "2026-11-19T20:00:00Z",
                 }
                 with mock.patch.object(client, "_request", side_effect=[prepare, {**base, "status": execution_status}]):
@@ -2981,7 +3079,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 self.assertNotIn("rows", result)
 
     def test_graph_cancel_sends_only_idempotency_intent_and_uses_bound_ticket(self):
-        prepare = {"isSuccess": True, "invocationRef": "c" * 64, "scopeId": "scope-2",
+        prepare = {"httpStatus": 200, "invocationRef": "c" * 64, "scopeId": "scope-2",
                    "rootJobId": "job-2", "graphHash": "d" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
         response = self._cancel_reply()
         with mock.patch.object(self.client, "_request", side_effect=[prepare, response]) as request:
@@ -3053,7 +3151,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             self.assertEqual(2, request.call_count)
 
     def test_page_graph_rejects_unbound_outer_cursor(self):
-        ticket = {"isSuccess": True, "invocationRef": "a" * 64, "scopeId": "scope-browse",
+        ticket = {"httpStatus": 200, "invocationRef": "a" * 64, "scopeId": "scope-browse",
                   "rootJobId": "job-browse", "graphHash": "b" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
         response = {**ticket, "status": "Completed", "continuationToken": "unbound",
                     "output": {"connectionId": "conn-1", "isSuccess": True,
@@ -3067,7 +3165,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_page_graph_cross_account_operations_refused_before_dispatch(self):
         self.client._connection_ids.add("conn-2")
-        ticket = {"isSuccess": True, "invocationRef": "a" * 64, "scopeId": "scope-browse",
+        ticket = {"httpStatus": 200, "invocationRef": "a" * 64, "scopeId": "scope-browse",
                   "rootJobId": "job-browse", "graphHash": "b" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
         with mock.patch.object(self.client, "_request", return_value=ticket) as request:
             self.client.execute("graphPrepareBrowse", {"connectionId": "conn-1"})
@@ -3085,7 +3183,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_graph_browse_output_projects_bound_page_and_remembers_selection(self):
         invocation = "f" * 64
-        prepare = {"isSuccess": True, "invocationRef": invocation, "scopeId": "scope-browse",
+        prepare = {"httpStatus": 200, "invocationRef": invocation, "scopeId": "scope-browse",
                    "rootJobId": "job-browse", "graphHash": "a" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
         submit = {
             "isSuccess": True, "invocationRef": invocation, "scopeId": "scope-browse",
@@ -3115,13 +3213,13 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         self.assertIn("selection-graph", self.client._selection_refs["conn-1"])
 
     def test_graph_browse_cloud_selection_and_folder_refs_round_trip_to_acquire(self):
-        invocation = "z" * 64
-        prepare = {"isSuccess": True, "invocationRef": invocation, "scopeId": "scope-roundtrip",
-                   "rootJobId": "job-roundtrip", "graphHash": "q" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
+        invocation = "a" * 64
+        prepare = {"httpStatus": 200, "invocationRef": invocation, "scopeId": "scope-roundtrip",
+                   "rootJobId": "job-roundtrip", "graphHash": "b" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
         cloud_selection = "cloud-selection:conn-1:asset-1"
         submit = {
             "isSuccess": True, "invocationRef": invocation, "scopeId": "scope-roundtrip",
-            "rootJobId": "job-roundtrip", "graphHash": "q" * 64, "status": "Completed",
+            "rootJobId": "job-roundtrip", "graphHash": "b" * 64, "status": "Completed",
             "output": {
                 "isSuccess": True, "connectionId": "conn-1",
                 "result": {
@@ -3133,7 +3231,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 },
             },
         }
-        with mock.patch.object(self.client, "_request", side_effect=[prepare, submit, {"isSuccess": True}, {"isSuccess": True}]) as request:
+        with mock.patch.object(self.client, "_request", side_effect=[
+                prepare, submit, {"isSuccess": True}, {**prepare, "invocationRef": "e" * 64, "scopeId": "scope-acquire"},
+        ]) as request:
             self.client.execute("graphPrepareBrowse", {"connectionId": "conn-1", "locationKind": "my_drive_root"})
             result = self.client.execute("graphSubmitBrowse", {"graphKind": "browse"})
             self.assertTrue(result["isSuccess"])
@@ -3159,9 +3259,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         self.assertEqual(cloud_selection, request.call_args_list[3].kwargs["body"]["selectionRef"])
 
     def test_graph_browse_rejects_malformed_page_shape_or_conflicting_connection(self):
-        invocation = "m" * 64
-        prepare = {"isSuccess": True, "invocationRef": invocation, "scopeId": "scope-shape",
-                   "rootJobId": "job-shape", "graphHash": "s" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
+        invocation = "b" * 64
+        prepare = {"httpStatus": 200, "invocationRef": invocation, "scopeId": "scope-shape",
+                   "rootJobId": "job-shape", "graphHash": "c" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
         for page in (
             {"isSuccess": True, "collections": {}, "assets": []},
             {"isSuccess": True, "connectionId": "conn-2", "collections": [], "assets": []},
@@ -3171,7 +3271,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 client._connection_ids = {"conn-1"}
                 submit = {
                     "isSuccess": True, "invocationRef": invocation, "scopeId": "scope-shape",
-                    "rootJobId": "job-shape", "graphHash": "s" * 64, "status": "Completed",
+                    "rootJobId": "job-shape", "graphHash": "c" * 64, "status": "Completed",
                     "output": {"isSuccess": True, "connectionId": "conn-1", "result": page},
                 }
                 with mock.patch.object(client, "_request", side_effect=[prepare, submit]):
@@ -3183,8 +3283,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 self.assertNotIn("assets", result)
 
     def test_graph_submit_http_failure_preserves_sanitized_reason_and_requires_reconciliation(self):
-        invocation = "h" * 64
-        prepare = {"isSuccess": True, "invocationRef": invocation, "scopeId": "scope-http",
+        invocation = "e" * 64
+        prepare = {"httpStatus": 200, "invocationRef": invocation, "scopeId": "scope-http",
                    "rootJobId": "job-http", "graphHash": "c" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
         failure = {
             "isSuccess": False,
@@ -3222,7 +3322,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
     def test_graph_acquire_output_remembers_only_matching_bound_artifact(self):
         invocation = "1" * 64
         self.client._selection_refs["conn-1"] = {"selection-graph"}
-        prepare = {"isSuccess": True, "invocationRef": invocation, "scopeId": "scope-acquire",
+        prepare = {"httpStatus": 200, "invocationRef": invocation, "scopeId": "scope-acquire",
                    "rootJobId": "job-acquire", "graphHash": "b" * 64, "expiresUtc": "2026-11-19T20:00:00Z"}
         submit = {"isSuccess": True, "invocationRef": invocation, "scopeId": "scope-acquire",
                   "rootJobId": "job-acquire", "graphHash": "b" * 64, "status": "Completed",
@@ -3260,7 +3360,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         for invalid in ("artifact", "owner", "tenant", "disconnected"):
             with self.subTest(invalid=invalid):
                 payload = self._acquisition()
-                prepare = {"isSuccess": True, "invocationRef": "1" * 64, "scopeId": "scope-acquire",
+                prepare = {"httpStatus": 200, "invocationRef": "1" * 64, "scopeId": "scope-acquire",
                            "rootJobId": "job-acquire", "graphHash": "b" * 64, "expiresUtc": "2099-01-01T00:00:00Z"}
                 self.client._connection_ids.add("conn-1")
                 self.client._selection_refs["conn-1"] = {"selection-1"}

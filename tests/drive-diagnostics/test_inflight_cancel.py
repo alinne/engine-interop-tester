@@ -135,7 +135,7 @@ class InflightTests(unittest.TestCase):
 
     def direct(self, seconds=60, *, ticketed=False):
         payload = {**fixtures.OptionalDriveCapabilityTests._acquisition(), "maximumDurationSeconds": seconds}
-        record = {**fixtures.OptionalDriveCapabilityTests._inspection(),
+        record = {**fixtures.OptionalDriveCapabilityTests._inspection(), "metadata": fixtures.drive_provenance(),
                   "tenantId": {"value": "tenant"}, "artifactId": {"value": "artifact-1"}}
         del record["httpStatus"]
         self.peer.submission = {"isSuccess": True, "publication": {"record": record}}

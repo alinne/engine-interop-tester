@@ -28,7 +28,7 @@ PAYLOAD_KEYS = frozenset((
     "maximumBytes", "maximumDurationSeconds", "publication",
     "retainedArtifactId", "artifactId", "operationRef", "graphInvocationRef",
     "purpose", "relativeOutputPath", "idempotencyKey", "sessionId", "correlationId", "traceparent",
-    "graphKind", "graphScopeId", "graphCursor", "explicitRetry",
+    "graphKind", "graphScopeId", "graphCursor", "explicitRetry", "pageReceipt",
 ))
 _NUMERIC_PAYLOAD_KEYS = frozenset(("pageSize", "maximumBytes", "maximumDurationSeconds"))
 _PUBLICATION_KEYS = frozenset((
@@ -249,7 +249,7 @@ def make_server(client, port=8765):
             # Provider state, file names and account identifiers never enter access logs.
             pass
 
-        def send_body(self, status, body, content_type="application/json", set_cookie=False):
+        def send_body(self, status, body, content_type="application/json", set_cookie=False, *, new_csrf=None):
             data = json.dumps(body).encode() if content_type == "application/json" else body
             self.send_response(status)
             self.send_header("Content-Type", content_type)
@@ -261,6 +261,8 @@ def make_server(client, port=8765):
             self.send_header("Connection", "close")
             if set_cookie:
                 self.send_header("Set-Cookie", f"drive_session={cookie}; HttpOnly; SameSite=Strict; Path=/")
+            if new_csrf is not None:
+                self.send_header("X-Drive-CSRF", new_csrf)
             self.end_headers()
             self.wfile.write(data)
             self.close_connection = True
@@ -278,6 +280,12 @@ def make_server(client, port=8765):
                 return value is not None and secrets.compare_digest(value.value, cookie)
             except Exception:
                 return False
+
+        def current_session(self):
+            supplied = self.headers.get_all("X-Drive-CSRF", [])
+            with self.server._gate:
+                return (len(supplied) == 1 and supplied[0].isascii()
+                        and secrets.compare_digest(supplied[0], csrf))
 
         def do_GET(self):
             self.input_deadline.cancel()
@@ -300,7 +308,8 @@ def make_server(client, port=8765):
                 with self.server._gate:
                     read = self.server.current_read
                     busy = self.server.active is not None or self.server.cancelling or (read is not None and not read.joined())
-                return self.send_body(200, {"csrf": csrf, "readBusy": busy})
+                    session = {"csrf": csrf, "readBusy": busy}
+                return self.send_body(200, session)
             assets = {"/": ("index.html", "text/html; charset=utf-8"),
                       "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                       "/style.css": ("style.css", "text/css; charset=utf-8")}
@@ -312,6 +321,7 @@ def make_server(client, port=8765):
         def oauth_callback(self):
             if len(self.path) > 16384 or self.headers.get("Sec-Fetch-Mode") not in (None, "navigate"):
                 return self.reject(400)
+            provider_error = False
             try:
                 parsed = parse_qs(urlsplit(self.path).query, keep_blank_values=True, max_num_fields=12)
                 # Google may append these informational fields; they confer no
@@ -327,11 +337,17 @@ def make_server(client, port=8765):
                 if not self.server.can_dispatch():
                     return self.reject(409, "engine_read_in_progress")
                 result = client.complete_callback(query)
-                success = result.get("isSuccess") is True
+                provider_error = "error" in query
+                success = not provider_error and result.get("isSuccess") is True
             except Exception:
                 success = False
-            text = (b"Google sign-in returned successfully. You can return to the test app and check status.\n"
-                    if success else b"Google sign-in did not complete. Return to the test app and start a new sign-in attempt.\n")
+            if success:
+                text = b"Google sign-in returned successfully. You can return to the test app and choose Check sign-in result.\n"
+            elif provider_error:
+                text = b"Google sign-in did not complete. Return to the test app to sign in again.\n"
+            else:
+                text = (b"Google sign-in could not be confirmed. Return to the original test app tab and choose "
+                        b"Check sign-in result before starting a new sign-in.\n")
             self.send_body(200 if success else 400, text, "text/plain; charset=utf-8")
 
         def read_query(self, action, payload):
@@ -383,10 +399,11 @@ def make_server(client, port=8765):
             return self.send_body(200, {"state": "pending", "readId": read.ticket})
 
         def do_POST(self):
+            nonlocal csrf
             expected_origin = f"http://127.0.0.1:{self.server.server_port}"
             if (not self.host_allowed() or not self.has_cookie()
                     or self.headers.get_all("Origin") != [expected_origin]
-                    or not secrets.compare_digest(self.headers.get("X-Drive-CSRF", ""), csrf)):
+                    or not self.current_session()):
                 return self.reject()
             if self.path != "/action":
                 return self.reject(404, "diagnostic_route_not_found")
@@ -408,8 +425,12 @@ def make_server(client, port=8765):
                         or not isinstance(request.get("action"), str) or request["action"] not in ACTIONS):
                     return self.reject(400, "diagnostic_action_not_allowed")
                 payload = request.get("payload", {})
+                # Sign-out can complete while this request is reading its body.
+                # Recheck under the dispatch slot before touching any state.
                 if request["action"] in _READ_QUERY:
                     with self.server.dispatch(request["action"]) as slot:
+                        if not self.current_session():
+                            return self.reject()
                         if not slot:
                             return self.reject(409, "diagnostic_request_busy")
                         return self.read_query(request["action"], payload)
@@ -438,7 +459,12 @@ def make_server(client, port=8765):
                         return self.reject(400, "delete_purpose_required")
                     if not isinstance(payload.get("idempotencyKey"), str) or not payload["idempotencyKey"]:
                         return self.reject(400, "delete_idempotency_key_required")
+                if "pageReceipt" in payload and (action != "browse" or not payload.get("continuationToken")
+                                                 or not re.fullmatch(r"[a-f0-9]{32}", payload["pageReceipt"])):
+                    return self.reject(400)
                 if action == "browse":
+                    if payload.get("explicitRetry") and "pageReceipt" not in payload:
+                        return self.reject(400)
                     location_kind = payload.get("locationKind")
                     if location_kind is not None and location_kind not in {
                         "my_drive_root", "shared_with_me", "shared_drives", "shared_drive", "folder"
@@ -446,8 +472,11 @@ def make_server(client, port=8765):
                         return self.reject(400, "browse_location_invalid")
             except (ValueError, TimeoutError):
                 return self.reject(400)
+            new_csrf = None
             try:
                 with self.server.dispatch(action) as slot:
+                    if not self.current_session():
+                        return self.reject()
                     if not slot:
                         return self.reject(409, "diagnostic_request_busy")
                     if slot == "cancel":
@@ -460,7 +489,10 @@ def make_server(client, port=8765):
                         if action == "clearLocalSession":
                             # can_dispatch has joined the worker and retired its one-shot result.
                             # This local action must never resolve an Engine operation.
+                            replacement = secrets.token_urlsafe(32)
                             client.clear_local_session()
+                            with self.server._gate:
+                                csrf = new_csrf = replacement
                             result = {"action": action, "isSuccess": True, "reasonCodes": []}
                         else:
                             result = client.execute(action, payload)
@@ -474,7 +506,7 @@ def make_server(client, port=8765):
                 result = {"isSuccess": False, "reasonCodes": [reason]}
             except Exception:
                 result = {"isSuccess": False, "reasonCodes": ["diagnostic_request_failed"]}
-            self.send_body(200, result)
+            self.send_body(200, result, new_csrf=new_csrf)
 
     return _LoopbackServer(("127.0.0.1", port), Handler, client)
 
