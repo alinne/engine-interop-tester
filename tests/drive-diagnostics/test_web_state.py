@@ -431,6 +431,7 @@ function checkReset(boundary) {
     def test_folder_navigation(self):
         self._run_browse_scenarios(("nav-my-drive", "nav-shared-with-me", "nav-shared-drives",
                                     "nav-graph", "nav-retry", "nav-denied", "nav-reset", "nav-late",
+                                    "nav-unreachable", "nav-timeout", "nav-mixed", "nav-provider",
                                     "nav-depth", "nav-shortcut", "nav-root"))
 
     def _run_browse_scenarios(self, scenarios):
@@ -475,9 +476,10 @@ async function click(id, reply) {
   element(id).click();
   await new Promise(resolve => setImmediate(resolve));
 }
-function checkStopped(reason) {
+function checkStopped(reasonOrReply) {
   assert.equal(element('status').dataset.failed, 'true');
-  assert.deepEqual(result(), {isSuccess: false, reasonCodes: [reason]});
+  assert.deepEqual(result(), typeof reasonOrReply === 'string'
+    ? {isSuccess: false, reasonCodes: [reasonOrReply]} : reasonOrReply);
   assert.equal(element('next-page').hidden, true);
   assert.equal(element('pagination').hidden, true);
   assert.equal(element('folder').children.length, 1);
@@ -596,18 +598,27 @@ async function navigation(scenario) {
     assert.equal(element('folder').children.length, 1);
     return;
   }
-  if (scenario === 'nav-denied') {
-    await click('folder-back', {isSuccess:false, reasonCodes:['cloud_external_media_access_denied']});
-    checkStopped('cloud_external_media_access_denied');
+  if (['nav-denied', 'nav-mixed', 'nav-provider'].includes(scenario)) {
+    const refusal = {isSuccess:false, reasonCodes:['cloud_external_media_access_denied']};
+    if (scenario === 'nav-mixed') refusal.reasonCodes.push('diagnostic_transport_failed');
+    if (scenario === 'nav-provider') Object.assign(refusal, {action:'browse', reasonCodes:['engine_unreachable']});
+    await click('folder-back', refusal);
+    checkStopped(refusal);
+    await checkCannotContinue();
     assert.equal(path(), '');
     assert.equal(back.hidden, true);
     return;
   }
-  if (scenario === 'nav-retry') {
-    await click('folder-back', new Error('offline'));
-    checkStopped('diagnostic_transport_failed');
+  if (['nav-retry', 'nav-unreachable', 'nav-timeout'].includes(scenario)) {
+    const reason = scenario === 'nav-retry' ? 'diagnostic_transport_failed'
+      : scenario === 'nav-unreachable' ? 'engine_unreachable' : 'engine_request_timeout';
+    await click('folder-back', scenario === 'nav-retry' ? new Error('offline')
+      : {isSuccess:false, reasonCodes:[reason]});
+    checkStopped(reason);
+    await checkCannotContinue();
     assert.deepEqual(requests.at(-1), parent);
     assert.equal(back.hidden, false);
+    assert.match(element('status').textContent, /Back one level/i);
     assert.equal(path(), '');
   } else if (scenario !== 'nav-graph') {
     choose({collectionRef:'unopened'});

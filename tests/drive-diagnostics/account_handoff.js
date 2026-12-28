@@ -1,6 +1,6 @@
 "use strict";
 // Both views run the shipped app.js. Only the DOM, cross-tab delivery and
-// the timing of two already-received HTTP replies are controlled here.
+// the timing and loss of already-received HTTP replies are controlled here.
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const fs = require("node:fs");
@@ -17,7 +17,7 @@ function latch() {
 const partial = latch(), received = latch(), deliver = latch(), checking = latch(), confirm = latch();
 const stale = latch(), releaseStale = latch();
 const channels = [];
-let holdCheck = false, earlierPending = false;
+let holdCheck = false, earlierPending = false, droppedResetCheck = false;
 const resets = [];
 class Channel {
   constructor(name) {
@@ -68,8 +68,15 @@ async function tab(source, cookie, first) {
         headers:{...init.headers, Cookie:cookie, Origin:origin}});
       const body = await response.json();
       if (action === "clearLocalSession") resets.push([response.status, body.reasonCodes]);
+      const committed = action === "clearLocalSession" && response.ok;
+      if (committed && (mode === "lost-reply" || mode === "lost-both")) throw new Error("lost reset response");
+      if (!first && path === "/session" && mode === "lost-both" && resets.length === 2 && !droppedResetCheck) {
+        droppedResetCheck = true;
+        throw new Error("lost reset check");
+      }
       if (first && action === "verifiedReadProgress" && body.bytesRead > 0) partial.signal();
       return {ok:response.ok, status:response.status, headers:response.headers, async json() {
+        if (committed && mode === "lost-body") throw new SyntaxError("missing reset body");
         if (earlier) {
           earlierPending = true;
           stale.signal();
@@ -101,7 +108,8 @@ async function main() {
   const cookie = home.headers.get("set-cookie").split(";")[0];
   await home.text();
   const source = await (await fetch(origin + "/app.js", {headers:{Cookie:cookie}, redirect:"error"})).text();
-  const a = await tab(source, cookie, true), b = await tab(source, cookie, false);
+  const a = await tab(source, cookie, true);
+  let b = await tab(source, cookie, false);
   const initial = a.get("csrf");
   assert.ok(initial && initial === b.get("csrf"));
   a.el("connection").value = "conn-1";
@@ -122,6 +130,16 @@ async function main() {
   holdCheck = true;
   await b.ui.clearLocalSession();
   assert.deepEqual(resets[1], [200, []]);
+  if (mode === "lost-body" || mode === "lost-reply" || mode === "lost-both") {
+    assert.equal(droppedResetCheck, mode === "lost-both");
+    assert.match(b.el("status").textContent, /reload/i);
+    assert.doesNotMatch(b.el("status").textContent, /signed out|retry sign-out/i);
+    assert.ok(b.controls.every(control => control.disabled));
+    assert.ok(b.get("sessionExpired && !csrf && !selected && !retainedArtifact"));
+    await b.ui.clearLocalSession();
+    assert.equal(resets.length, 2, "no stale sign-out replay");
+    b = await tab(source, cookie, false);
+  }
   assert.ok(b.get("csrf") && b.get("csrf") !== initial);
   if (mode === "focus") a.events.focus();
   if (mode === "restore") a.events.pageshow({persisted:true});

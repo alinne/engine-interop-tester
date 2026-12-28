@@ -566,10 +566,13 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
     }
     if (success) {
       recordFolder(graphBrowse ? browseContext : payload);
-    } else if (payload === folderTrail.at(-2)?.location
-        && data.reasonCodes?.includes("diagnostic_transport_failed")) {
-      // Back changes the intended location. Retain the parent for a fresh retry.
+    } else if (!graphBrowse && payload === folderTrail.at(-2)?.location
+        && data.action === undefined && Array.isArray(data.reasonCodes) && data.reasonCodes.length === 1
+        && ["diagnostic_transport_failed", "engine_unreachable", "engine_request_timeout"].includes(data.reasonCodes[0])) {
+      // Only a local transport failure lacks an action. A provider refusal
+      // cannot authorize a retry by including a transport-looking reason.
       showFolderPath("");
+      byId("status").textContent = "Couldn’t reach the folder. Choose Back one level to try again.";
     } else if (!retryToken) {
       // A retryable continuation still belongs to the displayed folder.
       clearFolderTrail();
@@ -992,7 +995,7 @@ function clearSessionDisplay() {
   clearResult();
 }
 
-function expireSession() {
+function expireSession(message = "The tester session changed. Reload this tab before continuing.") {
   if (sessionExpired) return;
   sessionExpired = localResetPending = true;
   csrf = "";
@@ -1002,18 +1005,18 @@ function expireSession() {
   if (pendingGraphSubmission) pendingGraphSubmission.invalidated = true;
   clearSessionDisplay();
   document.querySelectorAll("button, select").forEach(control => control.disabled = true);
-  signInMessage("The tester session changed. Reload this tab before continuing.", true);
+  signInMessage(message, true);
 }
 
 // A hint carries no account data or credentials. Only the loopback bridge
 // knows the current session. Never adopt another tab's session in this view.
-async function checkTabSession() {
+async function checkTabSession({duringReset = false} = {}) {
   const original = csrf;
-  if (!original || localResetPending) return;
+  if (!original || localResetPending !== duringReset) return;
   try {
     const response = await fetch("/session", {credentials:"same-origin", signal:AbortSignal.timeout(5000)});
     const session = response.ok ? await response.json() : null;
-    if (csrf !== original || localResetPending) return;
+    if (csrf !== original || localResetPending !== duringReset) return;
     if (response.status === 403) return expireSession();
     if (typeof session?.csrf !== "string" || !session.csrf) return;
     if (session.csrf !== original) return expireSession();
@@ -1069,9 +1072,13 @@ async function clearLocalSession() {
     localResetPending = false;
     signInMessage("Signed out of the tester. Sign in with Google or refresh saved connections.");
   } catch (_) {
-    // Losing the acknowledgement must not restore the old view or permit a new
-    // account to inherit it. Retrying this local reset has no provider effect.
-    if (!sessionExpired) signInMessage("This tab is clear. Sign-out wasn’t confirmed. Finish any active operation and retry sign-out.", true);
+    // The bridge may already have rotated the session before the reply was
+    // lost. Only offer a retry for the same session, never adopt a replacement.
+    if (sessionExpired) return;
+    if (!await checkTabSession({duringReset: true})) {
+      return expireSession("Couldn’t confirm sign-out. Reload this tab before continuing.");
+    }
+    signInMessage("This tab is clear. Sign-out wasn’t confirmed. Finish any active operation and retry sign-out.", true);
   } finally {
     // Even a lost acknowledgement may have cleared the shared bindings.
     try { sessionChannel?.postMessage("signed-out"); } catch (_) { /* Check on focus. */ }

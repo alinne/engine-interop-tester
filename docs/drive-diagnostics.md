@@ -53,7 +53,9 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    for a reload. When sign-out is refused during an active read, finish or cancel that
    read and retry sign-out. A suspended or offline tab may still
    show earlier results until it reconnects and checks. Close those tabs before sharing
-   the screen. If confirmation is lost, retry sign-out or reload when prompted.
+   the screen. If confirmation is lost, the tab checks whether the original session
+   is still active. Retry sign-out only when offered. If the session changed or the
+   check failed, reload the tab before signing in again.
    Google stays signed in. Engine keeps its credentials, saved connections, retained files
    and running jobs. Use **Sign in with Google** to choose the next account, then check the
    result and browse again. **Revoke selected connection** remains a separate provider action.
@@ -91,7 +93,8 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    graph first. The tab remembers up to 128 locations and shows an ellipsis when
    earlier entries fall off. **Browse selected view** returns to the root. Changing
    accounts or views clears the path, as does a refusal from Engine. If a network
-   interruption prevents the return, choose **Back one level** again to retry.
+   interruption between the browser, bridge or Engine prevents the return, choose
+   **Back one level** again to request a fresh listing. No files stay selected.
    If the next page fails to load over the network, the folder path stays visible.
    Choose **Load next page** once to retry the interrupted page. The local bridge binds the
    retry to the last direct browse request and asks Engine to check access and read the page

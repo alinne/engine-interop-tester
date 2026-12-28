@@ -52,6 +52,15 @@ class AccountHandoffTests(unittest.TestCase):
     def test_lost_signout_check_withholds_inflight_success(self):
         self._switch("unavailable")
 
+    def test_missing_signout_body_after_rotation_requires_reload(self):
+        self._switch("lost-body")
+
+    def test_missing_signout_reply_after_rotation_requires_reload(self):
+        self._switch("lost-reply")
+
+    def test_missing_signout_reply_and_revalidation_require_reload(self):
+        self._switch("lost-both")
+
     def test_focus_check_precedes_render_without_broadcast(self):
         self._switch("focus")
 
