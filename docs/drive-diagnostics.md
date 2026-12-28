@@ -231,12 +231,16 @@ these checks. After an account reset, start a fresh acquisition.
 If **Inspect**, **Verify**, **Verified read** or **Materialize** fails for a
 retained source, the tester blocks ISO catalog and frame requests for that
 source. This includes a cancelled read, a copy failure that reaches the
-tester while a read is finishing, and a denied or mismatched inspection
-during an ISO check. A late failure from a superseded receipt cannot block
+tester while a read is finishing, and a denied, mismatched or interrupted
+source inspection before, between or after ISO requests. A late failure from a superseded receipt cannot block
 its replacement. Select the retained item in the original
 connection and run **Verified read** again. Entering its ID by hand, repeating
 the publication or checking metadata alone cannot restore access. If the
 revision or bytes have changed, acquire the new version under a fresh ID.
+
+Verified reads, ISO catalogs and frame checks require a complete response.
+The tester rejects a `Content-Range` header even when the status is 200
+and the body otherwise matches the expected length and digest.
 
 The tester uses the selected Drive file's name and MIME type to guide the ISO
 controls. For a graph it remembers the hint for the submitted connection,

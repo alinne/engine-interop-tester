@@ -1852,15 +1852,21 @@ class DriveClient:
         def unchanged() -> bool:
             if not self._iso_source_current() or inspect["method"] != "GET":
                 return False
-            raw = self._request("GET", self._path(inspect["path"], "inspect", route),
-                                query={"purpose": "drive-diagnostics.inspect"}, body=None, read_control=control)
-            if raw.get("httpStatus") == 200:
-                item = self._normalize_published_shape("inspect", raw, request=route, tenant_id=self.config.tenant_id)
-                if item.get("isSuccess") is True and source.matches(item):
-                    return self._iso_source_current()
-            with self._read_lock:
-                self._require_source_recheck(artifact, source, epoch)
-            return False
+            matched = False
+            try:
+                raw = self._request("GET", self._path(inspect["path"], "inspect", route),
+                                    query={"purpose": "drive-diagnostics.inspect"}, body=None, read_control=control)
+                if raw.get("httpStatus") == 200:
+                    item = self._normalize_published_shape("inspect", raw, request=route,
+                                                           tenant_id=self.config.tenant_id)
+                    matched = item.get("isSuccess") is True and source.matches(item)
+                return matched and self._iso_source_current()
+            finally:
+                # An interrupted inspection leaves the source unconfirmed.
+                # Preserve the transport error and invalidate only this receipt.
+                if not matched:
+                    with self._read_lock:
+                        self._require_source_recheck(artifact, source, epoch)
 
         if action == "dicomFrame":
             check = FrameCheck(self.config.tenant_id, artifact, source.revision, source.digest)
@@ -1925,6 +1931,7 @@ class DriveClient:
         length = response.getheader("Content-Length")
         if (response.status != 200 or response.getheader("Content-Type", "").lower() != media_type
                 or response.getheader("Cache-Control", "").lower().strip() != "no-store"
+                or response.getheader("Content-Range") is not None
                 or response.getheader("Transfer-Encoding") is not None
                 or response.getheader("Content-Encoding") is not None
                 or not length or not re.fullmatch(r"[1-9][0-9]{0,7}", length) or int(length) > limit):
@@ -2292,6 +2299,7 @@ class DriveClient:
                                 response: Any, control: VerifiedReadControl | None = None) -> dict[str, Any]:
         content_type = response.getheader("Content-Type", "").split(";", 1)[0]
         if (response.status != 200 or content_type != "application/octet-stream"
+                or response.getheader("Content-Range") is not None
                 or response.getheader("Transfer-Encoding") is not None
                 or response.getheader("Content-Encoding") is not None):
             return {"isSuccess": False, "reasonCodes": ["engine_verified_read_refused"]}

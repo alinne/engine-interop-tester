@@ -201,6 +201,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif mode == "identity-oversized":
                 data += b" " * 1048576
         elif self.command == "GET" and path == route("inspect"):
+            if ((mode == "drop-before" and srv.calls.count(path) == 1)
+                    or (mode == "drop-after" and srv.calls.count(path) == 2)):
+                self.close_connection = True
+                return
             if srv.calls.count(path) == 2:
                 if mode == "changed":
                     doc["revision"] += 1
@@ -242,6 +246,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Encoding", "gzip")
         if read and mode == "ambiguous":
             self.send_header("Transfer-Encoding", "chunked")
+        if (read or catalog) and mode == "range":
+            # The bytes and digest still match. A response marked as one
+            # fragment of a larger representation cannot prove a full read.
+            self.send_header("Content-Range", f"bytes 0-{len(data) - 1}/{len(data) + 1}")
         self.end_headers()
         if mode == "identity-slow" and path == route("whoAmI"):
             self.wfile.write(data[:3])
@@ -329,6 +337,43 @@ class DriveReadTransport(unittest.TestCase):
     def test_keep_alive(self):
         self.acquire()
         self.assertTrue(self.attempt("keep-alive")["isSuccess"])
+
+    def test_success_status_with_range_cannot_prove_complete_bytes_or_catalog(self):
+        with mock.patch.dict(sys.modules):
+            load("catalog_cli", MODULE.with_name("catalog_cli.py"))
+            for action, expected in (("verifiedRead", ("inspect", "verifiedRead")),
+                                     ("dicomCatalog", ("whoAmI", "inspect", "dicomCatalog"))):
+                with self.subTest(action=action):
+                    self.client = self.make_client(self.pin)
+                    self.acquire()
+                    self.srv.mode = "range"
+                    self.assert_refused(self.client.execute(action, self.target))
+                    self.assertEqual([route(name) for name in expected], self.srv.calls)
+                    self.assertIsNone(self.client._active_read)
+
+    def test_lost_catalog_inspection_requires_a_bound_reread_before_another_iso_action(self):
+        with mock.patch.dict(sys.modules):
+            load("catalog_cli", MODULE.with_name("catalog_cli.py"))
+            load("frame_check", MODULE.with_name("frame_check.py"))
+            for mode, expected in (("drop-before", ("whoAmI", "inspect")),
+                                   ("drop-after", ("whoAmI", "inspect", "dicomCatalog", "inspect"))):
+                with self.subTest(mode=mode):
+                    self.client = self.make_client(self.pin)
+                    self.acquire()
+                    self.srv.mode = mode
+                    failed = self.client.execute("dicomCatalog", self.target)
+                    self.assert_refused(failed)
+                    self.assertEqual(["catalog_transport_failed"], failed["reasonCodes"])
+                    self.assertEqual([route(name) for name in expected], self.srv.calls)
+                    self.assertIsNone(self.client._active_read)
+                    self.srv.mode = "normal"
+                    self.srv.calls.clear()
+                    for action in ("dicomCatalog", "dicomFrame"):
+                        blocked = self.client.execute(action, self.target)
+                        self.assertEqual(["catalog_publication_required"], blocked["reasonCodes"])
+                        self.assertEqual([], self.srv.calls)
+                    self.assertTrue(self.attempt("normal")["isSuccess"])
+                    self.assertTrue(self.client.execute("dicomCatalog", self.target)["isSuccess"])
 
     def test_bad_pin_never_sends_request(self):
         bad = self.make_client("0" * 64)

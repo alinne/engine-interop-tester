@@ -75,6 +75,8 @@ class FrameCheckTests(unittest.TestCase):
             self.calls.append(method)
             if method == "POST":
                 return real(method, path, **kwargs)
+            if callable(inspect):
+                return inspect(len(self.calls))
             return (inspect or {}).get(len(self.calls), self.fixture._inspection())
 
         def response():
@@ -407,6 +409,34 @@ class FrameCheckTests(unittest.TestCase):
                         {"Content-Length": str(12*1024*1024+1)}):
             with self.subTest(headers=headers):
                 self.refused(headers=headers)
+
+    def test_partial_representation_cannot_prove_frame_delivery(self):
+        self.assertEqual(["frame_read_refused"], self.refused(headers={"Content-Range": "bytes 0-99/200"}))
+        self.assertEqual(["GET", "POST", "GET", "POST"], self.calls)
+
+    def test_interrupted_frame_inspection_blocks_only_the_original_receipt(self):
+        f = self.fixture
+        for index in (1, 3, 5):
+            for replaced in (False, True):
+                with self.subTest(index=index, replaced=replaced):
+                    self.client = f._catalog_client()
+                    self.assertTrue(f._publish_source(self.client)["isSuccess"])
+
+                    def inspect(at):
+                        if at != index:
+                            return f._inspection()
+                        if replaced:
+                            source = self.client._source_receipts["artifact-1"]
+                            self.client._source_receipts["artifact-1"] = replace(source)
+                        raise module.DriveClientError("engine_unreachable")
+
+                    self.assertEqual(["frame_transport_failed"], self.refused(inspect=inspect))
+                    self.assertEqual(index // 2, len(self.posts))
+                    if not replaced:
+                        self.assertEqual(["catalog_publication_required"], self.refused())
+                        self.assertEqual([], self.calls)
+                        self.assertTrue(f._read_source(self.client, f._inspection())[0]["isSuccess"])
+                    self.assertTrue(self.check()["isSuccess"])
 
     def test_recheck_between_posts_and_before_return(self):
         for index in (1, 3, 5):
