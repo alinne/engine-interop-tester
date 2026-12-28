@@ -1,4 +1,5 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
 import threading
@@ -49,6 +50,84 @@ class ServerTests(unittest.TestCase):
         if csrf:
             headers["X-Drive-CSRF"] = csrf
         return self.opener.open(Request(self.url + "/action", data=json.dumps(payload).encode(), headers=headers))
+
+    def test_signout_rotates_only_after_confirmed_local_clear(self):
+        previous = self.bootstrap()
+        self.client.clear_local_session = mock.Mock(side_effect=[ValueError("busy"), None])
+        with self.post({"action": "clearLocalSession"}, csrf=previous) as response:
+            self.assertFalse(json.load(response)["isSuccess"])
+            self.assertIsNone(response.headers.get("X-Drive-CSRF"))
+        with self.post({"action": "clearLocalSession"}, csrf=previous) as response:
+            self.assertTrue(json.load(response)["isSuccess"])
+            fresh = response.headers.get("X-Drive-CSRF")
+            self.assertTrue(fresh and fresh != previous)
+            self.assertIn("no-store", response.headers["Cache-Control"])
+        with self.opener.open(self.url + "/session") as response:
+            self.assertTrue(fresh == json.load(response)["csrf"])
+        for action in ("connections", "verifiedReadCancel", "clearLocalSession"):
+            with self.assertRaises(HTTPError) as stale:
+                self.post({"action": action}, csrf=previous)
+            self.assertEqual(stale.exception.code, 403)
+            stale.exception.close()
+        self.assertEqual(self.client.clear_local_session.call_count, 2)
+        self.assertEqual(self.client.calls, [])
+        with self.post({"action": "connections"}, csrf=fresh) as response:
+            self.assertTrue(json.load(response)["isSuccess"])
+            self.assertIsNone(response.headers.get("X-Drive-CSRF"))
+
+    def test_callback_reaching_the_bridge_after_signout_never_reaches_engine(self):
+        token = self.bootstrap()
+        client = DriveClient(Config("http://127.0.0.1:8765", "token", "product", "env",
+                                    "tenant", "workspace", "consumer", user_id="user"))
+        self.client.complete_callback = client.complete_callback
+        self.client.clear_local_session = client.clear_local_session
+        pending = {"httpStatus": 200, "isSuccess": True, "providerId": "google-drive",
+                   "state": "before", "status": "pending",
+                   "authorizationUrl": "https://accounts.google.com/o/oauth2/v2/auth?client_id=test&state=before"}
+        with mock.patch.object(client, "_request", return_value=pending) as engine:
+            self.assertTrue(client.execute("start")["isSuccess"])
+            with self.post({"action": "clearLocalSession"}, csrf=token) as response:
+                self.assertTrue(json.load(response)["isSuccess"])
+            with self.assertRaises(HTTPError) as rejected:
+                self.opener.open(self.url + "/oauth/callback/google-drive?state=before&code=synthetic")
+            with rejected.exception as response:
+                self.assertEqual(400, response.code)
+                self.assertNotIn(b"synthetic", response.read())
+            self.assertEqual(engine.call_count, 1)
+
+    def test_signout_invalidates_prechecked_requests_before_dispatch(self):
+        self.client.clear_local_session = mock.Mock()
+        dispatch = self.server.dispatch
+        for action in ("connections", "verifiedReadProgress"):
+            with self.subTest(action=action):
+                token = self.bootstrap()
+                entered, resume = threading.Event(), threading.Event()
+
+                def delayed(name):
+                    if name == action:
+                        entered.set()
+                        if not resume.wait(4):
+                            raise TimeoutError()
+                    return dispatch(name)
+
+                def old_post():
+                    try:
+                        with self.post({"action": action, "payload": {}}, csrf=token) as response:
+                            return response.status
+                    except HTTPError as error:
+                        error.close()
+                        return error.code
+
+                with mock.patch.object(self.server, "dispatch", side_effect=delayed), ThreadPoolExecutor(1) as pool:
+                    waiting = pool.submit(old_post)
+                    try:
+                        self.assertTrue(entered.wait(2))
+                        with self.post({"action": "clearLocalSession"}, csrf=token) as response:
+                            self.assertTrue(json.load(response)["isSuccess"])
+                    finally:
+                        resume.set()
+                    self.assertEqual(waiting.result(timeout=3), 403)
+        self.assertEqual(self.client.calls, [])
 
     def test_page_retry_invalid_shape_is_refused_before_dispatch(self):
         csrf = self.bootstrap()

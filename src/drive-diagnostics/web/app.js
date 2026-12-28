@@ -19,6 +19,7 @@ let pendingActions = 0;
 let cleanupPending = false;
 let checkStoppedRead = null;
 let localResetPending = false;
+let sessionExpired = false;
 let folderRecords = new Map();
 // Browser history records the route taken, including shortcuts. Never infer
 // parents from provider paths or keep page contents, tickets or cursors here.
@@ -726,6 +727,7 @@ const readProgress = byId("read-progress");
 readCancel.hidden = true;
 let stopRead = null;
 function requireCleanup() {
+  if (sessionExpired) return;
   // Drop all ticket and payload references. A different selection may
   // observe only whether the local worker has actually finished.
   checkStoppedRead = null;
@@ -743,9 +745,7 @@ async function checkCleanup() {
   if (readCancel.disabled) return;
   readCancel.disabled = true;
   try {
-    const response = await fetch("/session", {credentials:"same-origin", signal:AbortSignal.timeout(5000)});
-    if (!response.ok) return;
-    const state = await response.json();
+    const state = await checkTabSession();
     if (!csrf || state?.csrf !== csrf || state.readBusy !== false) return;
     cleanupPending = false;
     readProgress.textContent = "";
@@ -756,18 +756,29 @@ async function checkCleanup() {
   } catch (_) {
     // A lost status reply says nothing about the original read.
   } finally {
-    readCancel.disabled = false;
+    readCancel.disabled = sessionExpired;
   }
 }
 readCancel.addEventListener("click", () => cleanupPending ? checkCleanup() : stopRead ? stopRead() : checkStoppedRead?.resume());
 
-async function readAction(action, payload) {
+async function postAction(action, payload, signal) {
+  if (sessionExpired) throw new Error("diagnostic_session_expired");
+  const original = csrf;
   const response = await fetch("/action", {
-    method: "POST", credentials: "same-origin", signal: AbortSignal.timeout(5000),
-    headers: {"Content-Type": "application/json", "X-Drive-CSRF": csrf},
+    method: "POST", credentials: "same-origin", signal,
+    headers: {"Content-Type": "application/json", "X-Drive-CSRF": original},
     body: JSON.stringify({action, payload})
   });
+  if (original !== csrf) throw new Error("diagnostic_session_expired");
+  if (response.status === 403) expireSession();
+  if (sessionExpired) throw new Error("diagnostic_session_expired");
+  return response;
+}
+
+async function readAction(action, payload) {
+  const response = await postAction(action, payload, AbortSignal.timeout(5000));
   const value = await response.json();
+  if (sessionExpired) throw new Error("diagnostic_session_expired");
   if (action === "verifiedReadProgress" && response.status === 404 &&
       value?.reasonCodes?.[0] === "verified_read_unknown") return {state:"unknown"};
   if (!response.ok) throw new Error("read_control_unavailable");
@@ -902,6 +913,7 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
         }
         value = await readAction("verifiedReadProgress", ticket);
       } catch (error) {
+        if (sessionExpired) return uncertain();
         if (error?.name === "SyntaxError") throw error;
         if (!observeOnly && !acquiring) cancel();
         if (++lost >= 3) return uncertain();
@@ -958,6 +970,56 @@ async function readWithProgress(action, payload, isCurrent, recovery) {
   }
 }
 
+function clearSessionDisplay() {
+  signInAttempt = null;
+  hideConsent();
+  clearConnectionState();
+  setGraphCancelStatus("");
+  readProgress.textContent = "";
+  clearResult();
+}
+
+function expireSession() {
+  if (sessionExpired) return;
+  sessionExpired = localResetPending = true;
+  csrf = "";
+  checkStoppedRead = stopRead = null;
+  cleanupPending = false;
+  readCancel.hidden = true;
+  if (pendingGraphSubmission) pendingGraphSubmission.invalidated = true;
+  clearSessionDisplay();
+  document.querySelectorAll("button, select").forEach(control => control.disabled = true);
+  signInMessage("The tester session changed. Reload this tab before continuing.", true);
+}
+
+// A hint carries no account data or credentials. Only the loopback bridge
+// knows the current session. Never adopt another tab's session in this view.
+async function checkTabSession() {
+  const original = csrf;
+  if (!original || localResetPending) return;
+  try {
+    const response = await fetch("/session", {credentials:"same-origin", signal:AbortSignal.timeout(5000)});
+    const session = response.ok ? await response.json() : null;
+    if (csrf !== original || localResetPending) return;
+    if (response.status === 403) return expireSession();
+    if (typeof session?.csrf !== "string" || !session.csrf) return;
+    if (session.csrf !== original) return expireSession();
+    return session;
+  } catch (_) {
+    // Losing a focus check cannot settle an in-flight operation. Each POST
+    // must still pass the server's session check at dispatch.
+  }
+}
+let sessionChannel;
+try {
+  sessionChannel = new BroadcastChannel("drive-tester-session");
+  sessionChannel.onmessage = event => {
+    if (event.data === "signed-out") checkTabSession();
+  };
+} catch (_) { /* Storage-restricted tabs still check on focus and restore. */ }
+globalThis.addEventListener?.("focus", checkTabSession);
+globalThis.addEventListener?.("pageshow", event => { if (event.persisted) checkTabSession(); });
+
 async function clearLocalSession() {
   if (!csrf || pendingActions || cleanupPending || pendingGraphSubmission) return;
   if (checkStoppedRead) {
@@ -969,26 +1031,28 @@ async function clearLocalSession() {
   pendingActions++;
   localResetPending = true;
   controls.forEach(control => control.disabled = true);
-  signInAttempt = null;
-  hideConsent();
-  clearConnectionState();
-  readProgress.textContent = "";
-  clearResult();
+  clearSessionDisplay();
   signInMessage("Clearing the tester session…");
   try {
-    const reply = await readAction("clearLocalSession", {});
-    if (reply?.action !== "clearLocalSession" || reply.isSuccess !== true ||
+    const response = await postAction("clearLocalSession", {}, AbortSignal.timeout(5000));
+    const reply = await response.json();
+    if (!response.ok || reply?.action !== "clearLocalSession" || reply.isSuccess !== true ||
         !Array.isArray(reply.reasonCodes) || reply.reasonCodes.length) throw new Error();
+    const fresh = response.headers?.get("X-Drive-CSRF");
+    if (!fresh || fresh === csrf) return expireSession();
+    csrf = fresh;
     localResetPending = false;
     signInMessage("Signed out of the tester. Sign in with Google or refresh saved connections.");
   } catch (_) {
     // Losing the acknowledgement must not restore the old view or permit a new
     // account to inherit it. Retrying this local reset has no provider effect.
-    signInMessage("This tab is clear. Sign-out wasn’t confirmed. Finish any active operation and retry sign-out.", true);
+    if (!sessionExpired) signInMessage("This tab is clear. Sign-out wasn’t confirmed. Finish any active operation and retry sign-out.", true);
   } finally {
+    // Even a lost acknowledgement may have cleared the shared bindings.
+    try { sessionChannel?.postMessage("signed-out"); } catch (_) { /* Check on focus. */ }
     pendingActions--;
     if (!localResetPending) controls.forEach(control => control.disabled = false);
-    button.disabled = false;
+    button.disabled = sessionExpired;
     syncCatalogButton();
     syncPendingGraphCancelButton();
   }
@@ -1060,9 +1124,7 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
       if (isTicketedRead(action)) {
         data = await readWithProgress(action, payload, isCurrent, recovery);
       } else {
-        response = await fetch("/action", {method: "POST", credentials: "same-origin",
-          headers: {"Content-Type": "application/json", "X-Drive-CSRF": csrf},
-          body: JSON.stringify({action, payload})});
+        response = await postAction(action, payload);
         data = await response.json();
       }
     } catch (error) {
@@ -1137,7 +1199,7 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
     if (activeRequest === request) activeRequest = null;
     acquisitionInputs.forEach(input => input.disabled = false);
     pendingActions--;
-    if (!pendingActions) {
+    if (!pendingActions && !localResetPending) {
       if (cleanupPending) requireCleanup();
       else buttons.forEach(button => button.disabled = false);
     }
@@ -1442,9 +1504,7 @@ byId("graph-cancel").addEventListener("click", () => {
     };
     // This request intentionally does not call run(). It cannot replace the
     // submit request, render its late response, or infer graph settlement.
-    fetch("/action", {method: "POST", credentials: "same-origin", signal: AbortSignal.timeout(5000),
-      headers: {"Content-Type": "application/json", "X-Drive-CSRF": csrf},
-      body: JSON.stringify({action: "graphCancel", payload})})
+    postAction("graphCancel", payload, AbortSignal.timeout(5000))
       .then(async response => {
         const data = await response.json();
         if (!response.ok || typeof data?.isSuccess !== "boolean") throw new Error("diagnostic_response_invalid");
@@ -1476,11 +1536,18 @@ byId("graph-cancel").addEventListener("click", () => {
   }
   run("graphCancel", {...recovery.payload, idempotencyKey});
 });
-fetch("/session", {credentials: "same-origin"}).then(response => {
+// A click before the initial session arrives would send an empty token and
+// look like an expired tab. Keep the form inert until it has a session.
+fetch("/session", {credentials: "same-origin", signal: globalThis.AbortSignal?.timeout?.(5000)}).then(response => {
   if (!response.ok) throw new Error();
   return response.json();
 }).then(session => {
+  if (sessionExpired || typeof session?.csrf !== "string" || !session.csrf) throw new Error();
   csrf = session.csrf;
   byId("clear-local-session").disabled = !csrf || !!pendingActions;
   if (session.readBusy === true) requireCleanup();
-}).catch(() => render("session", {isSuccess: false, reasonCodes: ["diagnostic_session_unavailable"]}));
+  byId("session-start").hidden = true;
+  byId("tester").inert = false;
+}).catch(() => {
+  byId("session-start").textContent = "The local tester session is unavailable. Reload this tab to try again.";
+});

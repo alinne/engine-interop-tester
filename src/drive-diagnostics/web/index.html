@@ -9,7 +9,8 @@
 </script>
 </head>
 <body>
-<main>
+<p id="session-start" role="status">Connecting to the local tester…</p>
+<main id="tester" inert>
 <header>
 <span class="eyebrow">EXTERNAL CONNECTIONS / ENGINE INTEROP TESTER</span>
 <h1>Google Drive test bench</h1>
@@ -37,7 +38,7 @@
 <button data-action="connections">Refresh connections</button>
 <button id="clear-local-session" disabled>Sign out of tester</button>
 </div>
-<p class="hint">Clears this tab and the tester’s saved selections. Google stays signed in. Engine keeps your connections and files.</p>
+<p class="hint">Clears the tester’s saved selections. Reload other tester tabs before using them again. Google stays signed in. Engine keeps your connections and files.</p>
 <label for="connection">Engine connection</label>
 <select id="connection">
 <option value="">Load connections first</option>

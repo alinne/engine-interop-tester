@@ -41,8 +41,13 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    The tester keeps the consent URL and OAuth state out of the diagnostic panel.
    To change accounts, finish any pending read or status check and choose **Sign out of tester**.
    This clears the current tab and the loopback tester’s shared account bindings, including
-   the consent attempt and any unread result. Close other tester tabs first because they can
-   still display earlier results. If confirmation is lost, retry sign-out before continuing.
+   the consent attempt and any unread result. The bridge rejects requests from the old
+   session, including requests still arriving when sign-out finished. Only the tab that
+   received confirmation can continue without reloading. Other tabs check the session on
+   a sign-out notice, on focus and on return from browser history. They clear stale results
+   and prompt for a reload when the session changes. A suspended or offline tab may still
+   show earlier results until it reconnects and checks. Close those tabs before sharing
+   the screen. If confirmation is lost, retry sign-out or reload when prompted.
    Google stays signed in. Engine keeps its credentials, saved connections, retained files
    and running jobs. Use **Sign in with Google** to choose the next account, then check the
    result and browse again. **Revoke selected connection** remains a separate provider action.

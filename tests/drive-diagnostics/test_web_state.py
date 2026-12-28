@@ -5,6 +5,44 @@ import unittest
 
 
 class WebStateTests(unittest.TestCase):
+    def test_tester_controls_wait_for_a_valid_initial_session(self):
+        script = r"""
+const assert = require('node:assert/strict'), vm = require('node:vm'), fs = require('node:fs');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+async function check(mode) {
+  const elements = new Map();
+  function el(id) {
+    if (!elements.has(id)) elements.set(id, {value:'', dataset:{}, textContent:'', inert:true,
+      addEventListener() {}, removeAttribute() {}, replaceChildren() {}});
+    return elements.get(id);
+  }
+  let reply;
+  const context = vm.createContext({
+    document:{getElementById:el,querySelectorAll:() => []}, URL, AbortSignal,
+    Option:function(text, value) { this.text = text; this.value = value; },
+    fetch:url => {
+      assert.equal(url, '/session');
+      return new Promise(resolve => { reply = resolve; });
+    }
+  });
+  vm.runInContext(source, context);
+  assert.equal(el('tester').inert, true);
+  if (mode === 'expired') context.expireSession();
+  reply({ok:true,json:async () => ({csrf:mode === 'malformed' ? null : 'test', readBusy:false})});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(el('tester').inert, mode !== 'ready');
+  assert.equal(Boolean(vm.runInContext('csrf', context)), mode === 'ready');
+  if (mode === 'ready') assert.equal(el('session-start').hidden, true);
+  else assert.match(el('session-start').textContent, /reload/i);
+}
+(async () => { for (const mode of ['ready','malformed','expired']) await check(mode); })()
+  .catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        web = Path(__file__).parents[2] / "src/drive-diagnostics/web"
+        result = subprocess.run(["node", "-e", script, str(web / "app.js")], capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn('<main id="tester" inert>', (web / "index.html").read_text(encoding="utf-8"))
+
     def test_start_clears_previous_account_before_network_completes(self):
         script = r"""
 const assert = require('node:assert/strict');
@@ -153,14 +191,17 @@ function el(id) {
   return elements.get(id);
 }
 let settle;
+const hints = [];
 const controls = [el('clear-local-session'), el('connection'), el('revoke')];
 const ui = vm.createContext({
+  BroadcastChannel: class { postMessage(message) { hints.push(message); } },
   document: {getElementById: el, querySelectorAll: selector => selector === 'button, select' ? controls : []},
   Option: function(text, value) { this.text = text; this.value = value; },
   fetch: async (url, options) => {
     if (url === '/session') return {ok:true, json:async () => ({csrf:'test'})};
     requests.push(JSON.parse(options.body));
-    return new Promise(resolve => { settle = data => resolve({ok:true, json:async () => data}); });
+    return new Promise(resolve => { settle = (data, token) => resolve({ok:true,
+      headers:{get:key => key === 'X-Drive-CSRF' ? token : null}, json:async () => data}); });
   }, URL, AbortSignal
 });
 const evaluate = code => vm.runInContext(code, ui);
@@ -207,8 +248,10 @@ const button = el('clear-local-session');
   assert.equal(el('connection').disabled, true);
   assert.equal(el('revoke').disabled, true);
   const retry = button.click();
-  settle({isSuccess:true, action:'clearLocalSession', reasonCodes:[]});
+  settle({isSuccess:true, action:'clearLocalSession', reasonCodes:[]}, 'fresh');
   await retry;
+  assert.equal(evaluate('csrf'), 'fresh');
+  assert.ok(hints.length && hints.every(message => message === 'signed-out'));
   assert.equal(el('status').dataset.failed, 'false');
   assert.match(el('status').textContent, /signed out of the tester/i);
   assert.ok(controls.every(element => !element.disabled));
@@ -220,6 +263,97 @@ const button = el('clear-local-session');
         result = subprocess.run(["node", "-e", script, str(web / "app.js")], capture_output=True, text=True, timeout=10)
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn('id="clear-local-session"', (web / "index.html").read_text(encoding="utf-8"))
+
+    def test_other_tabs_clear_after_reset_and_cannot_restore_late_results(self):
+        script = r"""
+const assert = require('node:assert/strict'), vm = require('node:vm'), fs = require('node:fs');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const flush = () => new Promise(resolve => setImmediate(resolve));
+async function check(mode) {
+  const elements = new Map(), events = {}, sent = [];
+  let channel, token = 'old', settle;
+  function el(id) {
+    if (!elements.has(id)) elements.set(id, {
+      value:'', defaultValue:'', textContent:'', dataset:{}, children:[],
+      addEventListener(type, fn) { this[type] = fn; },
+      replaceChildren(...children) { this.children = children; this.value = ''; },
+      removeAttribute(name) { delete this[name]; }
+    });
+    return elements.get(id);
+  }
+  const controls = ['connection','clear-local-session','graph-cancel','revoke'].map(el);
+  const ui = vm.createContext({
+    document:{getElementById:el,querySelectorAll:key => key === 'button, select' ? controls : []},
+    addEventListener(type, fn) { events[type] = fn; },
+    BroadcastChannel:class { constructor() {
+      if (mode !== 'hint') throw new Error('unavailable');
+      channel = this;
+    }},
+    Option:function(text, value) { this.text = text; this.value = value; },
+    fetch:async (url, options) => {
+      if (url === '/session') return {ok:true,json:async () => ({csrf:token,readBusy:false})};
+      sent.push(options.headers['X-Drive-CSRF']);
+      return new Promise(resolve => { settle = (status, body) =>
+        resolve({ok:status === 200,status,json:async () => body}); });
+    }, URL, AbortSignal
+  });
+  const evaluate = code => vm.runInContext(code, ui);
+  evaluate(source);
+  await flush();
+  el('connection').value = 'previous';
+  el('assets').children = ['previous-file'];
+  el('consent').href = 'https://accounts.google.com/previous';
+  el('artifact-id').value = el('result').textContent = 'previous-artifact';
+  el('graph-invocation-ref').value = 'previous-graph';
+  evaluate("selected = {selectionRef:'previous-file'}; signInAttempt = 'previous-attempt';");
+  if (mode === 'hint') {
+    channel.onmessage({data:'signed-out'});
+    await flush();
+    assert.equal(el('connection').value, 'previous', 'a hint alone cannot establish a new session');
+  }
+  if (mode === 'cleanup') {
+    ui.requireCleanup();
+    token = 'other';
+    await ui.checkCleanup();
+    assert.equal(el('assets').children.length, 0);
+    assert.equal(el('cancel-read').hidden, true);
+    assert.match(el('status').textContent, /reload/i);
+    assert.ok(controls.every(el => el.disabled));
+    assert.deepEqual(sent, []);
+    return;
+  }
+  const pending = ui.run('connections');
+  token = 'other';
+  if (mode === 'reject') {
+    settle(403, {isSuccess:false,reasonCodes:['diagnostic_request_denied']});
+  } else {
+    if (mode === 'hint') channel.onmessage({data:'signed-out'});
+    else if (mode === 'focus') events.focus();
+    else events.pageshow({persisted:true});
+    await flush();
+    assert.equal(el('assets').children.length, 0);
+    settle(200, {isSuccess:true, connections:[{connectionId:'previous',displayName:'previous'}]});
+  }
+  await pending;
+  assert.equal(el('consent').href, undefined);
+  assert.equal(el('assets').children.length, 0);
+  assert.equal(el('connection').value, '');
+  assert.equal(el('graph-invocation-ref').value, '');
+  assert.equal(el('artifact-id').value, '');
+  assert.doesNotMatch(el('result').textContent, /previous/);
+  assert.match(el('status').textContent, /reload/i);
+  assert.ok(evaluate('!csrf && !selected && !signInAttempt && !activeRequest'));
+  assert.ok(controls.every(el => el.disabled));
+  await ui.run('connections');
+  await el('clear-local-session').click();
+  assert.deepEqual(sent, ['old']);
+}
+(async () => { for (const mode of ['hint','focus','restore','reject','cleanup']) await check(mode); })()
+  .catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        app = Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js"
+        result = subprocess.run(["node", "-e", script, str(app)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
 
     def test_connection_boundaries_clear_file_policy_and_action_drafts(self):
         script = r"""
@@ -1885,6 +2019,8 @@ const context = vm.createContext({
 });
 vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
 (async () => {
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(vm.runInContext('csrf', context), 'test');
   const ticket = {connectionId: 'connection-1', graphKind: 'acquire', graphScopeId: 'scope:original', graphInvocationRef: 'a'.repeat(64)};
   element('connection').value = ticket.connectionId;
   const preparedPayload = context.graphAcquirePayload();
@@ -1953,6 +2089,8 @@ const context = vm.createContext({
 });
 vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
 (async () => {
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(vm.runInContext('csrf', context), 'test');
   element('connection').value = 'connection-1';
   const payload = context.graphAcquirePayload();
   context.render('graphPrepareAcquire', {isSuccess:true, scopeId:'scope:original', invocationRef:'a'.repeat(64)}, null, payload);
@@ -2021,10 +2159,15 @@ const context=vm.createContext({document:{getElementById:element,querySelectorAl
     if(request.action==='graphCancel'){cancelSignal=options.signal;return Promise.reject(new Error('timeout'));}
     return Promise.resolve(response({isSuccess:false,reasonCodes:['unexpected_request']}));}});
 vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),context);
-(async()=>{element('connection').value='connection-1';const payload=context.graphAcquirePayload();
+(async()=>{
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(vm.runInContext('csrf', context), 'test');
+  element('connection').value='connection-1';const payload=context.graphAcquirePayload();
   context.render('graphPrepareAcquire',{isSuccess:true,scopeId:'scope:timeout',invocationRef:'b'.repeat(64)},null,payload);
   const submitPromise=listeners.get('graph-submit:click')();await Promise.resolve();element('graph-cancel-idempotency').value='cancel-timeout';listeners.get('graph-cancel:click')();
-  await Promise.resolve();await Promise.resolve();assert.equal(cancelSignal.timeoutMarker,true);assert.match(element('graph-cancel-status').textContent,/response was unavailable/);assert.equal(element('graph-cancel').disabled,true);
+  // Let the rejected cancellation reach its handler before settling submission.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(cancelSignal.timeoutMarker,true);assert.match(element('graph-cancel-status').textContent,/response was unavailable/);assert.equal(element('graph-cancel').disabled,true);
   submitResolve(response({isSuccess:true,action:'graphSubmitAcquire'}));await submitPromise;
   context.render('graphPrepareAcquire',{isSuccess:true,scopeId:'scope:next',invocationRef:'d'.repeat(64)},null,payload);
   context.syncPendingGraphCancelButton();
@@ -2395,7 +2538,7 @@ async function check() {
   assert.equal(cancel.disabled, false);
   assert.match(element('read-progress').textContent, /cleanup/i);
   for (const state of [{csrf:'test',readBusy:true}, new Error('offline'),
-                       {csrf:'other',readBusy:false}, {csrf:'test'}, {csrf:'test',readBusy:0}]) {
+                       {csrf:null,readBusy:false}, {csrf:'test'}, {csrf:'test',readBusy:0}]) {
     sessions.push(state);
     await cancel.click();
     assert.equal(element('verified-read').disabled, true);

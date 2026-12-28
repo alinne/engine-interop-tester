@@ -780,7 +780,10 @@ class DriveReadTransport(unittest.TestCase):
             finally:
                 conn.close()
         request(path="/")
-        cookie.update({"Origin": "http://" + host, "X-Drive-CSRF": request(path="/session")["csrf"]})
+        def refresh_session():
+            cookie.update({"Origin": "http://" + host, "X-Drive-CSRF": request(path="/session")["csrf"]})
+        request.refresh_session = refresh_session
+        refresh_session()
         return request, server, owner
 
     def test_server_materialization_checks_selected_source_without_opening_or_retrying(self):
@@ -1042,6 +1045,9 @@ class DriveReadTransport(unittest.TestCase):
         before = list(self.srv.calls)
         self.assertEqual(post("clearLocalSession", {}),
                          {"action": "clearLocalSession", "isSuccess": True, "reasonCodes": []})
+        post("verifiedReadProgress", ticket, status=403)
+        post("connections", {}, status=403)
+        post.refresh_session()
         post("verifiedReadProgress", ticket, status=404)
         self.assertFalse(self.client._connection_ids or self.client._selection_refs or
                          self.client._source_receipts or self.client._artifact_ids)
