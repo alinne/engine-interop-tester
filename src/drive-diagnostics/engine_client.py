@@ -998,6 +998,16 @@ class DriveClient:
                 action, raw_result, result, graph_kind=graph_kind,
                 requested_cursor=requested_cursor,
             )
+        if (action in {"browse", "graphSubmitBrowse", "assets"} and result.get("isSuccess")
+                and self._conflicting_handles(result, selected_connection, browse=action != "assets")):
+            # The page is owner-bound, but a single opaque handle cannot denote
+            # both a file and a folder. Settle the submitted job independently
+            # of whether its page can supply local navigation or acquisition.
+            if action == "graphSubmitBrowse":
+                self._remember_graph_submit(action, result)
+            self._retire_listing(selected_connection)
+            return {"action": action, "isSuccess": False, "listingRetired": True,
+                    "reasonCodes": ["browse_handle_conflict"]}
         if action in {"browse", "graphSubmitBrowse"} and chain is not None and result.get("isSuccess"):
             problem = chain.advance(result)
             if problem:
@@ -3003,6 +3013,18 @@ class DriveClient:
             if binding.get("submitted"):
                 binding["statusTerminal"] = _graph_result_terminal(result)
 
+    def _conflicting_handles(self, result: Mapping[str, Any], connection: str, *, browse: bool) -> bool:
+        """Check the same selectors we will promote, under the listing lock."""
+        folders = {row["collectionId"] for row in result.get("collections", [])
+                   if browse and _valid_browse_collection(row)}
+        if not folders.isdisjoint(self._selection_refs.get(connection, ())):
+            return True
+        for row in result.get("assets", result.get("items", [])):
+            handle = _file_selector(row, browse=browse)
+            if handle and (handle in folders or (connection, handle) in self._browse_locations):
+                return True
+        return False
+
     def _remember_collections(self, result: Mapping[str, Any], connection_id: str | None = None, *,
                               browse: bool = False) -> None:
         if connection_id is None:
@@ -3038,13 +3060,9 @@ class DriveClient:
                 ref = item.get("assetId")
                 if isinstance(ref, str):
                     refs.add(ref)
-                selection = item.get("selectionRef") or item.get("opaqueSelectionRef")
-                if isinstance(selection, str):
+                selection = _file_selector(item, browse=allow_cloud_selection_asset_id)
+                if selection:
                     selections.add(selection)
-                elif allow_cloud_selection_asset_id and isinstance(ref, str) and _valid_cloud_selection_ref(ref):
-                    # Only direct and graph browse project an Engine selection
-                    # in assetId. Legacy asset lists carry provider IDs here.
-                    selections.add(ref)
 
     def _bind_source(self, artifact_id: str, receipt: _SourceReceipt,
                      invocation: str | None = None) -> bool:
@@ -3379,6 +3397,16 @@ def _canonical_artifact_value(value: Any) -> str | None:
     if isinstance(value, Mapping) and set(value) == {"value"} and isinstance(value.get("value"), str):
         return value["value"]
     return None
+
+
+def _file_selector(row: Mapping[str, Any], *, browse: bool) -> str | None:
+    explicit = row.get("selectionRef") or row.get("opaqueSelectionRef")
+    if isinstance(explicit, str):
+        return explicit
+    # Legacy asset IDs describe provider items. Only canonical browse
+    # projects an Engine selection in the assetId field.
+    ref = row.get("assetId")
+    return ref if browse and isinstance(ref, str) and _valid_cloud_selection_ref(ref) else None
 
 
 def _valid_cloud_selection_ref(value: str) -> bool:

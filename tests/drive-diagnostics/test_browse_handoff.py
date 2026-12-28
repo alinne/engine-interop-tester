@@ -48,6 +48,76 @@ class BrowseHandoffTests(unittest.TestCase):
                     envelope["result"]["collections"].append(row)
                     self.assert_rejected(client, self.browse(client, envelope, graph))
 
+    def test_file_and_folder_handles_cannot_change_roles_between_browse_pages(self):
+        for graph in (False, True):
+            for folder_first in (False, True):
+                with self.subTest(graph=graph, folder_first=folder_first):
+                    client = self.client()
+                    previous, incoming = listing("previous"), listing("incoming")
+                    handle = "cloud-selection:" + ("incoming" if folder_first else "previous")
+                    folder = previous if folder_first else incoming
+                    folder["result"]["collections"][0]["collectionId"] = handle
+                    self.assertTrue(self.browse(client, previous, not graph)["isSuccess"])
+                    payload = {**fixtures.OptionalDriveCapabilityTests._acquisition(), "selectionRef": handle}
+                    if not folder_first:
+                        with patch.object(client, "_request", return_value={**PREPARED, "scopeId": "acquire",
+                                                                          "invocationRef": "c" * 64}):
+                            self.assertTrue(client.execute("graphPrepareAcquire", payload)["isSuccess"])
+                    result = self.browse(client, incoming, graph)
+                    self.assert_rejected(client, result)
+                    self.assertEqual(["browse_handle_conflict"], result["reasonCodes"])
+                    self.assertNotIn("acquire", client._graph_bindings)
+                    if graph:
+                        self.assertTrue(client._graph_bindings["browse"]["statusTerminal"])
+                    with patch.object(client, "_request") as send:
+                        for action in ("acquire", "graphPrepareAcquire"):
+                            with self.assertRaisesRegex(fixtures.DriveClientError, "unknown_selection_reference"):
+                                client.execute(action, payload)
+                        for action in ("browse", "graphPrepareBrowse"):
+                            with self.assertRaisesRegex(fixtures.DriveClientError, "browse_location_invalid"):
+                                client.execute(action, {**OWNER, "locationKind": "folder", "locationRef": handle})
+                        send.assert_not_called()
+                    self.assertTrue(self.browse(client, listing("refreshed"), False)["isSuccess"])
+
+    def test_conflict_on_continuation_preserves_other_accounts_and_submitted_receipts(self):
+        client = self.client()
+        fixtures.OptionalDriveCapabilityTests()._pending_submit(client)
+        pending = dict(client._pending_receipts)
+        job = client._graph_bindings["acquire"]
+        client._connection_ids.add("conn-2")
+        client._selection_refs["conn-2"] = {"old-folder"}
+        first = self.browse(client, listing("old"), False)
+        self.assertTrue(first["isSuccess"])
+        page = listing("next")
+        page["result"]["assets"].append({"assetId": "metadata", "opaqueSelectionRef": "old-folder"})
+        continuation = {**OWNER, "continuationToken": first["continuationToken"],
+                        "pageReceipt": first["pageReceipt"]}
+        with patch.object(client, "_request", return_value={**page, "httpStatus": 200}):
+            result = client.execute("browse", continuation)
+        self.assertEqual(["browse_handle_conflict"], result["reasonCodes"])
+        self.assertFalse({"assets", "collections", "continuationToken", "pageReceipt"} & result.keys())
+        self.assertEqual({"conn-2": {"old-folder"}}, client._selection_refs)
+        self.assertFalse(client._browse_chain or client._browse_retry or client._browse_locations)
+        self.assertIs(job, client._graph_bindings["acquire"])
+        self.assertEqual(pending, client._pending_receipts)
+        with patch.object(client, "_request") as send:
+            with self.assertRaisesRegex(fixtures.DriveClientError, "continuation_token_scope_mismatch"):
+                client.execute("browse", {**continuation, "explicitRetry": True})
+            send.assert_not_called()
+
+    def test_legacy_explicit_selector_cannot_reuse_a_folder_but_provider_metadata_can(self):
+        for key in ("assets", "items"):
+            with self.subTest(key=key):
+                client = self.client()
+                self.assertTrue(self.browse(client, listing("old"), False)["isSuccess"])
+                request = {"connectionId": "conn-1", "collectionRef": "old-folder"}
+                row = {"assetId": "old-folder", "selectionRef": "other-file"}
+                with patch.object(client, "_request", return_value={"isSuccess": True, key: [row]}):
+                    self.assertTrue(client.execute("assets", request)["isSuccess"])
+                    self.assertIn("other-file", client._selection_refs["conn-1"])
+                    row["selectionRef"] = "old-folder"
+                    self.assert_rejected(client, client.execute("assets", request))
+
     def test_only_nested_page_can_supply_pagination(self):
         for graph in (False, True):
             for field, value in (("hasMore", True), ("continuationToken", "extra"), ("nextPageToken", "extra")):

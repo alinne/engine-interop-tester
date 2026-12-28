@@ -70,8 +70,13 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    cannot replace a newer listing, advance its cursor or consume a new ticket.
    Files may have the same display name. Select by the handle returned for that file.
    The tester rejects a page if a file handle refers to two rows, also identifies a
-   folder, or conflicts with another selection field on the file. A plain provider
-   file ID can describe a row but cannot authorize a download. Direct acquisition
+   folder, or conflicts with another selection field on the file. If a handle
+   changes between file and folder across pages on the same connection, the tester
+   rejects the new page and its cursor. It clears the listing and unsent requests.
+   Browse again from a root location. This check covers direct and graph browsing
+   and explicit file selections from legacy listings. Submitted jobs, retained
+   files and other connections remain available. A plain provider file ID can
+   describe a row but cannot authorize a download. Direct acquisition
    and graph preparation both require one selection from the current connection.
    Engine checks that the selection is still valid and that the account still has access.
    **Back one level** opens the first page of the previous location with a fresh

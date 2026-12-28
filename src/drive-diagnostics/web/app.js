@@ -459,16 +459,20 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
   if (action === "materialize" && success) {
     byId("status").textContent = "Engine confirmed a server copy of " + data.sizeBytes + " bytes. The file was not opened.";
   }
-  if (!success && data.connectionChanged === true && payload.connectionId === connectionId()
-      && Array.isArray(data.reasonCodes) && (
-        (action === "browse" && data.reasonCodes.includes("cloud_browse_connection_changed"))
-        || (action === "acquire" && data.reasonCodes.includes("cloud_download_connection_changed")))) {
+  const changed = data.connectionChanged === true && Array.isArray(data.reasonCodes) && (
+    (action === "browse" && data.reasonCodes.includes("cloud_browse_connection_changed"))
+    || (action === "acquire" && data.reasonCodes.includes("cloud_download_connection_changed")));
+  const conflict = data.listingRetired === true && ["browse", "graphSubmitBrowse", "assets"].includes(action)
+    && Array.isArray(data.reasonCodes) && data.reasonCodes.length === 1 && data.reasonCodes[0] === "browse_handle_conflict";
+  if (!success && payload.connectionId === connectionId() && (changed || conflict)) {
     discardPreparation();
     clearFolderTrail();
     folderRecords.clear();
     byId("folder").replaceChildren(new Option("Browse to load folders", ""));
     clearFiles();
-    byId("status").textContent = "This Drive connection changed. Browse again from a root location and select a file.";
+    byId("status").textContent = conflict
+      ? "The same selection identified a file and a folder. Browse again from a root location."
+      : "This Drive connection changed. Browse again from a root location and select a file.";
     return;
   }
   if (action === "acquire" && !success) {

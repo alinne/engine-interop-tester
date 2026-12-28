@@ -1713,16 +1713,28 @@ async function read(binding) {
     'switch-settings':2,
     'failed-verify':2, 'failed-catalog':2, 'failed-frame':2, 'failed-read':2,
     'failed-digest':2, 'failed-mode':2, 'rejected-change':2, 'rejected-denial':2, 'ambiguous':2,
-    'graph-rejection':2, 'graph-unbound':2, 'binding-browse':2, 'binding-acquire':2}[scenario];
+    'graph-rejection':2, 'graph-unbound':2, 'binding-browse':2, 'binding-acquire':2,
+    'binding-conflict':2, 'binding-graph-conflict':2, 'binding-assets-conflict':2}[scenario];
   choose(which);
   if (scenario.startsWith('binding-')) {
+    const graphConflict = scenario === 'binding-graph-conflict';
     replies.push(ticket);
-    await el('graph-prepare-acquire').click();
+    await el(graphConflict ? 'graph-prepare-browse' : 'graph-prepare-acquire').click();
     vm.runInContext("folderRecords.set('previous', {collectionId:'previous', kind:'folder'}); " +
       "browseContext={connectionId:'first',locationKind:'folder',locationRef:'previous'}; " +
       "folderTrail.push({location:browseContext}); continuationToken='old'; pageReceipt='old';", ctx);
     el('folder').value = 'previous';
-    if (scenario === 'binding-browse') {
+    if (scenario.endsWith('-conflict')) {
+      const action = graphConflict ? 'graphSubmitBrowse' : scenario === 'binding-assets-conflict' ? 'assets' : 'browse';
+      replies.push({action, isSuccess:false, listingRetired:true, reasonCodes:['browse_handle_conflict']});
+      if (graphConflict) {
+        await el('graph-submit').click();
+        assert.equal(requests.at(-1).action, action);
+        assert.equal(requests.at(-1).payload.connectionId, 'first');
+      } else {
+        await ctx.run(action, {connectionId:'first'});
+      }
+    } else if (scenario === 'binding-browse') {
       replies.push({action:'browse', isSuccess:false, connectionChanged:true, reasonCodes:['cloud_browse_connection_changed']});
       await ctx.run('browse', {connectionId:'first'});
     } else {
@@ -1735,10 +1747,14 @@ async function read(binding) {
     assert.equal(el('folder').value, '');
     assert.equal(el('connection').value, 'first');
     assert.equal(vm.runInContext('preparedGraph', ctx), null);
-    assert.equal(el('graph-invocation-ref').value, '');
+    // A submitted job remains available for status checks. An unsent ticket is retired.
+    assert.equal(el('graph-invocation-ref').value, graphConflict ? ticket.invocationRef : '');
+    assert.equal(vm.runInContext('graphBrowsePage', ctx), null);
+    assert.equal(el('graph-next-page').hidden, true);
     assert.equal(vm.runInContext('folderRecords.size + folderTrail.length', ctx), 0);
     assert.equal(vm.runInContext('continuationToken || pageReceipt || browseContext', ctx), null);
-    assert.match(el('status').textContent, /connection changed.*browse again/i);
+    assert.match(el('status').textContent, scenario.endsWith('-conflict')
+      ? /file and a folder.*browse again/i : /connection changed.*browse again/i);
     return;
   }
   if (scenario === 'graph-rejection' || scenario === 'graph-unbound') {
@@ -1980,7 +1996,8 @@ async function read(binding) {
                          "switch-settings",
                          "failed-verify", "failed-catalog", "failed-frame", "failed-read",
                          "failed-digest", "failed-mode", "rejected-change", "rejected-denial", "ambiguous",
-                         "graph-rejection", "graph-unbound", "binding-browse", "binding-acquire"):
+                         "graph-rejection", "graph-unbound", "binding-browse", "binding-acquire",
+                         "binding-conflict", "binding-graph-conflict", "binding-assets-conflict"):
             with self.subTest(scenario=scenario):
                 result = subprocess.run(["node", "-e", script, str(app), scenario],
                                         capture_output=True, text=True, timeout=10)
