@@ -497,7 +497,8 @@ async function navigation(scenario) {
   if (process.argv[2].startsWith('nav-')) return navigation(process.argv[2]);
   element('view').value = 'shared-with-me';
   const receipt = 'b'.repeat(32);
-  const issueReceipt = ['retry', 'retry-limit', 'retry-engine', 'retry-timeout', 'retry-refused'].includes(process.argv[2]);
+  const issueReceipt = ['retry', 'retry-limit', 'retry-engine', 'retry-timeout', 'retry-refused',
+    'retry-view-change'].includes(process.argv[2]);
   await click('folders', {...page('A'), ...(issueReceipt ? {pageReceipt: receipt} : {})});
   assert.equal(element('next-page').hidden, false);
   switch (process.argv[2]) {
@@ -508,6 +509,21 @@ async function navigation(scenario) {
         collections: [{collectionRef: 'discard'}]});
       checkStopped('continuation_token_repeated');
       await checkCannotContinue();
+      break;
+    case 'retry-view-change':
+      await click('next-page', new Error('offline'));
+      assert.deepEqual(requests.at(-1), {connectionId:'first', locationKind:'shared_with_me',
+        continuationToken:'A', pageReceipt:receipt});
+      assert.equal(element('next-page').hidden, false);
+      element('view').value = 'my-drive';
+      element('view').change();
+      assert.equal(element('next-page').hidden, true);
+      await checkCannotContinue();
+      await click('folders', {...page('A'), pageReceipt:'c'.repeat(32)});
+      assert.deepEqual(requests.at(-1), {connectionId:'first', locationKind:'my_drive_root'});
+      await click('next-page', page(null));
+      assert.deepEqual(requests.at(-1), {connectionId:'first', locationKind:'my_drive_root',
+        continuationToken:'A', pageReceipt:'c'.repeat(32)});
       break;
     case 'retry':
     case 'retry-engine':
@@ -1113,7 +1129,7 @@ async function navigation(scenario) {
         self.assertIn('id="graph-next-page"', page)
         self.assertNotIn('id="files"', page)
         self.assertNotIn('shared-drive-folder', page)
-        self.assertIn('run("browse", {...browseContext, continuationToken})', source)
+        self._run_browse_scenarios(("retry-view-change",))
         self.assertIn('clearFiles({resetBrowse: false, clearArtifact: true})', source)
         self.assertIn('clearFiles({clearArtifact: true});', source)
 
