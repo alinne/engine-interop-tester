@@ -779,10 +779,19 @@ async function postAction(action, payload, signal) {
   return response;
 }
 
+// A reply already in the browser can outlive a successful reset in another
+// tab. A check started before the reset cannot settle a later notice.
+const sessionChecks = new Set();
+async function actionBody(response) {
+  const value = await response.json();
+  while (!sessionExpired && sessionChecks.size) await Promise.all(sessionChecks);
+  if (sessionExpired) throw new Error("diagnostic_session_expired");
+  return value;
+}
+
 async function readAction(action, payload) {
   const response = await postAction(action, payload, AbortSignal.timeout(5000));
-  const value = await response.json();
-  if (sessionExpired) throw new Error("diagnostic_session_expired");
+  const value = await actionBody(response);
   if (action === "verifiedReadProgress" && response.status === 404 &&
       value?.reasonCodes?.[0] === "verified_read_unknown") return {state:"unknown"};
   if (!response.ok) throw new Error("read_control_unavailable");
@@ -1014,15 +1023,27 @@ async function checkTabSession() {
     // must still pass the server's session check at dispatch.
   }
 }
+function revalidateTab() {
+  if (!csrf || localResetPending) return;
+  const original = csrf;
+  const check = checkTabSession();
+  sessionChecks.add(check);
+  check.then(session => {
+    sessionChecks.delete(check);
+    // A refused reset leaves the session usable. When revalidation fails,
+    // clear only this view. A later sign-out can already own a fresh session.
+    if (!session && original === csrf && !localResetPending) expireSession();
+  });
+}
 let sessionChannel;
 try {
   sessionChannel = new BroadcastChannel("drive-tester-session");
   sessionChannel.onmessage = event => {
-    if (event.data === "signed-out") checkTabSession();
+    if (event.data === "signed-out") revalidateTab();
   };
 } catch (_) { /* Storage-restricted tabs still check on focus and restore. */ }
-globalThis.addEventListener?.("focus", checkTabSession);
-globalThis.addEventListener?.("pageshow", event => { if (event.persisted) checkTabSession(); });
+globalThis.addEventListener?.("focus", revalidateTab);
+globalThis.addEventListener?.("pageshow", event => { if (event.persisted) revalidateTab(); });
 
 async function clearLocalSession() {
   if (!csrf || pendingActions || cleanupPending || pendingGraphSubmission) return;
@@ -1129,7 +1150,7 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
         data = await readWithProgress(action, payload, isCurrent, recovery);
       } else {
         response = await postAction(action, payload);
-        data = await response.json();
+        data = await actionBody(response);
       }
     } catch (error) {
       if (!isCurrent()) return;
@@ -1510,7 +1531,7 @@ byId("graph-cancel").addEventListener("click", () => {
     // submit request, render its late response, or infer graph settlement.
     postAction("graphCancel", payload, AbortSignal.timeout(5000))
       .then(async response => {
-        const data = await response.json();
+        const data = await actionBody(response);
         if (!response.ok || typeof data?.isSuccess !== "boolean") throw new Error("diagnostic_response_invalid");
         if (pendingGraphSubmission !== pending || pending.invalidated || connectionId() !== ticket.connectionId) return;
         if (data.isSuccess) {

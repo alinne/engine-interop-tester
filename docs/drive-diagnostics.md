@@ -44,8 +44,11 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    the consent attempt and any unread result. The bridge rejects requests from the old
    session, including requests still arriving when sign-out finished. Only the tab that
    received confirmation can continue without reloading. Other tabs check the session on
-   a sign-out notice, on focus and on return from browser history. They clear stale results
-   and prompt for a reload when the session changes. A suspended or offline tab may still
+   a sign-out notice, on focus and on return from browser history. While these checks are
+   pending, the tab withholds incoming results, even if a download already finished. If
+   the session changed or the tab cannot confirm it, the tab clears its view and asks
+   for a reload. When sign-out is refused during an active read, finish or cancel that
+   read and retry sign-out. A suspended or offline tab may still
    show earlier results until it reconnects and checks. Close those tabs before sharing
    the screen. If confirmation is lost, retry sign-out or reload when prompted.
    Google stays signed in. Engine keeps its credentials, saved connections, retained files
@@ -665,3 +668,21 @@ add no Engine endpoint or compliance event.
 The schema covers message shapes. The bridge checks byte budgets, ticket ownership and lifetime.
 The browser checks source correspondence, revision range and progress across replies. The diagnostic
 verification script runs the request and reply fixtures alongside the server and browser tests.
+
+### Reproduce account switching and Drive graph selections
+
+Run from the tester checkout with Python 3, Node.js with built-in fetch, OpenSSL and POSIX
+file descriptors. The existing verification suite also discovers these tests.
+
+```sh
+cd tests/drive-diagnostics
+python3 -B -m unittest -v test_account_handoff test_graph_journeys
+```
+
+The account checks run two isolated copies of the shipped browser script against one
+loopback bridge. They hold the final read response during sign-out and verify that the
+second account can select and acquire its own file. DOM events and delivery timing are
+simulated. The graph checks exercise both file choices under all three Drive locations,
+including empty and duplicate-name pages, cross-account refusal, failed reads, recovery
+and cleanup. The endpoints use scripted replies over local TLS. Live Google access,
+Engine graph execution, decoding and opening the selected source require separate runs.
