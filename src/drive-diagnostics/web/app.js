@@ -2,6 +2,8 @@
 let csrf = "";
 let signInAttempt = null;
 let selected = null;
+let selectedRow = null;
+const ARTIFACT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 let retainedArtifact = null;
 let retainedArtifactDetails = null;
 let continuationToken = null;
@@ -121,6 +123,8 @@ function restoreGraphTicket(ticket) {
 }
 function clearFiles({resetBrowse = true, clearArtifact = false} = {}) {
   selected = null;
+  selectedRow = null;
+  byId("acquisition-hint").textContent = "";
   byId("selection").textContent = "Select one downloadable file.";
   byId("assets").replaceChildren();
   byId("pagination").hidden = true;
@@ -292,6 +296,41 @@ function unsafeCursorPosition(cursor) {
   return Array.isArray(cursor?.jobCursors) &&
     cursor.jobCursors.some(row => !Number.isSafeInteger(row?.afterSequence));
 }
+function retireRejectedSelection(payload, reasons) {
+  if (!payload.selectionRef || payload.selectionRef !== selectedSelectionRef()
+      || payload.connectionId !== connectionId() || !Array.isArray(reasons)) return "";
+  let message;
+  if (reasons.includes("cloud_external_media_access_denied")) {
+    message = "Engine denied access. Check permissions and browse again.";
+  } else if (reasons.includes("cloud_download_source_changed")
+      || reasons.includes("cloud_download_source_changed_since_selection")) {
+    message = "The selected file changed. Browse again to select the current version.";
+  } else if (reasons.includes("cloud_retained_selection_invalid")
+      || reasons.includes("cloud_retained_selection_ineligible")) {
+    message = "This selection is no longer available. Browse again to choose a file.";
+  } else return "";
+
+  // Keep other rows and any submitted job's recovery coordinates intact.
+  const ticket = preparedGraph?.ticket;
+  if (ticket?.graphKind === "acquire" && ticket.connectionId === payload.connectionId
+      && preparedGraph.selectionRef === payload.selectionRef) {
+    preparedGraph = null;
+    if (ticket.graphKind === byId("graph-kind").value
+        && ticket.graphScopeId === byId("graph-scope-id").value.trim()
+        && ticket.graphInvocationRef === byId("graph-invocation-ref").value.trim()) {
+      byId("graph-scope-id").value = "";
+      byId("graph-invocation-ref").value = "";
+      byId("graph-cursor").value = "";
+    }
+  }
+  if (selectedRow) {
+    selectedRow.first.replaceChildren();
+    selectedRow.availability.textContent = "Browse again";
+  }
+  selected = selectedRow = null;
+  byId("selection").textContent = message;
+  return message;
+}
 function render(action, data, retryToken = null, payload = {}, expectedConnection = null) {
   let next = null;
   const nextReceipt = data.pageReceipt;
@@ -417,7 +456,12 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
   if (action === "acquire" && !success) {
     byId("status").textContent = checkStoppedRead
       ? "Choose Check wait status to recover the original request. Check Engine before retrying."
-      : "Check the artifact in Engine before retrying. Engine may have finished the download even if the request was interrupted.";
+      : retireRejectedSelection(payload, data.reasonCodes)
+        || "Check the artifact in Engine before retrying. Engine may have finished the download even if the request was interrupted.";
+  } else if (action === "graphSubmitAcquire" && !success && data.selectionRejected === true
+      && pendingGraphSubmission && !pendingGraphSubmission.invalidated) {
+    const message = retireRejectedSelection(pendingGraphSubmission, data.reasonCodes);
+    if (message) byId("status").textContent = message + " Check graph status before retrying.";
   } else if (isTicketedRead(action) && data.reasonCodes?.includes("verified_read_closure_unconfirmed")) {
     byId("status").textContent = "Read may still be stopping. Choose Check read status before starting another action.";
   }
@@ -559,6 +603,7 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
     preparedGraph = {
       ticket: {graphKind: action === "graphPrepareBrowse" ? "browse" : "acquire",
         connectionId: payload.connectionId, graphScopeId: data.scopeId, graphInvocationRef: data.invocationRef},
+      selectionRef: action === "graphPrepareAcquire" ? payload.selectionRef : null,
       acquisition: action === "graphPrepareAcquire" ? JSON.stringify(payload) : null
     };
     byId("graph-kind").value = preparedGraph.ticket.graphKind;
@@ -621,6 +666,8 @@ function renderAssets(assets) {
           clearResult();
         }
         selected = asset;
+        selectedRow = {first, availability};
+        byId("acquisition-hint").textContent = "";
         byId("selection").textContent = asset.displayName || asset.assetId;
       });
       const first = document.createElement("td");
@@ -748,7 +795,7 @@ function validateAcquireResult(result, payload) {
   const limit = Number(payload.maximumBytes);
   if (Object.keys(result).length !== 6 || result.reasonCodes.length ||
       !payload.connectionId || payload.connectionId !== connectionId() ||
-      typeof result.retainedArtifactId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(result.retainedArtifactId) ||
+      typeof result.retainedArtifactId !== "string" || !ARTIFACT_ID.test(result.retainedArtifactId) ||
       result.retainedArtifactId !== payload.artifactId || byId("artifact-id").value.trim() !== payload.artifactId ||
       !Number.isSafeInteger(limit) || limit <= 0 || !Number.isSafeInteger(result.byteSize) ||
       result.byteSize < 0 || result.byteSize > limit ||
@@ -1193,7 +1240,7 @@ byId("next-page").addEventListener("click", () => {
   run("browse", {...browseContext, continuationToken, ...(pageReceipt ? {pageReceipt} : {}),
     ...(retryPage ? {explicitRetry: true} : {})});
 });
-byId("acquire").addEventListener("click", () => run("acquire", graphAcquirePayload()));
+byId("acquire").addEventListener("click", () => startAcquisition("acquire"));
 byId("inspect").addEventListener("click", () => runRetained("inspect"));
 byId("verify").addEventListener("click", () => runRetained("verify", {purpose: byId("access-purpose").value.trim()}));
 byId("iso-frame").addEventListener("click", () => {
@@ -1240,6 +1287,34 @@ function graphAcquirePayload() {
     publication: publicationPayload()
   };
 }
+function startAcquisition(action) {
+  if (pendingActions || cleanupPending || checkStoppedRead || localResetPending) return;
+  const payload = graphAcquirePayload();
+  // Report the existing one-shot ticket before checking a second draft.
+  if (action === "graphPrepareAcquire" && preparedGraph) return run(action, payload);
+  const publication = payload.publication;
+  const hint = byId("acquisition-hint");
+  const invalid = [];
+  const positiveInteger = value => /^[0-9]{1,32}$/.test(value)
+    && Number.isSafeInteger(Number(value)) && Number(value) > 0;
+  if (!ARTIFACT_ID.test(payload.artifactId)) invalid.push("artifact ID");
+  if (!positiveInteger(payload.maximumBytes)) invalid.push("maximum bytes");
+  if (!positiveInteger(payload.maximumDurationSeconds) || Number(payload.maximumDurationSeconds) > 3600)
+    invalid.push("duration (1–3600 seconds)");
+  if (!publication.fileName) invalid.push("file name");
+  if (!publication.role) invalid.push("retention role");
+  if (!publication.retentionPolicyId) invalid.push("retention policy ID");
+  if (!publication.idempotencyKey) invalid.push("idempotency key");
+  hint.textContent = !payload.connectionId || !payload.selectionRef
+    ? "Select a connection and a downloadable file from the current listing."
+    : invalid.length ? "Enter valid values for the following fields — " + invalid.join(", ") + "." : "";
+  if (hint.textContent) {
+    clearResult("Acquisition did not start. Check the selection and required fields.");
+    byId("status").dataset.failed = "true";
+    return;
+  }
+  return run(action, payload);
+}
 function graphRecoveryPayload({includeCursor = false} = {}) {
   const scopeId = byId("graph-scope-id").value.trim();
   const invocationRef = byId("graph-invocation-ref").value.trim();
@@ -1272,7 +1347,7 @@ byId("graph-next-page").addEventListener("click", () => {
       || graphBrowsePage.connectionId !== connectionId()) return;
   return run("graphPrepareBrowse", graphBrowsePage);
 });
-byId("graph-prepare-acquire").addEventListener("click", () => run("graphPrepareAcquire", graphAcquirePayload()));
+byId("graph-prepare-acquire").addEventListener("click", () => startAcquisition("graphPrepareAcquire"));
 byId("graph-submit").addEventListener("click", () => {
   if (pendingActions || cleanupPending || checkStoppedRead) return;
   const ticket = preparedGraph?.ticket;
@@ -1294,6 +1369,8 @@ byId("graph-submit").addEventListener("click", () => {
     submittedMediaHint = {...ticket, artifactId: byId("artifact-id").value.trim(),
       hint: selectedMediaHint(selectedSelectionRef())};
     pendingGraphSubmission = {
+      connectionId: ticket.connectionId,
+      selectionRef: selectedSelectionRef(),
       ticket: Object.freeze({
         connectionId: ticket.connectionId,
         graphKind: "acquire",

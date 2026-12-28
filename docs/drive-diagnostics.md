@@ -104,6 +104,21 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    the selected connection matches the one that acquired the file. Re-entering the ID
    cannot bypass that check.
 
+   Before direct acquisition or graph preparation, enter an opaque artifact ID, a positive
+   byte limit, a duration of 1–3600 seconds, a file name, a role, an approved retention
+   policy ID and an idempotency key for this publication. The tester checks the artifact
+   ID against the same rules used to read it. It never selects a policy or creates a key
+   on your behalf.
+
+   If Engine explicitly reports a source change, a rejected selection or an access
+   denial, browse again before choosing that file. The tester removes the rejected
+   choice and any matching unsubmitted acquisition preparation. Other files and
+   submitted jobs keep their state. A failed job in Status or Watch does not identify
+   a rejected file. A generic failure, including HTTP 502, also leaves the cause
+   unresolved. Check Engine before retrying. For recovery after a lost
+   response, use the acquisition graph from the start. Inspecting an artifact by ID
+   alone cannot associate it with an interrupted direct request.
+
    **Inspect** compares the published size, SHA-256 and any known revision with the
    receipt. **Verify** asks Engine to check integrity. Engine's acknowledgement omits
    revision and content identity, so for a known receipt the tester also inspects the

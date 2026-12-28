@@ -1440,6 +1440,27 @@ vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
     {assetId: 'cloud-selection:connection-1:asset-2', displayName: 'second.iso'}]);
   const choose = element('assets').children[0].children[0].children[0];
   choose.listener();
+  element('maximum-bytes').value = '1073741824';
+  element('maximum-duration').value = '3600';
+  element('publication-role').value = 'source';
+  for (const action of ['acquire', 'graph-prepare-acquire']) {
+    await listeners.get(action + ':click')();
+    assert.equal(requests.length, 0, 'blank acquisition must stay local');
+    for (const name of ['artifact ID', 'file name', 'retention policy', 'idempotency key']) {
+      assert.ok(element('acquisition-hint').textContent.toLowerCase().includes(name.toLowerCase()), name);
+    }
+  }
+  const complete = {'artifact-id':'fixture-1', 'publication-file-name':'one.dcm',
+    'publication-retention-policy':'policy:test', 'publication-idempotency':'attempt-1'};
+  for (const [id, value] of Object.entries(complete)) element(id).value = value;
+  for (const [id, bad] of [['artifact-id','bad/path'], ['maximum-bytes','9007199254740992'],
+      ['maximum-duration','3601'], ['publication-role','  '], ['publication-idempotency','   ']]) {
+    const previous = element(id).value;
+    element(id).value = bad;
+    await listeners.get('acquire:click')();
+    assert.equal(requests.length, 0);
+    element(id).value = previous;
+  }
   await listeners.get('acquire:click')();
   await listeners.get('graph-prepare-acquire:click')();
   assert.equal(requests[0].action, 'acquireBegin');
@@ -1460,9 +1481,10 @@ vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
   choose.listener();
   for (const id of ['artifact-id', 'maximum-bytes', 'maximum-duration',
                     'publication-consent-purposes', 'publication-retention-policy', 'publication-idempotency']) {
+    const previous = element(id).value;
     element(id).value = '42';
     await refused();
-    element(id).value = '';
+    element(id).value = previous;
   }
   await submit();
   assert.equal(requests.length, 3);
@@ -1474,7 +1496,8 @@ vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
   context.renderAssets([{assetId: 'provider-file-id', displayName: 'raw.bin', mimeType: 'application/octet-stream'}]);
   element('assets').children[0].children[0].children[0].listener();
   await listeners.get('acquire:click')();
-  assert.equal(requests[3].payload.selectionRef, '');
+  assert.equal(requests.length, 3, 'provider file IDs cannot start acquisition');
+  assert.match(element('acquisition-hint').textContent, /select.*file/i);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         app = Path(__file__).parents[2] / "src/drive-diagnostics/web/app.js"
@@ -1535,6 +1558,10 @@ async function read(binding) {
   el('maximum-bytes').value = '100';
   el('artifact-id').value = id;
   el('publication-file-name').value = 'misleading.iso';
+  el('publication-role').value = 'source';
+  el('publication-retention-policy').value = 'policy:test';
+  el('publication-idempotency').value = 'attempt-1';
+  el('maximum-duration').value = '3600';
   const assets = [
     {displayName:'misleading.iso', mimeType:' Application/DICOM ; transfer-syntax=1'},
     {displayName:'image.DCM', mimeType:'application/octet-stream'},
@@ -1551,8 +1578,53 @@ async function read(binding) {
     'switch-acquire':2, 'switch-frame':2, 'switch-folder':2, 'switch-recovery':2, 'switch-closed':2,
     'switch-settings':2,
     'failed-verify':2, 'failed-catalog':2, 'failed-frame':2, 'failed-read':2,
-    'failed-digest':2, 'failed-mode':2}[scenario];
+    'failed-digest':2, 'failed-mode':2, 'rejected-change':2, 'rejected-denial':2, 'ambiguous':2,
+    'graph-rejection':2, 'graph-unbound':2}[scenario];
   choose(which);
+  if (scenario === 'graph-rejection' || scenario === 'graph-unbound') {
+    replies.push(ticket);
+    await el('graph-prepare-acquire').click();
+    replies.push({action:'graphSubmitAcquire', isSuccess:false, reasonCodes:['cloud_external_media_access_denied'],
+      ...(scenario === 'graph-rejection' ? {selectionRejected:true} : {})});
+    await el('graph-submit').click();
+    assert.equal(requests.length, 2);
+    assert.equal(el('graph-scope-id').value, ticket.scopeId);
+    assert.equal(el('graph-invocation-ref').value, ticket.invocationRef);
+    assert.equal(ctx.selectedSelectionRef(), scenario === 'graph-rejection' ? '' : 'selection-2');
+    if (scenario === 'graph-rejection') assert.match(el('status').textContent, /browse again/i);
+    assert.ok(!('selectionRef' in requests[1].payload));
+    return;
+  }
+  if (scenario.startsWith('rejected-') || scenario === 'ambiguous') {
+    replies.push(ticket);
+    await el('graph-prepare-acquire').click();
+    const reason = scenario === 'ambiguous' ? 'cloud_external_media_operation_failed'
+      : scenario === 'rejected-change' ? 'cloud_download_source_changed_since_selection' : 'cloud_external_media_access_denied';
+    replies.push(pending, closed({action:'acquire', isSuccess:false, reasonCodes:[reason]}));
+    await el('acquire').click();
+    controls(false);
+    assert.equal(requests.length, 3);
+    if (scenario === 'ambiguous') {
+      assert.equal(ctx.selectedSelectionRef(), 'selection-2');
+      assert.match(el('status').textContent, /Check.*Engine.*before retrying/);
+      assert.ok(vm.runInContext('preparedGraph', ctx));
+      return;
+    }
+    assert.equal(ctx.selectedSelectionRef(), '');
+    assert.match(el('status').textContent, scenario === 'rejected-change' ? /changed/i : /access/i);
+    assert.match(el('status').textContent, /browse again/i);
+    assert.equal(vm.runInContext('preparedGraph', ctx), null);
+    assert.equal(el('assets').children[which].children[0].children.length, 0);
+    await el('graph-submit').click();
+    await el('acquire').click();
+    assert.equal(requests.length, 3);
+    choose(1);
+    assert.equal(ctx.selectedSelectionRef(), 'selection-1');
+    replies.push(ticket);
+    await el('graph-prepare-acquire').click();
+    assert.equal(requests.at(-1).payload.selectionRef, 'selection-1');
+    return;
+  }
   if (scenario.startsWith('switch-')) {
     const frame = scenario === 'switch-frame';
     if (frame) {
@@ -1583,7 +1655,7 @@ async function read(binding) {
       assert.equal(el('cancel-read').textContent, 'Check wait status');
       if (scenario === 'switch-settings') {
         const key = el('publication-idempotency');
-        for (const value of ['changed', '']) {
+        for (const value of ['changed', 'attempt-1']) {
           key.value = value;
           key.input?.();
         }
@@ -1747,7 +1819,8 @@ async function read(binding) {
                          "switch-acquire", "switch-frame", "switch-folder", "switch-recovery", "switch-closed",
                          "switch-settings",
                          "failed-verify", "failed-catalog", "failed-frame", "failed-read",
-                         "failed-digest", "failed-mode"):
+                         "failed-digest", "failed-mode", "rejected-change", "rejected-denial", "ambiguous",
+                         "graph-rejection", "graph-unbound"):
             with self.subTest(scenario=scenario):
                 result = subprocess.run(["node", "-e", script, str(app), scenario],
                                         capture_output=True, text=True, timeout=10)

@@ -93,19 +93,25 @@ _PUBLIC_HTTP_TRANSPORT_REASON_CODES = frozenset((
     "cloud_external_media_operation_failed",
     "media_artifact_caller_unavailable",
 ))
+# Only an explicit refusal of this selection or its access invalidates the
+# local choice. A 502, a lost receipt or a timeout does not establish why.
+_REJECTED_SELECTION_CODES = frozenset((
+    "cloud_download_source_changed", "cloud_download_source_changed_since_selection",
+    "cloud_retained_selection_invalid", "cloud_retained_selection_ineligible",
+    "cloud_external_media_access_denied",
+))
 # Engine can include provider-specific detail alongside publication failures.
 # Only fixed diagnostics may enter a browser ticket, even if text looks like a code.
-_ACQUIRE_FAILURE_CODES = _PUBLIC_HTTP_TRANSPORT_REASON_CODES | frozenset((
+_ACQUIRE_FAILURE_CODES = _PUBLIC_HTTP_TRANSPORT_REASON_CODES | _REJECTED_SELECTION_CODES | frozenset((
     "engine_http_error", "engine_response_invalid", "engine_unreachable", "capability_unavailable",
     "engine_request_timeout", "engine_request_interrupted", "connection_binding_changed",
     "cloud_download_checksum_mismatch", "cloud_download_checksum_unavailable", "cloud_download_invalid_checksum",
     "cloud_download_unsupported_checksum", "cloud_download_connection_changed", "cloud_download_connection_unavailable",
     "cloud_download_invalid_response", "cloud_download_metadata_ineligible", "cloud_download_metadata_invalid",
     "cloud_download_metadata_too_large", "cloud_download_metadata_unavailable", "cloud_download_not_verified",
-    "cloud_download_provider_mismatch", "cloud_download_publication_not_validated", "cloud_download_source_changed",
-    "cloud_download_source_changed_since_selection", "cloud_drive_resource_key_invalid", "cloud_retained_actor_required",
-    "cloud_retained_connection_unavailable", "cloud_retained_publisher_unavailable", "cloud_retained_selection_ineligible",
-    "cloud_retained_selection_invalid",
+    "cloud_download_provider_mismatch", "cloud_download_publication_not_validated",
+    "cloud_drive_resource_key_invalid", "cloud_retained_actor_required",
+    "cloud_retained_connection_unavailable", "cloud_retained_publisher_unavailable",
 ))
 # Verify is a consumer-facing acknowledgement, but its reason is still an
 # Engine-owned finite vocabulary.  Keep all outcomes emitted by
@@ -541,6 +547,7 @@ class DriveClient:
         self._browse_locations: dict[tuple[str, str], tuple[str, str | None] | None] = {}
         self._asset_ids: dict[str, set[str]] = {}
         self._selection_refs: dict[str, set[str]] = {}
+        self._selection_epochs: dict[str, int] = {}
         self._artifact_ids: dict[str, set[str]] = {}
         # Tenant-scoped IDs have one meaning for the lifetime of this owner view.
         self._source_receipts: dict[str, _SourceReceipt] = {}
@@ -800,10 +807,13 @@ class DriveClient:
             return self._materialize(operation, route_body, request_body, payload, epoch)
         chain = retry_page = attempt_id = None
         path = self._path(operation["path"], action, route_body)
-        if action in {"browse", "graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse"}:
+        listing_epoch = None
+        if action in {"assets", "browse", "graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse"}:
             with self._read_lock:
                 if epoch != self._binding_epoch:
                     return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
+                if action in {"assets", "browse", "graphSubmitBrowse"}:
+                    listing_epoch = self._selection_epochs.get(selected_connection, 0)
                 if action in {"browse", "graphPrepareBrowse"}:
                     chain = self._browse_chain_for(body, payload, graph=action == "graphPrepareBrowse")
                     if action == "browse" and payload.get("pageReceipt") and not payload.get("explicitRetry"):
@@ -840,7 +850,8 @@ class DriveClient:
                 with self._read_lock:
                     if epoch != self._binding_epoch:
                         return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
-                    if attempt_id is not self._browse_attempt:
+                    if (attempt_id is not self._browse_attempt
+                            or listing_epoch != self._selection_epochs.get(selected_connection, 0)):
                         return {"action": action, "isSuccess": False, "reasonCodes": ["browse_listing_changed"]}
                     self._browse_retry = retry_page
                     return {"action": action, "isSuccess": False, "reasonCodes": [str(error)],
@@ -866,6 +877,13 @@ class DriveClient:
                 return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
             if action == "browse" and attempt_id is not self._browse_attempt:
                 return {"action": action, "isSuccess": False, "reasonCodes": ["browse_listing_changed"]}
+            if listing_epoch is not None and listing_epoch != self._selection_epochs.get(selected_connection, 0):
+                # Settle the original browse ticket without installing an older
+                # page, its continuation or any selections from before a refusal.
+                if action == "graphSubmitBrowse":
+                    projected = self._project_graph_result(action, raw_result, result, graph_kind="browse")
+                    self._remember_graph_submit(action, projected)
+                return {"action": action, "isSuccess": False, "reasonCodes": ["browse_listing_changed"]}
             applied = self._apply_response(
                 action, raw_result, result, route_body=route_body, chain=chain,
                 graph_kind=payload.get("graphKind") if isinstance(payload, Mapping) else None,
@@ -877,6 +895,17 @@ class DriveClient:
                     chain.receipt = secrets.token_hex(16)
                     applied["pageReceipt"] = chain.receipt
             return applied
+
+    def _reject_selection(self, request: Mapping[str, Any]) -> None:
+        """Retire one choice under the same lock as page publication."""
+        connection, selection = request["connectionId"], request["selectionRef"]
+        self._selection_refs.get(connection, set()).discard(selection)
+        self._selection_epochs[connection] = self._selection_epochs.get(connection, 0) + 1
+        binding = self._graph_bindings.get("acquire")
+        if (binding and not binding.get("submitted") and not binding.get("cancelPending")
+                and binding.get("connectionId") == connection
+                and binding.get("requestBody", {}).get("selectionRef") == selection):
+            del self._graph_bindings["acquire"]
 
     def _apply_response(self, action: str, raw_result: Mapping[str, Any], result: dict[str, Any], *,
                         route_body: Mapping[str, Any] | None, chain: _BrowseChain | None,
@@ -916,7 +945,10 @@ class DriveClient:
                 # switching isolated.
                 allow_cloud_selection_asset_id=action == "browse",
             )
-        elif action == "acquire" and result.get("isSuccess"):
+        elif action == "acquire" and not result.get("isSuccess"):
+            if _REJECTED_SELECTION_CODES.intersection(result["reasonCodes"]):
+                self._reject_selection(route_body)
+        elif action == "acquire":
             publication = raw_result["publication"]
             receipt = _SourceReceipt(selected_connection, publication["contentSha256"],
                                      publication["byteSize"], raw_result["__revision"],
@@ -924,11 +956,20 @@ class DriveClient:
             if not self._bind_source(publication["artifactId"], receipt):
                 return {"action": action, "isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
         elif action in {"graphPrepareBrowse", "graphPrepareAcquire"} and result.get("isSuccess"):
+            if (action == "graphPrepareAcquire"
+                    and route_body["selectionRef"] not in self._selection_refs.get(selected_connection, set())):
+                return {"action": action, "isSuccess": False, "reasonCodes": ["unknown_selection_reference"]}
             self._remember_graph_prepare(action, result, route_body)
             if action == "graphPrepareBrowse" and "browse" in self._graph_bindings:
                 self._graph_bindings["browse"]["pages"] = chain
         elif action in {"graphSubmitBrowse", "graphSubmitAcquire"}:
             self._remember_graph_submit(action, result)
+            if (action == "graphSubmitAcquire" and not result.get("isSuccess")
+                    and result.get("_graphBindingVerified") is True
+                    and _REJECTED_SELECTION_CODES.intersection(result["reasonCodes"])
+                    and not self._graph_bindings["acquire"].get("cancelPending")):
+                self._reject_selection(route_body)
+                result["selectionRejected"] = True
             if action == "graphSubmitBrowse" and result.get("isSuccess"):
                 binding = self._graph_bindings.get("browse")
                 if binding is not None:
@@ -989,6 +1030,15 @@ class DriveClient:
                     or result.get("incompleteSearch", False) is not False
                     or not isinstance(items, list) or not all(_matches_browse_owner(row, owner) for row in items)):
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
+        if action in {"acquire", "graphSubmitAcquire"} and request:
+            # A refusal can invalidate an existing selection. Check any explicit
+            # provenance before normalization drops it, including on failures.
+            for envelope in (result, result.get("publication")):
+                if isinstance(envelope, Mapping) and (
+                        not _matches_retained_tenant(envelope, tenant_id)
+                        or not _matches_browse_owner(envelope, request.get("connectionId"))
+                        or envelope.get("selectionRef", request.get("selectionRef")) != request.get("selectionRef")):
+                    return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
         if type(status) is not int or not 200 <= status < 300:
             if action in {"acquire", "inspect", "verify", "release", "delete"} and result.get("isSuccess") is not False:
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
@@ -1045,6 +1095,8 @@ class DriveClient:
             if type(result.get("isSuccess")) is not bool or not isinstance(publication, Mapping):
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
             if result.get("isSuccess") is not True:
+                if publication.get("isSuccess", False) is not False or publication.get("record") is not None:
+                    return invalid
                 reasons = _reason_codes(result.get("reasonCodes")) or _reason_codes(publication.get("reasonCodes"))
                 return {
                     "isSuccess": False,
@@ -1552,8 +1604,11 @@ class DriveClient:
             if not 1 <= maximum_duration <= 3600:
                 raise DriveClientError("maximum_duration_invalid")
             artifact_id = payload.get("artifactId")
-            if not isinstance(artifact_id, str) or not artifact_id or len(artifact_id) > 160:
+            if not isinstance(artifact_id, str) or not artifact_id:
                 raise DriveClientError("artifact_id_required")
+            # Don't publish a source the read and cleanup routes cannot address.
+            if not _valid_opaque_artifact_id(artifact_id):
+                raise DriveClientError("artifact_id_invalid")
             if artifact_id in self._retired:
                 raise DriveClientError("unknown_artifact_reference")
             if artifact_id in self._pending_receipts:
@@ -1781,6 +1836,8 @@ class DriveClient:
                 raise DriveClientError("connection_binding_changed")
             if self._stopping or self._inline_wait is not None:
                 raise DriveClientError("graph_submit_unavailable" if graph else "acquire_unavailable")
+            if body["selectionRef"] not in self._selection_refs.get(body["connectionId"], set()):
+                raise DriveClientError("unknown_selection_reference")
             # Claim the wait and consume its one-shot ticket together. A local
             # refusal must leave the original graph available for submission.
             if graph:
@@ -2449,6 +2506,7 @@ class DriveClient:
         self._browse_locations.clear()
         self._asset_ids = {}
         self._selection_refs = {}
+        self._selection_epochs.clear()
         self._artifact_ids = {}
         self._source_receipts.clear()
         self._retired.clear()
