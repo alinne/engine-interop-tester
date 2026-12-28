@@ -282,10 +282,11 @@ connection alone does not establish permission to read medical data.
 
 When a catalog reader is configured, all sessions must be distinct and use the same
 pinned HTTPS broker, tenant and consumer. Inspection requires `media-artifact.read`.
-It can retain ordinary Drive permissions but cannot use the publisher role or medical
-read scopes. The catalog session must have the `DicomCatalogReader` role with only
-`media-artifact.dicom-catalog.read`. A frame check also requires `DicomFrameReader`
-with only `media-artifact.dicom-frame.read`. Each dedicated credential goes only to its
+It can retain ordinary Drive permissions but cannot use a reserved publisher or medical
+reader identity or medical read scopes. The catalog principal `isolated-dicom-catalog`
+must have the `DicomCatalogReader` role with only `media-artifact.dicom-catalog.read`.
+A frame check also requires `isolated-dicom-frame` with the `DicomFrameReader` role
+and only `media-artifact.dicom-frame.read`. Each dedicated credential goes only to its
 reviewed read route and the broker's `auth.whoami` endpoint.
 
 The tester checks each session before use and again before accepting success. This mode

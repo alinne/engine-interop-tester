@@ -12,6 +12,8 @@ CATALOG = "ENGINE_DICOM_CATALOG_ACCESS_TOKEN"
 FRAME = "ENGINE_DICOM_FRAME_ACCESS_TOKEN"
 DRIVE = "ENGINE_ACCESS_TOKEN"
 INSTANCE = "d937bd49-f632-4b5e-be82-df3d035da0ee"
+PRINCIPALS = {"inspect": "principal-inspect", "dicomCatalog": "isolated-dicom-catalog",
+              "dicomFrame": "isolated-dicom-frame"}
 PROFILES = {
     "inspect": ("fixture-token", "Integration", "media-artifact.read"),
     "dicomCatalog": ("fixture-catalog", "DicomCatalogReader", "media-artifact.dicom-catalog.read"),
@@ -61,7 +63,7 @@ class ReaderBindingTests(unittest.TestCase):
                         raise AssertionError("unexpected identity request")
                     calls.append((slot, path))
                     _, role, scope = PROFILES[slot]
-                    identity = {"principal": "principal-" + slot, "role": role, "scopes": [scope],
+                    identity = {"principal": PRINCIPALS[slot], "role": role, "scopes": [scope],
                                 "sessionId": "session-" + slot, "tenantId": "tenant", "instanceId": INSTANCE,
                                 "issuedAtUtc": (now - timedelta(minutes=1)).isoformat(),
                                 "expiresAtUtc": (now + timedelta(minutes=5)).isoformat()}
@@ -93,7 +95,7 @@ class ReaderBindingTests(unittest.TestCase):
         self.assertIs(result["isSuccess"], success, result)
         if not success:
             self.assertEqual(set(result), {"action", "isSuccess", "reasonCodes"})
-        for private in ("fixture", "principal-", "session-", INSTANCE, "private-member", "DicomFrameReader"):
+        for private in ("fixture", "principal-", "isolated-", "session-", INSTANCE, "private-member", "DicomFrameReader"):
             self.assertNotIn(private, json.dumps(result))
         return result
 
@@ -261,3 +263,19 @@ class ReaderBindingTests(unittest.TestCase):
             self.check(success=allowed)
             if not allowed:
                 self.assertEqual([("inspect", route("whoAmI"))], self.calls)
+
+    def test_role_and_scope_cannot_substitute_for_the_expected_reader_principal(self):
+        self.case.acquire()
+        for slot in PROFILES:
+            wrong = ("isolated-iso-publisher", PRINCIPALS["dicomFrame"]) if slot == "inspect" else (
+                "another-reader", PRINCIPALS[slot].upper(),
+                PRINCIPALS["dicomFrame" if slot == "dicomCatalog" else "dicomCatalog"])
+            for principal in wrong:
+                with self.subTest(slot=slot, principal=principal):
+                    self.calls.clear()
+                    self.mutations.clear()
+                    for index in (1, 2):
+                        self.mutations[(slot, index)] = {"principal": principal}
+                    self.check()
+                    self.assertIn((slot, route("whoAmI")), self.calls)
+                    self.assertNotIn((slot, route(slot)), self.calls)

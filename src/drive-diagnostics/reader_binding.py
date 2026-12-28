@@ -19,11 +19,16 @@ _ROUTES = {
     "dicomFrame": ("media.dicom.verified-frame.read", "POST",
                    "e1a46c401c7f0eb6680c1290b7b90d6c6a85fbbc1a1a793824d4b9d118445f79"),
 }
-# DicomCatalogReadContractV1 and DicomFrameReadContractV1 in the Engine projection pin.
+# Keep the published-artifact profiles aligned with EngineDicomHTTPAuthenticationProfile
+# and ProtectedAppHostSessionProfile. This check never opens an app-host session.
 _READERS = {
-    "dicomCatalog": ("DicomCatalogReader", "media-artifact.dicom-catalog.read"),
-    "dicomFrame": ("DicomFrameReader", "media-artifact.dicom-frame.read"),
+    "dicomCatalog": ("isolated-dicom-catalog", "DicomCatalogReader", "media-artifact.dicom-catalog.read"),
+    "dicomFrame": ("isolated-dicom-frame", "DicomFrameReader", "media-artifact.dicom-frame.read"),
 }
+_RESERVED_PRINCIPALS = {"isolated-iso-publisher", *(profile[0] for profile in _READERS.values())}
+_RESERVED_ROLES = {"mediaartifactpublisher", "dicomselectedoriginalreader",
+                   *(profile[1].casefold() for profile in _READERS.values())}
+_MEDICAL_SCOPES = {profile[2] for profile in _READERS.values()}
 
 
 def reviewed(slot, operation):
@@ -84,12 +89,13 @@ def observe(slot, reply):
         if reply.get("lastUsedAtUtc") is not None and not issued <= _time(reply["lastUsedAtUtc"]) <= now:
             return None
         if slot == "inspect":
-            if (role.casefold() == "mediaartifactpublisher" or "media-artifact.read" not in scopes
-                    or any(role.casefold() == name.casefold() or scope in scopes for name, scope in _READERS.values())):
+            if (principal.casefold() in _RESERVED_PRINCIPALS or role.casefold() in _RESERVED_ROLES
+                    or "media-artifact.read" not in scopes
+                    or any(scope.casefold() in _MEDICAL_SCOPES for scope in scopes)):
                 return None
         else:
-            expected_role, scope = _READERS[slot]
-            if role != expected_role or scopes != [scope]:
+            expected_principal, expected_role, scope = _READERS[slot]
+            if principal != expected_principal or role != expected_role or scopes != [scope]:
                 return None
         # Keep the full wire precision, including the optional seventh digit.
         return Identity(instance, _digest(session), _digest(principal), _digest(role),
