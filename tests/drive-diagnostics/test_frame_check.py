@@ -606,7 +606,8 @@ class FrameCheckTests(unittest.TestCase):
         case, transport = self._frame_server()
         record = self.fixture._inspection()
         del record["httpStatus"]
-        published = {**record, "tenantId": {"value": "tenant"}, "artifactId": {"value": "artifact-1"}}
+        published = {**record, "tenantId": {"value": "tenant"}, "artifactId": {"value": "artifact-1"},
+                     "metadata": fixtures.drive_provenance("cloud-selection:fixture")}
         post, read, request, paths = self._shared_selection(transport, case, {
             "acquire": {"isSuccess": True, "publication": {"record": published}},
             "release": {**record, "state": "Tombstoned", "revision": record["revision"] + 1},

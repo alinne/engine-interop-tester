@@ -20,13 +20,69 @@ class RetainedTenantTests(unittest.TestCase):
     def publish(self):
         self.assertTrue(self.f._publish_source(self.client)["isSuccess"])
 
+    def _acquire_record(self, fields, *, selection="selection-1", deduplicated=False):
+        self.client._connection_ids = {"conn-1"}
+        self.client._selection_refs["conn-1"] = {"selection-1", "selection-2"}
+        record = {**self.record, "tenantId": {"value": "tenant"}, **fields}
+        del record["httpStatus"]
+        publication = {"record": record, "contentDeduplicated": deduplicated,
+                       "reasonCode": "media_artifact_published"}
+        reply = {"httpStatus": 200, "isSuccess": True, "publication": publication}
+        with mock.patch.object(self.client, "_request", return_value=reply) as send:
+            result = self.client.execute("acquire", {**self.f._acquisition(), "selectionRef": selection})
+        send.assert_called_once()
+        self.assertNotIn("metadata", str(result))
+        self.assertNotIn("sourceSelectionFingerprint", str(result))
+        self.assertNotIn(fixtures.drive_provenance()["sourceSelectionFingerprint"], str(result))
+        return result
+
+    def test_acquire_requires_complete_direct_drive_provenance(self):
+        identity = fixtures.drive_provenance()
+        cases = {"absent": {}, "empty": {"metadata": {}}, "malformed": {"metadata": []},
+                 "wrong-kind": {"metadata": {**identity, "sourceKind": "other"}}}
+        for key in identity:
+            cases["missing-" + key] = {"metadata": {k: v for k, v in identity.items() if k != key}}
+            cases["redacted-" + key] = {"metadata": {**identity, key: "[redacted]"}}
+        for scenario, fields in cases.items():
+            with self.subTest(scenario=scenario):
+                self.client = fixtures.DriveClient(self.client.config)
+                result = self._acquire_record(fields)
+                self.assertFalse(result["isSuccess"])
+                self.assertEqual(["engine_response_invalid"], result["reasonCodes"])
+                self.assertNotIn("publication", result)
+                self.assertFalse(self.client._source_receipts)
+                self.assertFalse(self.client._artifact_ids)
+
+    def test_acquire_binds_matching_source_on_publication_replay_and_deduplication(self):
+        for deduplicated in (False, True):
+            with self.subTest(deduplicated=deduplicated):
+                self.client = fixtures.DriveClient(self.client.config)
+                for _ in range(2):
+                    result = self._acquire_record({"metadata": fixtures.drive_provenance()},
+                                                  deduplicated=deduplicated)
+                    self.assertTrue(result["isSuccess"])
+                    self.assertEqual("artifact-1", result["retainedArtifactId"])
+                    self.assertEqual(self.record["revision"], self.client._source_receipts["artifact-1"].revision)
+
+    def test_same_bytes_from_another_selection_cannot_rebind_the_original_receipt(self):
+        fields = {"metadata": fixtures.drive_provenance()}
+        self.assertTrue(self._acquire_record(fields)["isSuccess"])
+        original = self.client._source_receipts["artifact-1"]
+        for replay in (fields, {}):
+            with self.subTest(provenance=bool(replay)):
+                result = self._acquire_record(replay, selection="selection-2")
+                self.assertFalse(result["isSuccess"])
+                self.assertEqual(["engine_response_invalid"], result["reasonCodes"])
+                self.assertNotIn("publication", result)
+                self.assertIs(original, self.client._source_receipts["artifact-1"])
+
     def test_acquire_rejects_conflicting_envelopes_before_binding_the_source(self):
         for level in ("response", "publication"):
             with self.subTest(level=level):
                 client = fixtures.DriveClient(self.client.config)
                 client._connection_ids = {"conn-1"}
                 client._selection_refs["conn-1"] = {"selection-1"}
-                record = {**self.record, "tenantId": {"value": "tenant"}}
+                record = {**self.record, "tenantId": {"value": "tenant"}, "metadata": fixtures.drive_provenance()}
                 del record["httpStatus"]
                 reply = {"httpStatus": 200, "isSuccess": True, "publication": {"record": record}}
                 envelope = reply if level == "response" else reply["publication"]

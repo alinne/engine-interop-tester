@@ -32,7 +32,8 @@ class ReplacementAccount(transport.Handler):
                 raise AssertionError("stale acquisition")
             record = transport.fixtures.OptionalDriveCapabilityTests._inspection()
             record.pop("httpStatus")
-            record.update(tenantId={"value": "tenant"}, artifactId={"value": "artifact-2"})
+            record.update(tenantId={"value": "tenant"}, artifactId={"value": "artifact-2"},
+                          metadata=transport.fixtures.drive_provenance(selection, "conn-2"))
             reply = {"isSuccess": True, "publication": {"record": record}}
         data = json.dumps(reply).encode()
         self.send_response(200)

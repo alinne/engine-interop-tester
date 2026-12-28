@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -21,6 +22,15 @@ SPEC.loader.exec_module(module)
 Config = module.Config
 DriveClient = module.DriveClient
 DriveClientError = module.DriveClientError
+
+
+def drive_provenance(selection="selection-1", connection="conn-1"):
+    return {
+        "sourceKind": "external-media",
+        "sourceProvider": "google-drive",
+        "sourceConnectionId": connection,
+        "sourceSelectionFingerprint": hashlib.sha256(selection.encode("utf-8")).hexdigest(),
+    }
 
 
 OPTIONAL_CONTRACTS = {
@@ -315,7 +325,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
 
     def test_response_isolation_after_refresh_reuses_connection_id(self):
         target = {"connectionId": "conn-1"}
-        record = {**self._inspection(), "tenantId": {"value": "tenant"}, "artifactId": {"value": "artifact-1"}}
+        record = {**self._inspection(), "tenantId": {"value": "tenant"}, "artifactId": {"value": "artifact-1"},
+                  "metadata": drive_provenance()}
         del record["httpStatus"]
         for action, payload, reply in (
             ("collections", target, {"collections": [{"collectionId": "old-folder"}]}),
@@ -712,9 +723,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         cases = {
             "wrong-id": {"artifactId": {"value": "other"}},
             "tenant": {"tenantId": {"value": "other"}},
-            "account": {"metadata": {"sourceConnectionId": "conn-2"}},
-            "provider": {"metadata": {"sourceProvider": "other"}},
-            "selection": {"metadata": {"sourceSelectionFingerprint": "0" * 64}},
+            "account": {"metadata": drive_provenance(connection="conn-2")},
+            "provider": {"metadata": {**drive_provenance(), "sourceProvider": "other"}},
+            "selection": {"metadata": drive_provenance("selection-2")},
             "state": {"state": "Publishing"}, "hash": {"contentSha256": "abc"},
             "oversize": {"sizeBytes": 4097}, "negative": {"sizeBytes": -1}, "boolean": {"sizeBytes": True},
             "alias": {}, "many": {}, "missing": {}, "empty": {}, "foreign-envelope": {},
@@ -725,7 +736,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 c._connection_ids = {"conn-1"}
                 c._selection_refs["conn-1"] = {"selection-1"}
                 record = {"artifactId": {"value": "artifact-1"}, "tenantId": {"value": "tenant"},
-                          "state": "Published", "contentSha256": "d" * 64, "sizeBytes": 4096, "revision": 1, **change}
+                          "state": "Published", "contentSha256": "d" * 64, "sizeBytes": 4096, "revision": 1,
+                          "metadata": drive_provenance(), **change}
                 response = {"httpStatus": 200, "isSuccess": True, "publication": {"record": record}}
                 if scenario == "alias":
                     response["artifactId"] = "other"
@@ -1235,7 +1247,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         client._connection_ids = {"conn-1", "conn-2"}
         client._selection_refs["conn-1"] = {"selection-1"}
         record = {**self._inspection(), "tenantId": {"value": "tenant"},
-                  "artifactId": {"value": "artifact-1"}, **changes}
+                  "artifactId": {"value": "artifact-1"}, "metadata": drive_provenance(), **changes}
         del record["httpStatus"]
         response = {"httpStatus": 200, "isSuccess": True, "publication": {"record": record}}
         with mock.patch.object(client, "_request", return_value=response):
@@ -1414,7 +1426,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 c = DriveClient(self.client.config)
                 c._connection_ids = {"conn-1"}
                 c._selection_refs["conn-1"] = {"selection-1"}
-                record = {**self._inspection(), "tenantId": "tenant"}
+                record = {**self._inspection(), "tenantId": "tenant", "metadata": drive_provenance()}
                 del record["httpStatus"]
                 response = {"isSuccess": True, "httpStatus": 200, "publication": {"record": record}}
                 if scenario == "missing-status":
@@ -1807,7 +1819,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 "record": {
                     "artifactId": {"value": "artifact-nested"},
                     "contentSha256": "a" * 64, "state": "Published", "tenantId": {"value": "tenant"},
-                    "metadata": {"sourceConnectionId": "conn-1", "sourceProvider": "google-drive"},
+                    "metadata": drive_provenance(),
                     "sizeBytes": 4096, "revision": 1,
                     "contentType": "application/dicom",
                 },
@@ -1838,7 +1850,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
             self.assertEqual(1, request.call_count)
             request.return_value = {"isSuccess": True, "httpStatus": 200, "publication": {"record": {
                 "tenantId": {"value": "tenant"}, "artifactId": {"value": "artifact-1"}, "state": "Published",
-                "sizeBytes": 13, "revision": 1, "contentSha256": "a" * 64}}}
+                "sizeBytes": 13, "revision": 1, "contentSha256": "a" * 64, "metadata": drive_provenance()}}}
             acquired = self.client.execute("acquire", {
                 "connectionId": "conn-1", "selectionRef": "selection-1", "artifactId": "artifact-1",
                 "maximumBytes": "1000", "publication": {

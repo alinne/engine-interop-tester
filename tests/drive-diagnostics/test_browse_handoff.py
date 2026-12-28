@@ -297,7 +297,8 @@ class BrowseHandoffTests(unittest.TestCase):
                     fingerprint = hashlib.sha256(handle.encode()).hexdigest()
                     record = {"artifactId": "artifact-1", "tenantId": "tenant", "state": "Published",
                               "sizeBytes": 40, "revision": 1, "contentSha256": "c" * 64,
-                              "metadata": {"sourceSelectionFingerprint": "0" * 64 if mismatch else fingerprint}}
+                              "metadata": {**fixtures.drive_provenance(handle),
+                                           "sourceSelectionFingerprint": "0" * 64 if mismatch else fingerprint}}
                     reply = {"httpStatus": 200, "isSuccess": True, "publication": {"record": record}}
                     payload = {**fixtures.OptionalDriveCapabilityTests._acquisition(), "selectionRef": handle}
                     with patch.object(client, "_request", return_value=reply) as send:

@@ -135,7 +135,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.command == "POST" and path == route("acquire"):
             if json.loads(body)["connectionId"] != "conn-1":
                 raise AssertionError("wrong connection")
-            item = {**doc, "tenantId": {"value": "tenant"}, "artifactId": {"value": "artifact-1"}}
+            item = {**doc, "tenantId": {"value": "tenant"}, "artifactId": {"value": "artifact-1"},
+                    "metadata": fixtures.drive_provenance()}
             data = json.dumps({"isSuccess": True, "publication": {"record": item}}).encode()
         elif self.command == "POST" and path == route("start"):
             data = json.dumps({"isSuccess": True, "state": "simulated", "providerId": "google-drive",

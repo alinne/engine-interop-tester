@@ -12,6 +12,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from test_drive_optional_capabilities import drive_provenance
+
 
 MODULE = Path(__file__).parents[2] / "src" / "drive-diagnostics" / "engine_client.py"
 SPEC = importlib.util.spec_from_file_location("drive_engine_client", MODULE)
@@ -357,6 +359,7 @@ class DriveClientTests(unittest.TestCase):
                        "consentRequiredPurposes": [], "retentionPolicyId": "policy:test",
                        "retentionClass": "Tier1_Operational", "idempotencyKey": "synthetic-attempt"}}
         publication = {"isSuccess": True, "connectionId": "conn-1", "publication": {"record": {
+            "metadata": drive_provenance(),
             "artifactId": {"value": "artifact-1"}, "tenantId": {"value": "tenant"},
             "state": "Published", "contentSha256": "a" * 64, "sizeBytes": 4096, "revision": 1}}}
         for mode in ("short", "partial", "range"):

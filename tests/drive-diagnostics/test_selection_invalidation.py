@@ -277,7 +277,7 @@ class SelectionInvalidationTests(unittest.TestCase):
             with self.client._read_lock:
                 self.client._retire_listing("conn-1")
             record = {**self.fixture._inspection(), "tenantId": {"value": "tenant"},
-                      "artifactId": {"value": "artifact-1"}}
+                      "artifactId": {"value": "artifact-1"}, "metadata": fixtures.drive_provenance()}
             del record["httpStatus"]
             return {"httpStatus": 200, "isSuccess": True, "publication": {"record": record}}
         with mock.patch.object(self.client, "_request", side_effect=late_success):

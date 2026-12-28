@@ -3470,14 +3470,14 @@ def _bound_publication(record: Mapping[str, Any], request: Mapping[str, Any], te
             or type(size) is not int or not 0 <= size <= request["maximumBytes"]
             or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)):
         return False
-    metadata = record.get("metadata", {})
-    # Internal projections may include provenance. It must agree with the
-    # submitted selection, and it never crosses the browser boundary.
+    # A replay can return a previous record for identical bytes. Require the
+    # direct Drive service's original selection proof before binding a receipt.
+    metadata = record.get("metadata")
     return (isinstance(metadata, Mapping)
-            and metadata.get("sourceProvider", _PROVIDER_ID) == _PROVIDER_ID
-            and metadata.get("sourceConnectionId", request["connectionId"]) == request["connectionId"]
-            and ("sourceSelectionFingerprint" not in metadata
-                 or metadata["sourceSelectionFingerprint"] == hashlib.sha256(request["selectionRef"].encode()).hexdigest()))
+            and metadata.get("sourceKind") == "external-media"
+            and metadata.get("sourceProvider") == _PROVIDER_ID
+            and metadata.get("sourceConnectionId") == request["connectionId"]
+            and metadata.get("sourceSelectionFingerprint") == hashlib.sha256(request["selectionRef"].encode("utf-8")).hexdigest())
 
 
 def _valid_opaque_artifact_id(value: str) -> bool:

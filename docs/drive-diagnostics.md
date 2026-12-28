@@ -136,7 +136,16 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    ID against the same rules used to read it. It never selects a policy or creates a key
    on your behalf.
 
-   Prepare must return a complete Engine ticket for the selected account and file.
+   For a direct acquisition, the bridge checks the publication record against the
+   selected Drive connection and the SHA-256 fingerprint of the exact selection handle.
+   It requires the source kind `external-media` and provider `google-drive` even when
+   Engine reuses identical content or returns an earlier publication. Missing or
+   conflicting evidence leaves the acquisition unconfirmed. Check the original
+   artifact and idempotency key before retrying. A matching file hash alone cannot
+   identify the selected file. The bridge keeps this metadata out of the browser.
+
+   Graph preparation uses a separate binding. Prepare must return a complete Engine
+   ticket for the selected account and file.
    The tester checks the invocation, scope, root job, graph hash and UTC expiry.
    Engine decides whether the ticket has expired. If Status, Watch or Cancel
    names a different account, file or job, the tester keeps the last confirmed
