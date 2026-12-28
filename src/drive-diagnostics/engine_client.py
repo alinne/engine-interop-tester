@@ -127,6 +127,25 @@ _MEDIA_ARTIFACT_VERIFY_REASON_CODES = frozenset((
 ))
 
 
+def _load_reply(data: bytes) -> Any:
+    """Successes and refusals must have one interpretation, even in nested records."""
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError()
+            result[key] = value
+        return result
+
+    def finite(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError()
+        return number
+
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_constant=finite, parse_float=finite)
+
+
 def _project_http_error(data: bytes, status: int) -> dict[str, Any]:
     """Expose only bounded transport evidence and fixed public graph errors.
 
@@ -143,8 +162,8 @@ def _project_http_error(data: bytes, status: int) -> dict[str, Any]:
     if type(status) is int and 400 <= status <= 599:
         output["httpStatus"] = status
     try:
-        parsed = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        parsed = _load_reply(data)
+    except (ValueError, RecursionError):
         return output
     if not isinstance(parsed, dict):
         return output
@@ -158,6 +177,12 @@ def _project_http_error(data: bytes, status: int) -> dict[str, Any]:
         reason_code = parsed["reasonCode"]
     else:
         reason_code = parsed.get("errorCode")
+    # A direct 403 can retire a selection. Only the published ProblemDetails
+    # shape may carry that verdict. Check it before dropping private fields.
+    if status == 403 and reason_code == "cloud_external_media_access_denied":
+        if (type(parsed.get("status", status)) is not int or parsed.get("status", status) != status
+                or parsed.keys() - {"type", "title", "detail", "status", "instance", "traceId", "errorCode"}):
+            return output
     if type(reason_code) is str and (
         reason_code in _PUBLIC_GRAPH_ADMISSION_REASON_CODES
         or reason_code in _PUBLIC_HTTP_TRANSPORT_REASON_CODES
@@ -1065,6 +1090,7 @@ class DriveClient:
                     or result.get("incompleteSearch", False) is not False
                     or not isinstance(items, list) or not all(_matches_browse_owner(row, owner) for row in items)):
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
+        invalid = {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
         if action in {"acquire", "graphSubmitAcquire"} and request:
             # A refusal can invalidate an existing selection. Check any explicit
             # provenance before normalization drops it, including on failures.
@@ -1072,13 +1098,16 @@ class DriveClient:
                 if isinstance(envelope, Mapping) and (
                         not _matches_retained_tenant(envelope, tenant_id)
                         or not _matches_browse_owner(envelope, request.get("connectionId"))
-                        or envelope.get("selectionRef", request.get("selectionRef")) != request.get("selectionRef")):
-                    return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
+                        or not _matches_acquire_selection(envelope, request.get("selectionRef"))):
+                    return invalid
         if type(status) is not int or not 200 <= status < 300:
             if action in {"acquire", "inspect", "verify", "release", "delete"} and result.get("isSuccess") is not False:
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
+            if (action == "acquire" and _REJECTED_SELECTION_CODES.intersection(_failure_reason_codes(result))
+                    and not (type(status) is int and status == 403
+                             and result.get("reasonCodes") == ["cloud_external_media_access_denied"])):
+                return {"isSuccess": False, "reasonCodes": ["engine_http_error"], "httpStatus": status}
             return normalized
-        invalid = {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
         if action in {"acquire", "inspect", "verify", "release", "delete"} and not _matches_retained_tenant(result, tenant_id):
             return invalid
         if action in {"inspect", "release", "delete"}:
@@ -1115,15 +1144,17 @@ class DriveClient:
                 reasons = _reason_codes(nested.get("reasonCodes")) or _reason_codes(result.get("reasonCodes"))
                 if "cloud_browse_connection_changed" in reasons:
                     owner = request.get("connectionId") if request else None
-                    if (not owner or result.get("connectionId") != owner or result["isSuccess"] or nested_success
+                    common = {"connectionId", "tenantId", "providerId", "isSuccess", "reasonCodes"}
+                    if (result.keys() - common - {"httpStatus", "result"}
+                            or nested.keys() - common - {"assets", "collections", "continuationToken", "hasMore", "incompleteSearch"}
+                            or not owner or result.get("connectionId") != owner or result["isSuccess"] or nested_success
                             or nested.get("assets") != [] or nested.get("collections") != []
                             or nested.get("reasonCodes") != ["cloud_browse_connection_changed"]
                             or result.get("reasonCodes", reasons) != reasons
-                            or result.get("assets", []) != [] or result.get("collections", []) != []
+                            or nested.get("incompleteSearch", False) is not False
+                            or nested.get("continuationToken") is not None or nested.get("hasMore", False) is not False
                             or any(not _matches_browse_owner(item, owner) or not _matches_retained_tenant(item, tenant_id)
-                                   or _has_artifact_alias(item) or item.get("incompleteSearch", False) is not False
-                                   or item.get("continuationToken") is not None or item.get("nextPageToken") is not None
-                                   or item.get("hasMore", False) is not False for item in (result, nested))):
+                                   for item in (result, nested))):
                         return invalid
                 return {
                     "isSuccess": False,
@@ -1142,14 +1173,16 @@ class DriveClient:
             if type(result.get("isSuccess")) is not bool or not isinstance(publication, Mapping):
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
             if result.get("isSuccess") is not True:
-                if publication.get("isSuccess", False) is not False or publication.get("record") is not None:
+                if (publication.get("isSuccess", False) is not False
+                        or any(_has_artifact_alias(item) or item.get("record") is not None
+                               or any(key in item for key in ("assets", "collections", "result", "output"))
+                               for item in (result, publication))):
                     return invalid
                 reasons = _reason_codes(result.get("reasonCodes")) or _reason_codes(publication.get("reasonCodes"))
-                if ("cloud_download_connection_changed" in reasons
-                        and (reasons != ["cloud_download_connection_changed"]
-                             or any(item.get("reasonCodes", reasons) != reasons or _has_artifact_alias(item)
-                                    or item.get("record") is not None for item in (result, publication)))):
-                    return invalid
+                if "cloud_download_connection_changed" in reasons or _REJECTED_SELECTION_CODES.intersection(reasons):
+                    if (status != 200 or any(item.get("reasonCodes", reasons) != reasons for item in (result, publication))
+                            or "cloud_download_connection_changed" in reasons and len(reasons) != 1):
+                        return invalid
                 return {
                     "isSuccess": False,
                     "reasonCodes": reasons or ["engine_response_invalid"],
@@ -1300,6 +1333,10 @@ class DriveClient:
             if completed:
                 return {**normalized, "isSuccess": True, "reasonCodes": _reason_codes(result.get("reasonCodes"))}
             if known_terminal:
+                if action == "graphSubmitAcquire" and (
+                        status != 200 or "isSuccess" in result or result.get("output") is not None
+                        or result.get("record") is not None):
+                    return invalid
                 reasons = _reason_codes(result.get("reasonCodes")) or ["external_media_graph_not_completed"]
                 return {**normalized, "isSuccess": False, "reasonCodes": reasons}
             return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
@@ -2253,22 +2290,7 @@ class DriveClient:
         if not data:
             return {"isSuccess": False, "reasonCodes": ["engine_empty_response"], "httpStatus": status}
         try:
-            # Every identity field must have one unambiguous interpretation, including nested records.
-            def unique(pairs):
-                result = {}
-                for key, value in pairs:
-                    if key in result:
-                        raise ValueError()
-                    result[key] = value
-                return result
-
-            def finite(value):
-                number = float(value)
-                if not math.isfinite(number):
-                    raise ValueError()
-                return number
-
-            parsed = json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_constant=finite, parse_float=finite)
+            parsed = _load_reply(data)
         except (ValueError, RecursionError):
             return {"isSuccess": False, "reasonCodes": ["engine_invalid_response"], "httpStatus": status}
         if not isinstance(parsed, dict):
@@ -3185,6 +3207,15 @@ def _valid_browse_collection(row: Mapping[str, Any]) -> bool:
             and row.get("kind") in ("folder", "shared_drive")
             and row.get("collectionRef", ref) == ref and row.get("id", ref) == ref
             and (drive is None or isinstance(drive, str) and 0 < len(drive) <= 4096 and drive == drive.strip()))
+
+
+def _matches_acquire_selection(envelope: Mapping[str, Any], selection: Any) -> bool:
+    # Use the browse alias rules with the requested selector as the anchor.
+    # A provider asset ID can be metadata. A cloud-selection ID names a file.
+    if envelope.get("selectionRef", selection) != selection:
+        return False
+    row = {key: envelope[key] for key in ("opaqueSelectionRef", "assetId") if key in envelope}
+    return _valid_file_rows([{"selectionRef": selection, **row}], require_identity=True)
 
 
 def _valid_file_rows(rows: Any, *, require_identity: bool, folder_ids: Iterable[str] = ()) -> bool:

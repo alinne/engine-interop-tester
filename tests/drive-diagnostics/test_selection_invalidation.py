@@ -147,6 +147,116 @@ class SelectionInvalidationTests(unittest.TestCase):
         self.assertFalse(result.get("connectionChanged"))
         self.assertEqual({"fresh"}, self.client._selection_refs["conn-1"])
 
+    def prepared_listing(self):
+        self.client._graph_bindings.clear()
+        self.client._pending_receipts.clear()
+        self.client._selection_refs["conn-1"] = {"selection-1", "selection-2"}
+        self.seed_navigation()
+        self.prepare()
+        return self.client._graph_bindings["acquire"]
+
+    def test_browse_change_with_file_claims_cannot_clear_navigation(self):
+        failure = {"isSuccess": False, "collections": [], "assets": [],
+                   "reasonCodes": ["cloud_browse_connection_changed"]}
+        for nested in (False, True):
+            for key in ("selectionRef", "opaqueSelectionRef", "assetId", "record", "publication", "output"):
+                with self.subTest(nested=nested, key=key):
+                    ticket = self.prepared_listing()
+                    reply = {"httpStatus": 200, "connectionId": "conn-1", "isSuccess": False,
+                             "result": dict(failure)}
+                    (reply["result"] if nested else reply)[key] = "cloud-selection:unrelated"
+                    with mock.patch.object(self.client, "_request", return_value=reply):
+                        result = self.client.execute("browse", {"connectionId": "conn-1"})
+                    self.assertEqual(["engine_response_invalid"], result["reasonCodes"])
+                    self.assertNotIn("connectionChanged", result)
+                    self.assertIs(ticket, self.client._graph_bindings["acquire"])
+                    self.assertEqual({"folder"}, self.client._collection_ids["conn-1"])
+                    self.assertEqual({"selection-1", "selection-2"}, self.client._selection_refs["conn-1"])
+
+    def test_download_refusal_with_a_foreign_file_cannot_disarm_either_preparation_or_listing(self):
+        for reason in ("cloud_download_connection_changed", "cloud_download_source_changed"):
+            for nested in (False, True):
+                for key in ("opaqueSelectionRef", "assetId", "items", "assets", "result", "output",
+                            "record", "artifactId", "retainedArtifactId"):
+                    with self.subTest(reason=reason, nested=nested, key=key):
+                        ticket = self.prepared_listing()
+                        claims = {key: "cloud-selection:" + "f" * 64, "selectionRef": "selection-1"}
+                        fields = {"publication": claims} if nested else claims
+                        self.assertEqual(["engine_response_invalid"], self.reject(reason, **fields))
+                        self.assertIs(ticket, self.client._graph_bindings["acquire"])
+                        self.assertEqual({"folder"}, self.client._collection_ids["conn-1"])
+                        self.assertEqual({"selection-1", "selection-2"}, self.client._selection_refs["conn-1"])
+
+    def test_download_aliases_distinguish_matching_selectors_from_plain_asset_metadata(self):
+        chosen, other = ("cloud-selection:" + digit * 64 for digit in "01")
+        for nested in (False, True):
+            for claims, valid in (({"assetId": chosen}, True), ({"opaqueSelectionRef": chosen}, True),
+                                  ({"assetId": "provider-metadata"}, True), ({"assetId": False}, False),
+                                  ({"assetId": "cloud-selection:"}, False), ({"assetId": other}, False),
+                                  ({"opaqueSelectionRef": other}, False)):
+                with self.subTest(nested=nested, claims=claims):
+                    self.client._selection_refs["conn-1"] = {chosen, other}
+                    self.payload.update(selectionRef=chosen)
+                    self.prepare(chosen)
+                    binding = self.client._graph_bindings["acquire"]
+                    with mock.patch.object(self.client, "_request", side_effect=fixtures.DriveClientError("engine_unreachable")):
+                        with self.assertRaisesRegex(fixtures.DriveClientError, "engine_unreachable"):
+                            self.client.execute("graphSubmitAcquire", {"graphKind": "acquire"})
+                    self.payload.update(artifactId="direct")
+                    chain = self.client._browse_chain = fixtures.module._BrowseChain(False, "conn-1", {}, set(), "page")
+                    retry = self.client._browse_retry = fixtures.module._BrowseChain(False, "conn-1", {}, set(), "retry")
+                    fields = {"publication": claims} if nested else claims
+                    reason = "cloud_download_connection_changed"
+                    self.assertEqual([reason if valid else "engine_response_invalid"], self.reject(reason, **fields))
+                    self.assertEqual(None if valid else {chosen, other}, self.client._selection_refs.get("conn-1"))
+                    self.assertIs(None if valid else chain, self.client._browse_chain)
+                    self.assertIs(None if valid else retry, self.client._browse_retry)
+                    self.assertEqual(binding["invocationRef"], self.client._bound_body(
+                        "graphStatus", {"graphKind": "acquire"})["__graphInvocationRef"])
+                    self.assertIn("artifact-1", self.client._pending_receipts)
+                self.client._graph_bindings.clear()
+                self.client._pending_receipts.clear()
+                self.payload = self.fixture._acquisition()
+
+    def test_contradictory_failed_graph_keeps_the_file_and_original_recovery_ticket(self):
+        for fields in ({"opaqueSelectionRef": "selection-2"}, {"assetId": "cloud-selection:" + "f" * 64},
+                       {"output": {}}, {"output": False}, {"output": {"artifactId": "foreign"}},
+                       {"isSuccess": True}, {"record": {"artifactId": "foreign"}}):
+            with self.subTest(fields=fields):
+                ticket = self.prepared_listing()
+                failure = {"httpStatus": 200, "scopeId": "scope", "invocationRef": "a" * 64, "rootJobId": "job",
+                           "graphHash": "b" * 64, "status": "Failed", "reasonCodes": ["cloud_download_source_changed"],
+                           **fields}
+                with mock.patch.object(self.client, "_request", return_value=failure):
+                    result = self.client.execute("graphSubmitAcquire", {"graphKind": "acquire"})
+                self.assertFalse(result.get("selectionRejected"))
+                self.assertIn("selection-1", self.client._selection_refs["conn-1"])
+                self.assertIn("artifact-1", self.client._pending_receipts)
+                self.assertTrue(self.client._graph_bindings["acquire"]["submitted"])
+                self.assertEqual(ticket["invocationRef"], self.client._bound_body(
+                    "graphStatus", {"graphKind": "acquire"})["__graphInvocationRef"])
+
+    def test_only_unambiguous_access_denial_can_retire_the_selected_file(self):
+        for status, body in (
+            (502, b'{"errorCode":"cloud_external_media_access_denied"}'),
+            (403, b'{"errorCode":"cloud_external_media_access_denied","status":502}'),
+            (403, b'{"errorCode":"cloud_external_media_access_denied","status":403.0}'),
+            (403, b'{"errorCode":"cloud_external_media_access_denied","opaqueSelectionRef":"foreign"}'),
+            (403, b'{"errorCode":"cloud_external_media_access_denied","connectionId":"conn-2"}'),
+            (403, b'{"reasonCode":"cloud_external_media_access_denied"}'),
+            (403, b'{"errorCode":"cloud_external_media_access_denied","isSuccess":true}'),
+            (403, b'{"errorCode":"other","errorCode":"cloud_external_media_access_denied"}'),
+        ):
+            with self.subTest(status=status, body=body):
+                ticket = self.prepared_listing()
+                response = fixtures.module._project_http_error(body, status)
+                with mock.patch.object(self.client, "_request", return_value=response):
+                    result = self.client.acquire_for_ticket(self.payload, fixtures.module.VerifiedReadControl())
+                self.assertFalse(result["isSuccess"])
+                self.assertNotIn("cloud_external_media_access_denied", result["reasonCodes"])
+                self.assertIs(ticket, self.client._graph_bindings["acquire"])
+                self.assertIn("selection-1", self.client._selection_refs["conn-1"])
+
     def test_old_download_cannot_claim_reused_selector_after_binding_change(self):
         submit = self.client._submit_acquire
 

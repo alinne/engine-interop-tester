@@ -113,7 +113,11 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    If Engine explicitly reports a source change, a rejected selection or an access
    denial, browse again before choosing that file. The tester removes the rejected
    choice and any matching unsubmitted acquisition preparation. Other files and
-   submitted jobs keep their state.
+   submitted jobs keep their state. Any returned selection handles must agree
+   with the chosen file. A plain provider asset ID can accompany a selection.
+   A conflicting handle, a failed graph job with output, or an ambiguous HTTP
+   error leaves the selection in place. Use Status with the original ticket
+   to check a submitted job before trying again.
 
    If Engine confirms that the Drive connection changed, start at a root location
    and select the file again. The tester clears that connection's folders, files,
