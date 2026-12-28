@@ -567,6 +567,10 @@ add no Engine endpoint or compliance event.
   validation and the configured pin still precede any authenticated request. The tester uses
   CPython's per-connection `http.client` hook `_create_connection`. Controlled reads fail
   before dialing if that hook is unavailable. Run the transport suite on interpreter upgrades.
+- The acquisition record must identify the configured tenant. Engine normally omits the
+  tenant from consumer records. If an acquisition envelope, inspection, verification or
+  cleanup reply includes a tenant, it must match before the tester accepts the result.
+  A conflicting inspection stops the next read or discards a result already in flight.
 - For a tombstone or deletion, the tester checks the selected account against any known owner
   before sending the request. The reply must match the requested artifact and state, any known
   hash and byte count, and the original account and acquisition. A state change must advance a

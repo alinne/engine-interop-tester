@@ -994,6 +994,8 @@ class DriveClient:
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"]}
             return normalized
         invalid = {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
+        if action in {"acquire", "inspect", "verify", "release", "delete"} and not _matches_retained_tenant(result, tenant_id):
+            return invalid
         if action in {"inspect", "release", "delete"}:
             # The broker returns the projected lifecycle record, including on
             # tombstone/delete. An HTTP success alone cannot retire a source.
@@ -1054,6 +1056,7 @@ class DriveClient:
                 return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
             artifact_id = _canonical_artifact_value(record.get("artifactId"))
             if (not request or not _bound_publication(record, request, tenant_id)
+                    or not _matches_retained_tenant(publication, tenant_id)
                     or publication.get("isSuccess", True) is not True
                     or result.get("connectionId", request["connectionId"]) != request["connectionId"]
                     or result.get("providerId", _PROVIDER_ID) != _PROVIDER_ID
@@ -1121,8 +1124,7 @@ class DriveClient:
                     not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", value)
                 ):
                     return {"isSuccess": False, "reasonCodes": ["engine_response_invalid"], "httpStatus": status}
-            if ("tenantId" in result and _canonical_artifact_value(result["tenantId"]) != tenant_id
-                    or "isSuccess" in result and result["isSuccess"] is not (exists and verified)):
+            if "isSuccess" in result and result["isSuccess"] is not (exists and verified):
                 return invalid
             expected, actual = result.get("expectedSha256"), result.get("actualSha256")
             if expected and actual and verified != (expected.lower() == actual.lower()):
@@ -2417,7 +2419,8 @@ class DriveClient:
 
         try:
             reply = self._request(operation["method"], path, query={}, body=body, expect_binary=False)
-            result = self._sanitize(action, self._normalize_published_shape(action, reply, request=route))
+            result = self._sanitize(action, self._normalize_published_shape(
+                action, reply, request=route, tenant_id=self.config.tenant_id))
             with self._read_lock:
                 return settle(reply, result)
         finally:
@@ -3118,6 +3121,12 @@ def _bound_browse_page(envelope: Mapping[str, Any], connection_id: Any) -> bool:
             and all(_matches_browse_owner(row, connection_id) for row in page["assets"])
             and _valid_file_rows(page["assets"], require_identity=True,
                                  folder_ids=(row["collectionId"] for row in page["collections"])))
+
+
+def _matches_retained_tenant(reply: Mapping[str, Any], tenant_id: str | None) -> bool:
+    # Consumer records omit tenantId. Check explicit claims before projection
+    # drops them. The original acquisition record still requires a tenant.
+    return "tenantId" not in reply or (bool(tenant_id) and _canonical_artifact_value(reply["tenantId"]) == tenant_id)
 
 
 def _bound_publication(record: Mapping[str, Any], request: Mapping[str, Any], tenant_id: str | None) -> bool:
