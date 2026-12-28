@@ -405,8 +405,10 @@ async function navigation(scenario) {
     await click('graph-next-page', ticket('b'));
     await click('graph-submit', graphPage('b', 'more'));
   } else {
-    await click('open-folder', listing(null, 'child-cursor'));
-    if (scenario === 'nav-shared-drives' || scenario === 'nav-shared-with-me') {
+    const retry = scenario === 'nav-shared-drives' || scenario === 'nav-shared-with-me';
+    const receipt = retry ? {pageReceipt: 'f'.repeat(32)} : {};
+    await click('open-folder', {...listing(null, 'child-cursor'), ...receipt});
+    if (retry) {
       await click('next-page', new Error('offline'));
       assert.deepEqual(result().reasonCodes, ['diagnostic_transport_failed']);
       assert.equal(path(), label + ' › Archive › Series <A>');
@@ -418,7 +420,8 @@ async function navigation(scenario) {
     await click('next-page', listing(scenario === 'nav-shortcut' ? shortcut
       : {collectionRef:'unopened', kind:'folder'}, 'more'));
     assert.deepEqual(requests.at(-1), {connectionId:'first', locationKind:'folder',
-      locationRef:second.collectionRef, ...scope, continuationToken:'child-cursor'});
+      locationRef:second.collectionRef, ...scope, continuationToken:'child-cursor',
+      ...receipt, ...(retry ? {explicitRetry: true} : {})});
   }
   assert.equal(path(), label + ' › Archive › Series <A>');
   if (scenario === 'nav-shortcut') {
@@ -493,7 +496,9 @@ async function navigation(scenario) {
   element('connection').value = 'first';
   if (process.argv[2].startsWith('nav-')) return navigation(process.argv[2]);
   element('view').value = 'shared-with-me';
-  await click('folders', page('A'));
+  const receipt = 'b'.repeat(32);
+  const issueReceipt = ['retry', 'retry-limit', 'retry-engine', 'retry-timeout', 'retry-refused'].includes(process.argv[2]);
+  await click('folders', {...page('A'), ...(issueReceipt ? {pageReceipt: receipt} : {})});
   assert.equal(element('next-page').hidden, false);
   switch (process.argv[2]) {
     case 'repeat':
@@ -505,16 +510,42 @@ async function navigation(scenario) {
       await checkCannotContinue();
       break;
     case 'retry':
-      await click('next-page', new Error('offline'));
-      assert.deepEqual(result().reasonCodes, ['diagnostic_transport_failed']);
+    case 'retry-engine':
+    case 'retry-timeout':
+    case 'retry-limit':
+    case 'retry-refused': {
+      assert.ok(!element('result').textContent.includes(receipt));
+      const bridge = process.argv[2] === 'retry-timeout' ? 'engine_request_timeout'
+        : process.argv[2] === 'retry-engine' ? 'engine_unreachable' : null;
+      if (process.argv[2] === 'retry-refused') {
+        await click('next-page', {isSuccess:false, reasonCodes:['engine_unreachable']});
+        checkStopped('engine_unreachable');
+        await checkCannotContinue();
+        break;
+      }
+      await click('next-page', bridge
+        ? {action:'browse', isSuccess:false, reasonCodes:[bridge], pageRetryable:true}
+        : new Error('offline'));
+      assert.equal(requests[1].pageReceipt, receipt);
+      assert.equal(requests[1].explicitRetry, undefined);
+      assert.deepEqual(result().reasonCodes, [bridge || 'diagnostic_transport_failed']);
       assert.equal(element('next-page').hidden, false);
       assert.equal(element('status').dataset.failed, 'true');
-      await click('next-page', page('B'));
-      assert.deepEqual(requests[2], requests[1]);
+      if (process.argv[2] === 'retry-limit') {
+        await click('next-page', new Error('offline'));
+        checkStopped('diagnostic_transport_failed');
+        await checkCannotContinue();
+        break;
+      }
+      await click('next-page', {...page('B'), pageReceipt:'d'.repeat(32)});
+      assert.deepEqual(requests[2], {...requests[1], explicitRetry:true});
       assert.equal(requests[2].continuationToken, 'A');
       await click('next-page', page('A'));
+      assert.equal(requests[3].explicitRetry, undefined);
+      assert.equal(requests[3].pageReceipt, 'd'.repeat(32));
       checkStopped('continuation_token_repeated');
       break;
+    }
     case 'expired':
       await click('next-page', {isSuccess: false, reasonCodes: ['cloud_pagination_cursor_invalid']});
       checkStopped('cloud_pagination_cursor_invalid');
@@ -591,11 +622,11 @@ async function navigation(scenario) {
     case 'folder-retry':
       element('folder').value = 'folder1';
       element('folder').change();
-      await click('open-folder', page('A'));
+      await click('open-folder', {...page('A'), pageReceipt:receipt});
       await click('next-page', new Error('offline'));
       await click('next-page', page('B'));
       assert.deepEqual(requests.at(-1), {connectionId: 'first', locationKind: 'folder',
-        locationRef: 'folder1', continuationToken: 'A'});
+        locationRef: 'folder1', continuationToken: 'A', pageReceipt:receipt, explicitRetry:true});
       assert.equal(result().isSuccess, true);
       break;
     case 'graph':
@@ -1053,6 +1084,9 @@ async function navigation(scenario) {
 
     def test_graph_observation_only_keeps_current_selection(self):
         self._run_browse_scenarios(("observation-status", "observation-watch"))
+
+    def test_page_retry_boundary(self):
+        self._run_browse_scenarios(("retry-engine", "retry-timeout", "retry-limit", "retry-refused"))
 
     def test_browse_page_lifetime(self):
         self._run_browse_scenarios(("repeat", "cycle", "retry", "expired", "reset", "late", "late-failure",

@@ -70,7 +70,11 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    accounts or views clears the path, as does a refusal from Engine. If a network
    interruption prevents the return, choose **Back one level** again to retry.
    If the next page fails to load over the network, the folder path stays visible.
-   Retry the same page with **Load next page**. A refused or expired cursor ends that listing.
+   Choose **Load next page** once to retry the interrupted page. The local bridge binds the
+   retry to the last direct browse request and asks Engine to check access and read the page
+   again. This works even if the reply was lost after Engine returned the page. A second
+   interruption, refusal, or expired cursor ends the listing. Browse the location again
+   to restart. The retry never submits a graph or repeats an import.
    Switching connections, refreshing the list, starting or checking sign-in, and successful
    revocation also reset the file name, subject IDs, purposes, retention settings, output path,
    and action keys to their page defaults. Byte and time limits stay as entered. Browsing a

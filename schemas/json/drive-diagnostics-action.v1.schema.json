@@ -120,10 +120,19 @@
           "payload": {
             "properties": {
               "locationKind": {"enum": ["my_drive_root", "shared_with_me", "shared_drives", "shared_drive", "folder"]}
-            }
+            },
+            "dependentSchemas": {
+              "pageReceipt": {
+                "required": ["continuationToken"],
+                "properties": {"continuationToken": {"$ref": "#/$defs/nonempty"}}
+              }
+            },
+            "if": {"required": ["explicitRetry"], "properties": {"explicitRetry": {"const": true}}},
+            "then": {"required": ["pageReceipt"]}
           }
         }
-      }
+      },
+      "else": {"properties": {"payload": {"not": {"required": ["pageReceipt"]}}}}
     }
   ],
   "$defs": {
@@ -168,6 +177,10 @@
         "selectionRef": {"$ref": "#/$defs/text"},
         "opaqueSelectionRef": {"$ref": "#/$defs/text"},
         "continuationToken": {"$ref": "#/$defs/text"},
+        "pageReceipt": {
+          "description": "Loopback-only receipt for this direct browse position. Never forwarded to Engine.",
+          "type": "string", "minLength": 32, "maxLength": 32, "pattern": "^[0-9a-f]{32}$"
+        },
         "view": {"$ref": "#/$defs/text"},
         "locationKind": {"$ref": "#/$defs/text"},
         "locationRef": {"$ref": "#/$defs/text"},

@@ -5,6 +5,8 @@ let selected = null;
 let retainedArtifact = null;
 let retainedArtifactDetails = null;
 let continuationToken = null;
+let pageReceipt = null;
+let retryPage = false;
 let browseContext = null;
 // Bound local history to CloudAssetPaginationCursorStore.MaxPages. These are
 // opaque Engine cursors. Only Engine can decide whether one is still valid.
@@ -124,6 +126,8 @@ function clearFiles({resetBrowse = true, clearArtifact = false} = {}) {
   byId("pagination").hidden = true;
   byId("next-page").hidden = true;
   continuationToken = null;
+  pageReceipt = null;
+  retryPage = false;
   if (resetBrowse) {
     forgetRecovery();
     browseContext = null;
@@ -290,6 +294,15 @@ function unsafeCursorPosition(cursor) {
 }
 function render(action, data, retryToken = null, payload = {}, expectedConnection = null) {
   let next = null;
+  const nextReceipt = data.pageReceipt;
+  if (action === "browse" && nextReceipt !== undefined) {
+    data = {...data};
+    delete data.pageReceipt;
+    if (typeof nextReceipt !== "string" || !/^[a-f0-9]{32}$/.test(nextReceipt)) {
+      data = {isSuccess: false, reasonCodes: ["diagnostic_response_invalid"]};
+      retryToken = null;
+    }
+  }
   const graphBrowse = action === "graphSubmitBrowse";
   if (graphBrowse && data.isSuccess && (!graphBrowsePage || data.graphOutput?.kind !== "browse"
       || data.graphOutput.connectionId !== graphBrowsePage.connectionId
@@ -507,6 +520,11 @@ function render(action, data, retryToken = null, payload = {}, expectedConnectio
     renderAssets(success ? (data.assets || data.items || []) : []);
     // Never send a graph result's cursor through the direct browse action.
     continuationToken = graphBrowse ? null : (success ? next : retryToken);
+    if (continuationToken) {
+      retryPage = !!retryToken;
+      pageReceipt = retryPage ? payload.pageReceipt : nextReceipt;
+      if (retryPage) byId("status").textContent = "Page interrupted. Choose Load next page to retry once.";
+    }
     if (!continuationToken) browseHistory.clear();
     if (!success && !retryToken) browseContext = null;
   }
@@ -946,6 +964,8 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
     graphBrowsePage = null;
     byId("graph-next-page").hidden = true;
     continuationToken = null;
+    pageReceipt = null;
+    retryPage = false;
     browseHistory.clear();
     byId("pagination").hidden = true;
     byId("next-page").hidden = true;
@@ -958,6 +978,9 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
     pendingGraphSubmission.request = request;
   }
   const isCurrent = () => activeRequest === request && request.connection === connectionId();
+  const retryToken = action === "browse" && !payload.explicitRetry && payload.pageReceipt
+    && payload.pageReceipt === pageReceipt && payload.continuationToken === continuationToken
+    ? continuationToken : null;
   pendingActions++;
   const buttons = document.querySelectorAll("button, select");
   buttons.forEach(button => button.disabled = true);
@@ -982,10 +1005,8 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
       const invalid = response?.ok === false || error?.name === "SyntaxError";
       // A manual retry is safe only for an interrupted read of this page.
       // Received Engine errors, including expired cursors, end the chain.
-      const retry = !invalid && action === "browse" && payload.continuationToken === continuationToken
-        ? continuationToken : null;
       const reason = invalid ? "diagnostic_response_invalid" : "diagnostic_transport_failed";
-      render(action, {isSuccess: false, reasonCodes: [reason]}, retry, payload, expectedConnection);
+      render(action, {isSuccess: false, reasonCodes: [reason]}, invalid ? null : retryToken, payload, expectedConnection);
       return;
     }
     if (!isCurrent()) return;
@@ -1026,7 +1047,10 @@ async function run(action, payload = {}, recovery = null, expectedConnection = n
         byId("artifact-id").value = "";
       }
     }
-    render(action, data, null, payload, expectedConnection);
+    const interrupted = response?.ok === true && data.action === "browse" && data.isSuccess === false
+      && data.pageRetryable === true && Array.isArray(data.reasonCodes) && data.reasonCodes.length === 1
+      && ["engine_unreachable", "engine_request_timeout"].includes(data.reasonCodes[0]);
+    render(action, data, interrupted ? retryToken : null, payload, expectedConnection);
     if (cancellationPending) {
       byId("status").textContent = "Cancellation was requested or is uncertain. Reconcile graph status or watch before using the acquisition.";
     }
@@ -1166,7 +1190,8 @@ byId("folders").addEventListener("click", () => {
 });
 byId("next-page").addEventListener("click", () => {
   if (!browseContext || !continuationToken) return;
-  run("browse", {...browseContext, continuationToken});
+  run("browse", {...browseContext, continuationToken, ...(pageReceipt ? {pageReceipt} : {}),
+    ...(retryPage ? {explicitRetry: true} : {})});
 });
 byId("acquire").addEventListener("click", () => run("acquire", graphAcquirePayload()));
 byId("inspect").addEventListener("click", () => runRetained("inspect"));

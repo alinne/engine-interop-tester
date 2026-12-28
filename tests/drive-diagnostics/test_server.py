@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import threading
 import unittest
+from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener, HTTPCookieProcessor
 from http.cookiejar import CookieJar
@@ -10,6 +11,7 @@ from http.cookiejar import CookieJar
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src/drive-diagnostics"))
 from server import make_server
+from engine_client import Config, DriveClient, DriveClientError
 
 
 class FakeClient:
@@ -47,6 +49,66 @@ class ServerTests(unittest.TestCase):
         if csrf:
             headers["X-Drive-CSRF"] = csrf
         return self.opener.open(Request(self.url + "/action", data=json.dumps(payload).encode(), headers=headers))
+
+    def test_page_retry_invalid_shape_is_refused_before_dispatch(self):
+        csrf = self.bootstrap()
+        page = {"continuationToken": "A", "pageReceipt": "a" * 32}
+        for action, payload in [
+            ("graphPrepareBrowse", page),
+            ("connections", page),
+            ("browse", {"pageReceipt": page["pageReceipt"]}),
+            ("browse", {**page, "continuationToken": ""}),
+            ("browse", {**page, "pageReceipt": "a" * 32 + "\n"}),
+            ("browse", {**page, "pageReceipt": None}),
+            ("browse", {"continuationToken": "A", "explicitRetry": True}),
+        ]:
+            with self.subTest(action=action, keys=sorted(payload)):
+                with self.assertRaises(HTTPError) as refused:
+                    with self.post({"action": action, "payload": payload}, csrf=csrf):
+                        pass
+                self.assertEqual(400, refused.exception.code)
+                refused.exception.close()
+        self.assertEqual([], self.client.calls)
+
+    def test_interrupted_page_rechecks_engine_through_loopback_once(self):
+        csrf = self.bootstrap()
+        client = DriveClient(Config("http://127.0.0.1:8765", "token", "product", "env",
+                                    "tenant", "workspace", "consumer", user_id="user"))
+        client._connection_ids.add("conn-1")
+        self.client.execute = client.execute
+        location = {"connectionId": "conn-1", "locationKind": "shared_with_me"}
+
+        def browse(**fields):
+            with self.post({"action": "browse", "payload": {**location, **fields}}, csrf=csrf) as response:
+                return json.load(response)
+
+        def page(cursor, name):
+            return {"isSuccess": True, "assets": [{"selectionRef": name}], "collections": [],
+                    "continuationToken": cursor}
+
+        for failure in ("lost-reply", "engine_unreachable", "engine_request_timeout"):
+            with self.subTest(failure=failure), mock.patch.object(client, "_request", side_effect=[
+                    page("A", "first"),
+                    page("B", "lost") if failure == "lost-reply" else DriveClientError(failure),
+                    page("B", "fresh"), page(None, "final")]) as engine:
+                first = browse()
+                fields = {"continuationToken": first["continuationToken"], "pageReceipt": first["pageReceipt"]}
+                interrupted = browse(**fields)
+                if failure != "lost-reply":
+                    self.assertEqual([failure], interrupted["reasonCodes"])
+                    self.assertTrue(interrupted.get("pageRetryable"))
+                # Discard the reply as a browser would after losing the connection.
+                recovered = browse(**fields, explicitRetry=True)
+                self.assertTrue(recovered["isSuccess"], recovered)
+                self.assertEqual("fresh", recovered["assets"][0]["selectionRef"])
+                self.assertNotEqual(first["pageReceipt"], recovered["pageReceipt"])
+                self.assertFalse(browse(**fields, explicitRetry=True)["isSuccess"])
+                self.assertTrue(browse(continuationToken="B", pageReceipt=recovered["pageReceipt"])["isSuccess"])
+                self.assertEqual(4, engine.call_count)
+                self.assertEqual(engine.call_args_list[1], engine.call_args_list[2])
+                for call in engine.call_args_list:
+                    self.assertNotIn("pageReceipt", str(call))
+                    self.assertNotIn("explicitRetry", str(call))
 
     def test_callback_allows_cross_site_navigation_but_never_reflects_secrets(self):
         calls = []

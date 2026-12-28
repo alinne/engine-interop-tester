@@ -28,7 +28,7 @@ PAYLOAD_KEYS = frozenset((
     "maximumBytes", "maximumDurationSeconds", "publication",
     "retainedArtifactId", "artifactId", "operationRef", "graphInvocationRef",
     "purpose", "relativeOutputPath", "idempotencyKey", "sessionId", "correlationId", "traceparent",
-    "graphKind", "graphScopeId", "graphCursor", "explicitRetry",
+    "graphKind", "graphScopeId", "graphCursor", "explicitRetry", "pageReceipt",
 ))
 _NUMERIC_PAYLOAD_KEYS = frozenset(("pageSize", "maximumBytes", "maximumDurationSeconds"))
 _PUBLICATION_KEYS = frozenset((
@@ -438,7 +438,12 @@ def make_server(client, port=8765):
                         return self.reject(400, "delete_purpose_required")
                     if not isinstance(payload.get("idempotencyKey"), str) or not payload["idempotencyKey"]:
                         return self.reject(400, "delete_idempotency_key_required")
+                if "pageReceipt" in payload and (action != "browse" or not payload.get("continuationToken")
+                                                 or not re.fullmatch(r"[a-f0-9]{32}", payload["pageReceipt"])):
+                    return self.reject(400)
                 if action == "browse":
+                    if payload.get("explicitRetry") and "pageReceipt" not in payload:
+                        return self.reject(400)
                     location_kind = payload.get("locationKind")
                     if location_kind is not None and location_kind not in {
                         "my_drive_root", "shared_with_me", "shared_drives", "shared_drive", "folder"

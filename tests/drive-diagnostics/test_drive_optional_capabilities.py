@@ -213,6 +213,92 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 self.client.execute("browse", {**start, "continuationToken": "B"})
             self.assertEqual(3, request.call_count)
 
+    def test_page_retry_requires_the_exact_live_listing_and_only_one_attempt(self):
+        c = self.client
+        c._connection_ids.add("conn-2")
+        c._remember_collections({"collections": [
+            {"collectionId": f, "kind": "folder", "driveId": "d"} for f in ("f1", "f2")
+        ]}, "conn-1", browse=True)
+        start = {"connectionId": "conn-1", "locationKind": "folder", "locationRef": "f1",
+                 "driveId": "d", "pageSize": 20}
+        first = {"isSuccess": True, "assets": [], "collections": [], "continuationToken": "A"}
+        with mock.patch.object(c, "_request", side_effect=[
+                first, DriveClientError("engine_unreachable"), DriveClientError("engine_unreachable"),
+                first, first, first, {**first, "continuationToken": None}]) as request:
+            follow = {**start, "continuationToken": "A", "pageReceipt": c.execute("browse", start)["pageReceipt"]}
+            self.assertTrue(c.execute("browse", follow)["pageRetryable"])
+            retry = {**follow, "explicitRetry": True}
+            for changes in ({"connectionId": "conn-2"}, {"locationRef": "f2"}, {"driveId": "other"},
+                            {"pageSize": 30}, {"continuationToken": "other"}, {"pageReceipt": "0" * 32}):
+                with self.subTest(changes=changes), self.assertRaises(DriveClientError):
+                    c.execute("browse", {**retry, **changes})
+            with self.assertRaises(DriveClientError):
+                c.execute("graphPrepareBrowse", retry)
+            with self.assertRaises(DriveClientError):
+                c.execute("browse", follow)
+            self.assertEqual(2, request.call_count)
+            self.assertFalse(c.execute("browse", retry).get("pageRetryable"))
+            with self.assertRaises(DriveClientError):
+                c.execute("browse", retry)
+            # A fresh listing can legitimately receive the very same Engine token.
+            root = {"connectionId": "conn-1", "locationKind": "shared_drives"}
+            old = {**root, "continuationToken": "A", "pageReceipt": c.execute("browse", root)["pageReceipt"]}
+            c.execute("browse", root)
+            with self.assertRaises(DriveClientError):
+                c.execute("browse", {**old, "explicitRetry": True})
+            c._clear_connection_bindings()
+            c._connection_ids.add("conn-1")
+            fresh = c.execute("browse", root)
+            with self.assertRaises(DriveClientError):
+                c.execute("browse", old)
+            # If the original never reached the bridge, the current receipt is still usable.
+            self.assertTrue(c.execute("browse", {**old, "pageReceipt": fresh["pageReceipt"],
+                                                 "explicitRetry": True})["isSuccess"])
+            self.assertEqual(7, request.call_count)
+
+    def test_page_retry_never_restores_refused_malformed_or_cyclic_continuations(self):
+        start = {"connectionId": "conn-1", "locationKind": "shared_with_me"}
+        page = {"isSuccess": True, "assets": [], "collections": [], "continuationToken": "A"}
+        for invalid in (page, {**page, "incompleteSearch": True}, {**page, "httpStatus": 200},
+                        {"isSuccess": False, "reasonCodes": ["cloud_pagination_cursor_invalid"]},
+                        {"isSuccess": False, "reasonCodes": ["engine_unreachable"], "pageRetryable": True}):
+            with self.subTest(invalid=invalid), mock.patch.object(
+                    self.client, "_request", side_effect=[page, invalid]) as request:
+                receipt = self.client.execute("browse", start)["pageReceipt"]
+                follow = {**start, "continuationToken": "A", "pageReceipt": receipt}
+                result = self.client.execute("browse", follow)
+                self.assertFalse(result["isSuccess"])
+                self.assertNotIn("pageRetryable", result)
+                with self.assertRaises(DriveClientError):
+                    self.client.execute("browse", {**follow, "explicitRetry": True})
+                self.assertEqual(2, request.call_count)
+
+    def test_page_retry_cannot_replace_a_newer_listing_on_late_completion(self):
+        c = self.client
+        start = {"connectionId": "conn-1", "locationKind": "my_drive_root"}
+        page = {"isSuccess": True, "assets": [], "collections": [], "continuationToken": "A"}
+        for interrupted in (False, True):
+            def late(*args, **kwargs):
+                with mock.patch.object(c, "_request", return_value=page):
+                    replacement.update(c.execute("browse", start))
+                if interrupted:
+                    raise DriveClientError("engine_unreachable")
+                return {**page, "assets": [{"selectionRef": "discard"}], "continuationToken": "old"}
+
+            replacement = {}
+            with self.subTest(interrupted=interrupted), mock.patch.object(c, "_request", return_value=page) as req:
+                follow = {**start, "continuationToken": "A", "pageReceipt": c.execute("browse", start)["pageReceipt"]}
+                req.side_effect = late
+                result = c.execute("browse", follow)
+                self.assertFalse(result["isSuccess"])
+                self.assertFalse(result.get("pageRetryable"))
+                self.assertNotIn("discard", c._selection_refs.get("conn-1", set()))
+                with self.assertRaises(DriveClientError):
+                    c.execute("browse", {**follow, "explicitRetry": True})
+                req.side_effect = None
+                req.return_value = {**page, "continuationToken": None}
+                self.assertTrue(c.execute("browse", {**follow, "pageReceipt": replacement["pageReceipt"]})["isSuccess"])
+
     def test_page_cursor_late_response_cannot_rebind_same_connection(self):
         def late(*args, **kwargs):
             self.client._clear_connection_bindings()

@@ -26,7 +26,7 @@ import threading
 import secrets
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -486,6 +486,7 @@ class _BrowseChain:
     location: dict[str, Any]
     seen: set[str]
     cursor: str | None = None
+    receipt: str | None = None
 
     def advance(self, result: Mapping[str, Any]) -> str | None:
         cursor = result.get("continuationToken", result.get("nextPageToken"))
@@ -553,6 +554,8 @@ class DriveClient:
         # with another account, location, or acquisition request.
         self._graph_bindings: dict[str, dict[str, Any]] = {}
         self._browse_chain: _BrowseChain | None = None
+        self._browse_retry: _BrowseChain | None = None
+        self._browse_attempt: object | None = None
 
     @property
     def config(self) -> Config:
@@ -795,22 +798,26 @@ class DriveClient:
             return result
         if action == "materialize":
             return self._materialize(operation, route_body, request_body, payload, epoch)
-        chain = None
+        chain = retry_page = attempt_id = None
         path = self._path(operation["path"], action, route_body)
         if action in {"browse", "graphPrepareBrowse", "graphPrepareAcquire", "graphSubmitBrowse"}:
             with self._read_lock:
                 if epoch != self._binding_epoch:
                     return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
                 if action in {"browse", "graphPrepareBrowse"}:
-                    # Consume before dispatch. Losing a response must not
-                    # make this page available for another submission.
-                    chain = self._browse_chain_for(body, graph=action == "graphPrepareBrowse")
-                    self._browse_chain = None
+                    chain = self._browse_chain_for(body, payload, graph=action == "graphPrepareBrowse")
+                    if action == "browse" and payload.get("pageReceipt") and not payload.get("explicitRetry"):
+                        # The browser can lose a reply after this bridge has advanced.
+                        # Retain only the input position, never a cached page or grant.
+                        retry_page = replace(chain, seen=chain.seen.copy())
                 elif action == "graphSubmitBrowse":
                     binding = self._checked_submission("browse", route_body, request_body)
                     chain = binding.get("pages")
                     binding["submitted"] = True
                     binding["statusTerminal"] = False
+                if action in {"browse", "graphPrepareBrowse", "graphSubmitBrowse"}:
+                    self._browse_chain = self._browse_retry = None
+                    self._browse_attempt = attempt_id = object()
         if action in {"acquire", "graphSubmitAcquire"}:
             try:
                 result = self._submit_acquire(operation["method"], path, query, request_body,
@@ -824,7 +831,20 @@ class DriveClient:
                         raise
                 return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
         else:
-            result = self._request(operation["method"], path, query=query, body=request_body, expect_binary=False)
+            try:
+                result = self._request(operation["method"], path, query=query, body=request_body, expect_binary=False)
+            except DriveClientError as error:
+                if (action != "browse" or not chain.cursor
+                        or str(error) not in {"engine_unreachable", "engine_request_timeout"}):
+                    raise
+                with self._read_lock:
+                    if epoch != self._binding_epoch:
+                        return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
+                    if attempt_id is not self._browse_attempt:
+                        return {"action": action, "isSuccess": False, "reasonCodes": ["browse_listing_changed"]}
+                    self._browse_retry = retry_page
+                    return {"action": action, "isSuccess": False, "reasonCodes": [str(error)],
+                            "pageRetryable": retry_page is not None}
         if action in {"start", "status", "connections"}:
             with self._read_lock:
                 if epoch != self._binding_epoch:
@@ -844,11 +864,19 @@ class DriveClient:
         with self._read_lock:
             if action != "readiness" and epoch != self._binding_epoch:
                 return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
-            return self._apply_response(
+            if action == "browse" and attempt_id is not self._browse_attempt:
+                return {"action": action, "isSuccess": False, "reasonCodes": ["browse_listing_changed"]}
+            applied = self._apply_response(
                 action, raw_result, result, route_body=route_body, chain=chain,
                 graph_kind=payload.get("graphKind") if isinstance(payload, Mapping) else None,
                 requested_cursor=request_body if action == "graphWatch" else None,
             )
+            if action == "browse" and applied["isSuccess"]:
+                self._browse_retry = retry_page
+                if chain.cursor:
+                    chain.receipt = secrets.token_hex(16)
+                    applied["pageReceipt"] = chain.receipt
+            return applied
 
     def _apply_response(self, action: str, raw_result: Mapping[str, Any], result: dict[str, Any], *,
                         route_body: Mapping[str, Any] | None, chain: _BrowseChain | None,
@@ -1233,13 +1261,24 @@ class DriveClient:
             raise DriveClientError("engine_contract_path_unsupported")
         return path
 
-    def _browse_chain_for(self, body: Mapping[str, Any], *, graph: bool) -> _BrowseChain:
+    def _browse_chain_for(self, body: Mapping[str, Any], payload: Mapping[str, Any], *, graph: bool) -> _BrowseChain:
         location = dict(body["location"])
         token = location.pop("continuationToken", None)
+        receipt = payload.get("pageReceipt")
+        retry = payload.get("explicitRetry", False)
+        if ("pageReceipt" in payload and (not isinstance(receipt, str) or not re.fullmatch(r"[0-9a-f]{32}", receipt))
+                or type(retry) is not bool or retry and not receipt
+                or (receipt or retry) and (graph or token is None)):
+            raise DriveClientError("continuation_token_scope_mismatch")
         if token is None:
             return _BrowseChain(graph, body["connectionId"], location, set())
         chain = self._browse_chain
-        if (chain is None or token != chain.cursor or chain.graph != graph
+        # A lost request leaves the current position intact. A lost response
+        # permits exactly one fresh Engine read of the preceding position.
+        if retry and self._browse_retry and self._browse_retry.receipt == receipt:
+            chain = self._browse_retry
+        if (chain is None or receipt and receipt != chain.receipt
+                or token != chain.cursor or chain.graph != graph
                 or chain.connection != body["connectionId"] or chain.location != location):
             raise DriveClientError("continuation_token_scope_mismatch")
         return chain
@@ -1475,7 +1514,7 @@ class DriveClient:
                 raise DriveClientError("browse_location_reference_required")
             body = {"connectionId": connection_id, "location": location}
             if continuation is not None:
-                self._browse_chain_for(body, graph=graph_browse)
+                self._browse_chain_for(body, payload, graph=graph_browse)
             if location_kind in {"folder", "shared_drive"}:
                 seen = self._browse_locations.get((connection_id, location["locationRef"]))
                 if (not seen or seen[0] != location_kind
@@ -2414,6 +2453,8 @@ class DriveClient:
         self._pending_receipts.clear()
         self._graph_bindings = {}
         self._browse_chain = None
+        self._browse_retry = None
+        self._browse_attempt = None
 
     def _remember_graph_prepare(self, action: str, result: Mapping[str, Any], body: Mapping[str, Any] | None) -> None:
         kind = "browse" if action == "graphPrepareBrowse" else "acquire"
