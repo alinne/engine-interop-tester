@@ -86,6 +86,27 @@ class GraphTicketBindingTests(unittest.TestCase):
                         self.assertTrue(c.execute(action, {"graphKind": "acquire"})["isSuccess"])
                         self.assertIn("artifact-1", c._source_receipts)
 
+    def test_outer_status_cannot_override_the_job_inventory(self):
+        for action in ("graphStatus", "graphWatch"):
+            for state, label in (("succeeded", "Running"), ("succeeded", "Paused"),
+                                 ("succeeded", "CanceledPending"), ("failed", "Running"),
+                                 ("running", "Completed"), ("paused", "Failed")):
+                with self.subTest(action=action, state=state, label=label):
+                    c, template = self.fixture._pending_watch()
+                    before = deepcopy((c._graph_bindings, c._pending_receipts, c._source_receipts))
+                    bad = self.observation(template, action, state, advance=True)
+                    bad["watch" if action == "graphWatch" else "status"]["status"] = label
+                    good = self.observation(template, action, "succeeded", advance=True)
+                    with patch.object(c, "_request", side_effect=[bad, good]):
+                        result = c.execute(action, {"graphKind": "acquire"})
+                        self.assertEqual(["graph_binding_mismatch"], result["reasonCodes"])
+                        self.assertFalse(result["isSuccess"])
+                        self.assertFalse({"graphStatuses", "graphNextCursor", "retainedArtifact",
+                                          "observedArtifact", "retainedArtifactId"} & result.keys())
+                        self.assertEqual(before, (c._graph_bindings, c._pending_receipts, c._source_receipts))
+                        self.assertTrue(c.execute(action, {"graphKind": "acquire"})["isSuccess"])
+                        self.assertIn("artifact-1", c._source_receipts)
+
     def test_pause_and_resume_keep_the_same_pending_file_until_success(self):
         for action in ("graphStatus", "graphWatch"):
             with self.subTest(action=action):

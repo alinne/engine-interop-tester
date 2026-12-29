@@ -217,7 +217,8 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    For each job, the tester checks that Engine’s `currentState` and `terminalDisposition`
    agree. A paused or pausing job keeps its file pending. If either field is missing,
    the two disagree, or a row contains an alternate state field, the tester returns
-   `graph_binding_mismatch`. It keeps the prior cursor and leaves file access unchanged.
+   `graph_binding_mismatch`. The same applies when a status or watch reply labels
+   a finished graph as running. It keeps the prior cursor and leaves file access unchanged.
    Check status again on the same ticket. The displayed job states exclude nested activity details.
    Once status or watch confirms a terminal outcome, a later reply cannot reverse it,
    reopen the job or apply to a replacement ticket. A matching repeat can advance the cursor.

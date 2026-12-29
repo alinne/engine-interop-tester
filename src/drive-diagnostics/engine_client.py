@@ -2923,10 +2923,9 @@ class DriveClient:
             if not _same_graph_value(cursor, requested_cursor) or not _validate_published_graph_watch(watch):
                 return self._graph_binding_failure(output)
             output["graphChangedJobCount"] = min(len(changed_jobs), 4096)
-            status_projection = {
-                "status": {"projection": watch.get("projection"), "nextCursor": next_cursor},
-            }
-            verified = self._project_graph_status(status_projection, output, binding, kind)
+            # Preserve any compatibility label so both routes check the same
+            # claims against the authoritative job inventory.
+            verified = self._project_graph_status({"status": watch}, output, binding, kind)
             output["_graphBindingVerified"] = verified
             if not verified:
                 return self._graph_binding_failure(output)
@@ -3020,9 +3019,6 @@ class DriveClient:
         if (projection.get("tenantId") != self.config.tenant_id
                 or projection.get("scopeId") != binding.get("scopeId")):
             return False
-        if ("status" in status and status_value not in
-                _GRAPH_FAILED_STATUSES | _GRAPH_COMPLETED_STATUSES | _GRAPH_ACTIVE_STATUSES):
-            return False
         # Validate every row before moving the cursor or changing file custody.
         # Never infer a job outcome from nested activity or display metadata.
         states = set()
@@ -3038,11 +3034,12 @@ class DriveClient:
         failed = bool(states & (_GRAPH_TERMINAL_JOBS - {"succeeded"}))
         # Neither an outer label nor a single job can settle a contradictory
         # snapshot. Keep the last cursor so that the same ticket can recover.
-        if (status_value in _GRAPH_FAILED_STATUSES and (active or not failed)
-                or status_value in _GRAPH_COMPLETED_STATUSES and (active or failed)
-                or failed and (active or status_value in _GRAPH_ACTIVE_STATUSES)):
+        if active and failed:
             return False
-        active = active or status_value in _GRAPH_ACTIVE_STATUSES
+        expected_labels = (_GRAPH_ACTIVE_STATUSES if active else
+                           _GRAPH_FAILED_STATUSES if failed else _GRAPH_COMPLETED_STATUSES)
+        if "status" in status and status_value not in expected_labels:
+            return False
         outcome = None if active else ("failed" if failed else "completed")
         if binding.get("statusTerminal") and binding.get("terminalOutcome") != outcome:
             return False
@@ -3076,7 +3073,7 @@ class DriveClient:
             commit_cursor()
             return True
         if active:
-            output["graphStatuses"] = sorted(active_states) or [status_value]
+            output["graphStatuses"] = sorted(active_states)
             # The status request itself succeeded, but an active job is not a
             # valid source of a retained artifact yet.
             commit_cursor()
