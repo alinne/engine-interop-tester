@@ -32,6 +32,7 @@ class GraphTicketBindingTests(unittest.TestCase):
         watch = reply["watch"]
         row = watch["projection"]["jobs"][0]
         row["currentState"] = state
+        row["terminalDisposition"] = fixtures.disposition_for(state)
         if state != "succeeded":
             row["artifacts"] = []
         if advance:
@@ -43,6 +44,117 @@ class GraphTicketBindingTests(unittest.TestCase):
             del watch["cursor"], watch["changedJobs"]
             watch["status"] = "Completed" if state == "succeeded" else state
         return reply
+
+    def test_job_disposition_must_agree_before_moving_the_cursor_or_exposing_the_file(self):
+        for action in ("graphStatus", "graphWatch"):
+            for state, claims in (
+                ("succeeded", {"terminalDisposition": "failed"}),
+                ("succeeded", {"terminalDisposition": "active"}),
+                ("succeeded", {"terminalDisposition": None}),
+                ("succeeded", {"terminalDisposition": "Succeeded"}),
+                ("succeeded", {"currentState": "suc-ceeded"}),
+                ("succeeded", {"currentState": "completed", "terminalDisposition": "completed"}),
+                ("succeeded", {"currentState": ["succeeded"]}),
+                ("succeeded", {"state": "succeeded"}),
+                ("succeeded", {"terminalDisposition": ["succeeded"]}),
+                ("succeeded", {"state": "cancelled"}),
+                ("succeeded", {"status": "failed"}),
+                ("succeeded", {"outcome": "lost"}),
+                ("failed", {"terminalDisposition": "cancelled"}),
+                ("running", {"terminalDisposition": "succeeded"}),
+                ("paused", {"terminalDisposition": "paused"}),
+                ("timed_out", {"terminalDisposition": "timedout"}),
+            ):
+                with self.subTest(action=action, state=state, claims=claims):
+                    c, template = self.fixture._pending_watch()
+                    before = deepcopy(c._graph_bindings)
+                    pending = dict(c._pending_receipts)
+                    bad = self.observation(template, action, state, advance=True)
+                    snapshot = bad["watch" if action == "graphWatch" else "status"]
+                    row = snapshot["projection"]["jobs"][0]
+                    row.update(claims)
+                    good = self.observation(template, action, "succeeded", advance=True)
+                    with patch.object(c, "_request", side_effect=[bad, good]):
+                        result = c.execute(action, {"graphKind": "acquire"})
+                        self.assertEqual(["graph_binding_mismatch"], result["reasonCodes"])
+                        self.assertFalse(result["isSuccess"])
+                        self.assertFalse({"retainedArtifact", "retainedArtifactId", "observedArtifact",
+                                          "graphNextCursor", "graphStatuses"} & result.keys())
+                        self.assertEqual(before, c._graph_bindings)
+                        self.assertEqual(pending, c._pending_receipts)
+                        self.assertFalse(c._source_receipts)
+                        self.assertTrue(c.execute(action, {"graphKind": "acquire"})["isSuccess"])
+                        self.assertIn("artifact-1", c._source_receipts)
+
+    def test_pause_and_resume_keep_the_same_pending_file_until_success(self):
+        for action in ("graphStatus", "graphWatch"):
+            with self.subTest(action=action):
+                c, template = self.fixture._pending_watch()
+                ticket = {"graphKind": "acquire"}
+                for sequence, state in enumerate(("pausing", "paused", "running", "succeeded"), 5):
+                    reply = self.observation(template, action, state, advance=True)
+                    snapshot = reply["watch" if action == "graphWatch" else "status"]
+                    row = snapshot["projection"]["jobs"][0]
+                    row["activity"] = {"status": "private-activity", "outcome": "private-outcome"}
+                    with patch.object(c, "_request", return_value=reply):
+                        result = c.execute(action, ticket)
+                    self.assertTrue(result["isSuccess"], result)
+                    self.assertEqual(sequence, result["graphNextCursor"]["jobCursors"][0]["afterSequence"])
+                    self.assertEqual([state], result["graphStatuses"])
+                    self.assertNotIn("private-", str(result))
+                    self.assertEqual(state == "succeeded", c._graph_bindings["acquire"]["statusTerminal"])
+                    self.assertEqual(state != "succeeded", "artifact-1" in c._pending_receipts)
+                    self.assertEqual(state == "succeeded", "artifact-1" in c._source_receipts)
+                    template["watch"]["cursor"] = deepcopy(snapshot["nextCursor"])
+                    template["watch"]["nextCursor"] = deepcopy(snapshot["nextCursor"])
+                    template["watch"]["projection"]["jobs"][0]["sequence"] = sequence
+
+    def test_canonical_terminal_dispositions_keep_nested_activity_out_of_the_result(self):
+        for action in ("graphStatus", "graphWatch"):
+            for state in ("succeeded", "failed", "cancelled", "timed_out", "lost", "superseded"):
+                with self.subTest(action=action, state=state):
+                    c, template = self.fixture._pending_watch()
+                    reply = self.observation(template, action, state)
+                    row = reply["watch" if action == "graphWatch" else "status"]["projection"]["jobs"][0]
+                    row.update(terminalDisposition=state, activity={"state": "private-activity"})
+                    with patch.object(c, "_request", return_value=reply):
+                        result = c.execute(action, {"graphKind": "acquire"})
+                    self.assertTrue(c._graph_bindings["acquire"]["statusTerminal"])
+                    self.assertIs(result["isSuccess"], state == "succeeded")
+                    self.assertNotIn("private-", str(result))
+                    self.assertEqual(["succeeded" if state == "succeeded" else "failed"], result["graphStatuses"])
+                    self.assertFalse(c._pending_receipts)
+                    self.assertEqual(state == "succeeded", "artifact-1" in c._source_receipts)
+
+    def test_missing_job_claims_and_conflicts_beyond_the_display_limit_fail_closed(self):
+        for action in ("graphStatus", "graphWatch"):
+            for scenario in ("missing-disposition", "alias-only", "late-conflict"):
+                with self.subTest(action=action, scenario=scenario):
+                    c, template = self.fixture._pending_watch()
+                    response = self.observation(template, action, "succeeded")
+                    snapshot = response["watch" if action == "graphWatch" else "status"]
+                    jobs = snapshot["projection"]["jobs"]
+                    if scenario == "missing-disposition":
+                        del jobs[0]["terminalDisposition"]
+                    elif scenario == "alias-only":
+                        jobs[0]["state"] = jobs[0].pop("currentState")
+                    else:
+                        for n in range(2, 258):
+                            child = {**jobs[0]["job"], "jobId": f"job-{n}"}
+                            jobs.append({**jobs[0], "job": child, "artifacts": []})
+                            entry = {"schemaVersion": 1, "job": child, "afterSequence": 4}
+                            snapshot["nextCursor"]["jobCursors"].append(entry)
+                            if action == "graphWatch":
+                                snapshot["cursor"]["jobCursors"].append(deepcopy(entry))
+                                c._graph_bindings["acquire"]["cursor"]["jobCursors"].append(deepcopy(entry))
+                        jobs[-1]["terminalDisposition"] = "cancelled"
+                    before = deepcopy(c._graph_bindings)
+                    with patch.object(c, "_request", return_value=response):
+                        result = c.execute(action, {"graphKind": "acquire"})
+                    self.assertEqual(["graph_binding_mismatch"], result["reasonCodes"])
+                    self.assertEqual(before, c._graph_bindings)
+                    self.assertIn("artifact-1", c._pending_receipts)
+                    self.assertFalse(c._source_receipts)
 
     def test_terminal_observation_cannot_be_reversed_or_reopened(self):
         for first, later in (("cancelled", "succeeded"), ("failed", "succeeded"),
