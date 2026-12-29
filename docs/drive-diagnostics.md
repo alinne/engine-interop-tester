@@ -210,6 +210,12 @@ remains enabled, redirects are rejected, environment proxies are disabled, and r
    unknown. Even an acknowledgement only confirms the request. Use **Reconcile graph status**
    or **Watch from cursor** to check the job before attempting another cancellation or using
    the result. A late submission reply cannot make an acquisition available after a cancel request.
+   Cancelling a prepared graph consumes that ticket even if the cancellation reply is lost.
+   You can still check its status. Only a status or watch request made after the cancellation
+   attempt can enable another attempt. Only a submitted acquisition can grant local file access.
+   A delayed preparation cannot replace a job already in progress.
+   Once status or watch confirms a terminal outcome, a later reply cannot reverse it,
+   reopen the job or apply to a replacement ticket. A matching repeat can advance the cursor.
    Recover the opaque retained artifact descriptor from durable job status. After a reload, status
    and watch require the saved scope and invocation handle. A recovered handle permits
    observation only, even with a connection selected. It cannot submit or cancel a job.

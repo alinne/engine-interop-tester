@@ -635,11 +635,14 @@ class DriveClient:
                 if control is not None:
                     control.cancel()
 
-    def _reserve_cancel(self, payload: Mapping[str, Any] | None, *, during_submit: bool) -> dict[str, Any]:
+    def _reserve_cancel(self, payload: Mapping[str, Any] | None, *, during_submit: bool,
+                        epoch: int) -> tuple[dict[str, Any], dict[str, Any], int]:
         # Check the in-flight request and consume its cancel attempt in the
         # same critical section as submission response publication. Either
         # network reply can arrive first. Only a bound observation can rearm.
         with self._read_lock:
+            if epoch != self._binding_epoch:
+                raise DriveClientError("connection_binding_changed")
             if during_submit and (self._stopping or not self._graph_sent or not isinstance(payload, Mapping)
                     or set(payload) != {"connectionId", "graphKind", "graphScopeId",
                                         "graphInvocationRef", "idempotencyKey"}
@@ -649,8 +652,15 @@ class DriveClient:
             binding = self._graph_bindings[body["graphKind"]]
             if binding.get("cancelPending") or binding.get("statusTerminal"):
                 raise DriveClientError("graph_reconciliation_required")
+            if not binding.get("submitted"):
+                # Even a lost cancellation reply consumes a prepared ticket.
+                # Keep observation available without granting a file receipt.
+                binding["cancelBeforeSubmit"] = True
+            # A status sent before this attempt cannot acknowledge it, even
+            # if a later observation has already allowed another attempt.
+            binding["cancelGeneration"] = binding.get("cancelGeneration", 0) + 1
             binding["cancelPending"] = True
-            return body
+            return body, binding, binding["cancelGeneration"]
 
     def _claim_read(self, control: VerifiedReadControl, epoch: int, seconds: float,
                     artifact: str | None = None) -> str | None:
@@ -737,6 +747,7 @@ class DriveClient:
         body: dict[str, Any] | None = None
         query: dict[str, str] = {}
         listing_epoch = None
+        graph_kind = graph_ticket = cancel_generation = None
         if action == "readiness":
             query = {"productId": self.config.product_id, "environmentId": self.config.environment_id, "providerId": _PROVIDER_ID}
         elif action == "start":
@@ -754,17 +765,40 @@ class DriveClient:
         elif action == "connections":
             query = self.config.owner_scope
         elif action == "graphCancel":
-            body = self._reserve_cancel(payload, during_submit=during_submit)
-        elif action in {"collections", "assets", "browse", "acquire", "graphPrepareBrowse", "graphPrepareAcquire",
-                        "graphSubmitBrowse"}:
+            body, graph_ticket, cancel_generation = self._reserve_cancel(
+                payload, during_submit=during_submit, epoch=epoch)
+            graph_kind = body["graphKind"]
+        elif action in {"graphStatus", "graphWatch", "graphSubmitAcquire", "graphSubmitBrowse"}:
+            # A new preparation can reuse the same Engine identifiers. Keep the
+            # original local ticket across I/O, including handle-only recovery.
+            with self._read_lock:
+                if epoch != self._binding_epoch:
+                    return {"action": action, "isSuccess": False, "reasonCodes": ["connection_binding_changed"]}
+                body = self._bound_body(action, payload)
+                if action in {"graphStatus", "graphWatch"}:
+                    graph_kind = body["graphKind"]
+                else:
+                    graph_kind = "browse" if action == "graphSubmitBrowse" else "acquire"
+                graph_ticket = self._graph_bindings[graph_kind]
+                if action == "graphSubmitBrowse":
+                    listing_epoch = self._selection_epochs.get(body["connectionId"], 0)
+                elif action in {"graphStatus", "graphWatch"}:
+                    if not _graph_ticket_consumed(graph_ticket):
+                        return {"action": action, "isSuccess": False, "reasonCodes": ["graph_binding_mismatch"]}
+                    cancel_generation = graph_ticket.get("cancelGeneration", 0)
+        elif action in {"collections", "assets", "browse", "acquire", "graphPrepareBrowse", "graphPrepareAcquire"}:
             # Pin the listing generation while resolving folder/selection references.
             # Otherwise a refusal between validation and dispatch can make old
             # handles appear to belong to the new account.
             with self._read_lock:
                 body = self._bound_body(action, payload)
                 listing_epoch = self._selection_epochs.get(body["connectionId"], 0)
-        elif action in {"inspect", "verifiedRead", "verify", "materialize", "revoke",
-                        "graphSubmitAcquire", "graphStatus", "graphWatch"}:
+                if action in {"graphPrepareBrowse", "graphPrepareAcquire"}:
+                    graph_kind = "browse" if action == "graphPrepareBrowse" else "acquire"
+                    # Pin even the absence of a ticket. A concurrent prepare
+                    # or recovery can install a live job while this one waits.
+                    graph_ticket = self._graph_bindings.get(graph_kind)
+        elif action in {"inspect", "verifiedRead", "verify", "materialize", "revoke"}:
             body = self._bound_body(action, payload)
 
         # Artifact access is defined as a GET by the Engine contract. Its
@@ -880,14 +914,14 @@ class DriveClient:
                         # a submitted job that still needs status or cancellation.
                         prepared = self._graph_bindings.get("browse")
                         if (prepared and prepared.get("connectionId") == selected_connection
-                                and not prepared.get("submitted") and not prepared.get("cancelPending")):
+                                and not _graph_ticket_consumed(prepared) and not prepared.get("cancelPending")):
                             del self._graph_bindings["browse"]
                     if action == "browse" and payload.get("pageReceipt") and not payload.get("explicitRetry"):
                         # The browser can lose a reply after this bridge has advanced.
                         # Retain only the input position, never a cached page or grant.
                         retry_page = replace(chain, seen=chain.seen.copy())
                 elif action == "graphSubmitBrowse":
-                    submitted_browse = self._checked_submission("browse", route_body, request_body)
+                    submitted_browse = self._checked_submission("browse", route_body, request_body, graph_ticket)
                     chain = submitted_browse.get("pages")
                     submitted_browse["submitted"] = True
                     submitted_browse["statusTerminal"] = False
@@ -898,6 +932,7 @@ class DriveClient:
             try:
                 result = self._submit_acquire(operation["method"], path, query, request_body,
                                               epoch=epoch, listing_epoch=listing_epoch, control=read_control,
+                                              graph_ticket=graph_ticket,
                                               graph_route=route_body if action == "graphSubmitAcquire" else None)
             except DriveClientError:
                 # A reset can interrupt the transport at any stage, including
@@ -954,9 +989,15 @@ class DriveClient:
                     projected = self._project_graph_result(action, raw_result, result, graph_kind="browse")
                     self._remember_graph_submit(action, projected)
                 return {"action": action, "isSuccess": False, "reasonCodes": ["browse_listing_changed"]}
+            if graph_kind is not None and graph_ticket is not self._graph_bindings.get(graph_kind):
+                return {"action": action, "isSuccess": False, "reasonCodes": ["graph_binding_mismatch"]}
+            if graph_ticket is not None and (
+                    cancel_generation is not None and cancel_generation != graph_ticket.get("cancelGeneration", 0)
+                    or action in {"graphSubmitBrowse", "graphSubmitAcquire"} and graph_ticket.get("statusTerminal")):
+                return {"action": action, "isSuccess": False, "reasonCodes": ["graph_binding_mismatch"]}
             applied = self._apply_response(
                 action, raw_result, result, route_body=route_body, chain=chain,
-                graph_kind=payload.get("graphKind") if isinstance(payload, Mapping) else None,
+                graph_kind=graph_kind,
                 requested_cursor=request_body if action == "graphWatch" else None,
             )
             if action == "browse" and applied["isSuccess"]:
@@ -978,7 +1019,7 @@ class DriveClient:
         if self._browse_retry and self._browse_retry.connection == connection:
             self._browse_retry = None
         for kind, binding in tuple(self._graph_bindings.items()):
-            if (binding.get("connectionId") == connection and not binding.get("submitted")
+            if (binding.get("connectionId") == connection and not _graph_ticket_consumed(binding)
                     and not binding.get("cancelPending")):
                 del self._graph_bindings[kind]
 
@@ -988,7 +1029,7 @@ class DriveClient:
         self._selection_refs.get(connection, set()).discard(selection)
         self._selection_epochs[connection] = self._selection_epochs.get(connection, 0) + 1
         binding = self._graph_bindings.get("acquire")
-        if (binding and not binding.get("submitted") and not binding.get("cancelPending")
+        if (binding and not _graph_ticket_consumed(binding) and not binding.get("cancelPending")
                 and binding.get("connectionId") == connection
                 and binding.get("requestBody", {}).get("selectionRef") == selection):
             del self._graph_bindings["acquire"]
@@ -1084,8 +1125,6 @@ class DriveClient:
                     # the same account binding.
                     self._remember_collections(result, connection_id, browse=True)
                     self._remember_assets(result, connection_id, allow_cloud_selection_asset_id=True)
-        elif action in {"graphStatus", "graphWatch"}:
-            self._remember_graph_status(result)
         result.pop("_graphBindingVerified", None)
         return result
 
@@ -1498,17 +1537,17 @@ class DriveClient:
         return chain
 
     def _checked_submission(self, kind: str, route: Mapping[str, Any],
-                            body: Mapping[str, Any]) -> dict[str, Any]:
+                            body: Mapping[str, Any], ticket: Mapping[str, Any] | None) -> dict[str, Any]:
         """Recheck under _read_lock before consuming a prepared ticket."""
         binding = self._graph_bindings.get(kind)
         owner = body.get("connectionId")
-        if (not binding or not isinstance(owner, str) or owner not in self._connection_ids
+        if (not binding or binding is not ticket or not isinstance(owner, str) or owner not in self._connection_ids
                 or binding.get("connectionId") != owner or binding.get("tenantId") != self.config.tenant_id
                 or binding.get("scopeId") != route["__graphScopeId"]
                 or binding.get("invocationRef") != route["__graphInvocationRef"]
                 or binding.get("requestBody") != body):
             raise DriveClientError("graph_binding_mismatch")
-        if binding.get("submitted") or binding.get("cancelPending"):
+        if _graph_ticket_consumed(binding) or binding.get("cancelPending"):
             raise DriveClientError("graph_reconciliation_required")
         return binding
 
@@ -1616,7 +1655,7 @@ class DriveClient:
                 raise DriveClientError("graph_not_prepared")
             if binding.get("cancelPending"):
                 raise DriveClientError("graph_reconciliation_required")
-            if binding.get("submitted"):
+            if _graph_ticket_consumed(binding):
                 if not binding.get("statusTerminal"):
                     raise DriveClientError("graph_reconciliation_required")
                 # The candidate has no generic retry route.  A new prepare is
@@ -2032,6 +2071,7 @@ class DriveClient:
 
     def _submit_acquire(self, method: str, path: str, query: Mapping[str, str],
                         body: Mapping[str, Any], *, epoch: int, listing_epoch: int | None,
+                        graph_ticket: Mapping[str, Any] | None,
                         graph_route: Mapping[str, Any] | None,
                         control: VerifiedReadControl | None) -> dict[str, Any]:
         # Both retained acquisition routes execute inline before sending headers.
@@ -2053,7 +2093,7 @@ class DriveClient:
             # Claim the wait and consume its one-shot ticket together. A local
             # refusal must leave the original graph available for submission.
             if graph:
-                binding = self._checked_submission("acquire", graph_route, body)
+                binding = self._checked_submission("acquire", graph_route, body, graph_ticket)
                 artifact = _canonical_artifact_value(body.get("artifactId"))
                 if (not artifact or artifact in self._retired or artifact in self._source_receipts
                         or artifact in self._pending_receipts):
@@ -2892,7 +2932,7 @@ class DriveClient:
         output["_graphBindingVerified"] = True
         if action not in {"graphSubmitBrowse", "graphSubmitAcquire"} or raw.get("isSuccess") is not True:
             return output
-        if action == "graphSubmitAcquire" and binding.get("cancelPending"):
+        if action == "graphSubmitAcquire" and (binding.get("cancelPending") or binding.get("cancelGeneration")):
             # Either HTTP reply can arrive first. Only durable observation may
             # authorize the artifact once cancellation has been attempted.
             return {"action": action, "isSuccess": False, "reasonCodes": ["graph_reconciliation_required"]}
@@ -2971,13 +3011,6 @@ class DriveClient:
                 or not _matches_graph_ticket(cursor, binding)
                 or not _continues_graph_observation(binding.get("cursor"), cursor)):
             return False
-        # Cursor advancement is a commit point.  Every scope, inventory, and
-        # artifact check below must succeed before the durable local binding is
-        # allowed to move past its previous observation boundary.
-        def commit_cursor() -> None:
-            if isinstance(binding, dict):
-                binding["cursor"] = deepcopy(cursor)
-                binding.pop("cancelPending", None)
         # The cursor is the primary continuation boundary, but a projected job
         # snapshot also carries its tenant/scope envelope.  Reject a snapshot
         # whose projection crosses that boundary before considering artifacts.
@@ -3005,6 +3038,20 @@ class DriveClient:
                 or status_value in _GRAPH_COMPLETED_STATUSES and (active or failed)
                 or failed and (active or status_value in _GRAPH_ACTIVE_STATUSES)):
             return False
+        active = active or status_value in _GRAPH_ACTIVE_STATUSES
+        outcome = None if active else ("failed" if failed else "completed")
+        if binding.get("statusTerminal") and binding.get("terminalOutcome") != outcome:
+            return False
+
+        # Commit only this ticket, after its full inventory and artifact checks.
+        # A display sample or another scope's invocation cannot settle it.
+        def commit_cursor() -> None:
+            binding["cursor"] = deepcopy(cursor)
+            binding.pop("cancelPending", None)
+            if outcome is not None:
+                binding["statusTerminal"] = True
+                binding["terminalOutcome"] = outcome
+
         if failed:
             for key in ("retainedArtifact", "retainedArtifactId", "retainedArtifacts"):
                 output.pop(key, None)
@@ -3024,7 +3071,7 @@ class DriveClient:
                     binding.pop("retainedArtifactId", None)
             commit_cursor()
             return True
-        if status_value in _GRAPH_ACTIVE_STATUSES or active:
+        if active:
             output["graphStatuses"] = ["running"]
             # The status request itself succeeded, but an active job is not a
             # valid source of a retained artifact yet.
@@ -3057,7 +3104,7 @@ class DriveClient:
                         or binding.get("observedHandle", handle) != handle):
                     return False
                 recovered = handle
-        if kind == "acquire" and recovered is None:
+        if kind == "acquire" and (recovered is None or not binding.get("submitted")):
             return False
         if recovered is not None:
             if recovered["artifactId"] in self._retired:
@@ -3094,18 +3141,9 @@ class DriveClient:
             # An ID-only acknowledgment must keep its status/watch route
             # available until the corresponding content receipt arrives.
             artifact = _canonical_artifact_value(binding["requestBody"].get("artifactId"))
-            binding["statusTerminal"] = (_graph_result_terminal(result)
-                                         and artifact not in self._pending_receipts)
-
-    def _remember_graph_status(self, result: Mapping[str, Any]) -> None:
-        if result.get("_graphBindingVerified") is False:
-            return
-        invocation = result.get("graphInvocationRef") or result.get("invocationRef")
-        for binding in self._graph_bindings.values():
-            if isinstance(invocation, str) and invocation and binding.get("invocationRef") != invocation:
-                continue
-            if binding.get("submitted"):
-                binding["statusTerminal"] = _graph_result_terminal(result)
+            if _graph_result_terminal(result) and artifact not in self._pending_receipts:
+                binding["statusTerminal"] = True
+                binding["terminalOutcome"] = "completed" if result.get("isSuccess") else "failed"
 
     def _conflicting_handles(self, result: Mapping[str, Any], connection: str, *, browse: bool) -> bool:
         """Check the same selectors we will promote, under the listing lock."""
@@ -3935,6 +3973,10 @@ def _normalize_graph_status(value: Any) -> str | None:
     if not isinstance(value, str) or not value or len(value) > 64:
         return None
     return value.casefold().replace("_", "").replace("-", "")
+
+
+def _graph_ticket_consumed(binding: Mapping[str, Any]) -> bool:
+    return bool(binding.get("submitted") or binding.get("cancelBeforeSubmit"))
 
 
 def _graph_result_terminal(result: Mapping[str, Any]) -> bool:
