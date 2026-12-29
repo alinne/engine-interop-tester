@@ -46,10 +46,14 @@ _GRAPH_FAILED_STATUSES = frozenset((
     "completedwithfailures", "failed", "cancelled", "canceled", "queuetimeout",
     "timedout", "lost", "superseded",
 ))
-_GRAPH_ACTIVE_STATUSES = frozenset((
-    "planned", "admitted", "queued", "starting", "running", "recovering",
-    "waiting", "cancelling", "canceledpending",
+# JobExecutionStatusIds are exact wire values. Compatibility labels on the
+# envelope do not expand the vocabulary of a durable job projection.
+_GRAPH_ACTIVE_JOBS = frozenset((
+    "planned", "admitted", "queued", "starting", "running", "waiting",
+    "pausing", "paused", "cancelling", "recovering",
 ))
+_GRAPH_TERMINAL_JOBS = frozenset(("succeeded", "failed", "cancelled", "timed_out", "lost", "superseded"))
+_GRAPH_ACTIVE_STATUSES = _GRAPH_ACTIVE_JOBS | {"canceledpending"}
 _FRAME_MEDIA_TYPE = "application/vnd.verified-dicom-frame.v1+json"
 _CATALOG_MEDIA_TYPE = "application/vnd.verified-dicom-catalog.v1+json"
 _ACTIONS = (
@@ -2919,11 +2923,9 @@ class DriveClient:
             if not _same_graph_value(cursor, requested_cursor) or not _validate_published_graph_watch(watch):
                 return self._graph_binding_failure(output)
             output["graphChangedJobCount"] = min(len(changed_jobs), 4096)
-            output["graphStatuses"] = _graph_status_values(watch.get("projection"))[:32]
-            status_projection = {
-                "status": {"projection": watch.get("projection"), "nextCursor": next_cursor},
-            }
-            verified = self._project_graph_status(status_projection, output, binding, kind)
+            # Preserve any compatibility label so both routes check the same
+            # claims against the authoritative job inventory.
+            verified = self._project_graph_status({"status": watch}, output, binding, kind)
             output["_graphBindingVerified"] = verified
             if not verified:
                 return self._graph_binding_failure(output)
@@ -3017,28 +3019,27 @@ class DriveClient:
         if (projection.get("tenantId") != self.config.tenant_id
                 or projection.get("scopeId") != binding.get("scopeId")):
             return False
-        if ("status" in status and status_value not in
-                _GRAPH_FAILED_STATUSES | _GRAPH_COMPLETED_STATUSES | _GRAPH_ACTIVE_STATUSES):
-            return False
-        job_states = []
-        # The UI displays only a sample. Settlement must cover every job
-        # joined to the bounded cursor, including a failure after that sample.
+        # Validate every row before moving the cursor or changing file custody.
+        # Never infer a job outcome from nested activity or display metadata.
+        states = set()
         for job in projection["jobs"]:
-            state = _normalize_graph_status(job.get("currentState", job.get("state", job.get("status"))))
-            if state not in _GRAPH_ACTIVE_STATUSES | _GRAPH_COMPLETED_STATUSES | _GRAPH_FAILED_STATUSES:
+            state = _graph_job_state(job)
+            if state is None:
                 return False
-            job_states.append(state)
-        if not job_states:
+            states.add(state)
+        if not states:
             return False
-        active = any(state in _GRAPH_ACTIVE_STATUSES for state in job_states)
-        failed = any(state in _GRAPH_FAILED_STATUSES for state in job_states)
+        active_states = states & _GRAPH_ACTIVE_JOBS
+        active = bool(active_states)
+        failed = bool(states & (_GRAPH_TERMINAL_JOBS - {"succeeded"}))
         # Neither an outer label nor a single job can settle a contradictory
         # snapshot. Keep the last cursor so that the same ticket can recover.
-        if (status_value in _GRAPH_FAILED_STATUSES and (active or not failed)
-                or status_value in _GRAPH_COMPLETED_STATUSES and (active or failed)
-                or failed and (active or status_value in _GRAPH_ACTIVE_STATUSES)):
+        if active and failed:
             return False
-        active = active or status_value in _GRAPH_ACTIVE_STATUSES
+        expected_labels = (_GRAPH_ACTIVE_STATUSES if active else
+                           _GRAPH_FAILED_STATUSES if failed else _GRAPH_COMPLETED_STATUSES)
+        if "status" in status and status_value not in expected_labels:
+            return False
         outcome = None if active else ("failed" if failed else "completed")
         if binding.get("statusTerminal") and binding.get("terminalOutcome") != outcome:
             return False
@@ -3072,7 +3073,7 @@ class DriveClient:
             commit_cursor()
             return True
         if active:
-            output["graphStatuses"] = ["running"]
+            output["graphStatuses"] = sorted(active_states)
             # The status request itself succeeded, but an active job is not a
             # valid source of a retained artifact yet.
             commit_cursor()
@@ -3125,6 +3126,7 @@ class DriveClient:
                 output["observedArtifact"] = recovered
             binding["observedHandle"] = dict(recovered)
             binding["retainedArtifactId"] = recovered["artifactId"]
+        output["graphStatuses"] = ["succeeded"]
         commit_cursor()
         return True
 
@@ -3929,17 +3931,12 @@ def _append_safe_graph_fields(output: dict[str, Any], result: Mapping[str, Any])
         if type(value) in (str, int):
             output[key] = value
     status = result.get("status")
-    if isinstance(status, Mapping):
-        statuses = _graph_status_values(status)
-        if statuses:
-            output["graphStatuses"] = statuses[:32]
-    elif isinstance(status, str) and len(status) <= 64:
+    if isinstance(status, str) and len(status) <= 64:
         output["graphStatuses"] = [status]
     for key in ("operation", "operationRef"):
         value = result.get(key)
         if isinstance(value, str) and len(value) <= 128:
             output[key] = value
-    status = result.get("status")
     watch = result.get("watch")
     for container in (status, watch):
         if not isinstance(container, Mapping):
@@ -3953,20 +3950,18 @@ def _append_safe_graph_fields(output: dict[str, Any], result: Mapping[str, Any])
                 output["graphNextCursor"] = cursor
 
 
-def _graph_status_values(value: Any, *, depth: int = 0) -> list[str]:
-    if depth > 8:
-        return []
-    values: list[str] = []
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            if key in {"status", "state", "outcome", "currentState"} and isinstance(item, str) and len(item) <= 64:
-                values.append(item)
-            elif isinstance(item, (Mapping, list)):
-                values.extend(_graph_status_values(item, depth=depth + 1))
-    elif isinstance(value, list):
-        for item in value[:128]:
-            values.extend(_graph_status_values(item, depth=depth + 1))
-    return values
+def _graph_job_state(row: Mapping[str, Any]) -> str | None:
+    """Match the two required v1 fields emitted by DistributedAgentJobProjectionService."""
+    state = row.get("currentState")
+    if not isinstance(state, str) or any(key in row for key in ("state", "status", "outcome")):
+        return None
+    if state in _GRAPH_ACTIVE_JOBS:
+        expected = "active"
+    elif state in _GRAPH_TERMINAL_JOBS:
+        expected = state
+    else:
+        return None
+    return state if row.get("terminalDisposition") == expected else None
 
 
 def _normalize_graph_status(value: Any) -> str | None:
@@ -3985,8 +3980,5 @@ def _graph_result_terminal(result: Mapping[str, Any]) -> bool:
         "canceled", "queuetimeout", "timedout", "lost", "superseded",
     }
     projected = result.get("graphStatuses")
-    values = projected if isinstance(projected, list) else _graph_status_values(result)
-    statuses = [normalized for value in values if (normalized := _normalize_graph_status(value))]
-    if not statuses:
-        return False
-    return all(value in terminal for value in statuses)
+    return (isinstance(projected, list) and bool(projected)
+            and all(_normalize_graph_status(value) in terminal for value in projected))

@@ -64,6 +64,10 @@ def observation_cursor(scope_id: str, *, tenant_id: str = "tenant", job_id: str 
     }
 
 
+def disposition_for(state: str) -> str:
+    return state if state in {"succeeded", "failed", "cancelled", "timed_out", "lost", "superseded"} else "active"
+
+
 def observation_projection(scope_id: str, *, tenant_id: str = "tenant", job_id: str = "job-1",
                            state: str = "running", artifacts: list[dict] | None = None) -> dict:
     return {
@@ -79,7 +83,7 @@ def observation_projection(scope_id: str, *, tenant_id: str = "tenant", job_id: 
         "jobs": [{
             "contractVersion": 1,
             "job": {"jobId": job_id}, "rootJob": {"jobId": job_id}, "sequence": 0,
-            "currentState": state,
+            "currentState": state, "terminalDisposition": disposition_for(state),
             "artifacts": list(artifacts or []),
         }],
     }
@@ -828,7 +832,8 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                             cursor["jobCursors"].append({"schemaVersion": 1, "job": job, "afterSequence": 1})
                             projection["jobs"].append({"contractVersion": 1, "job": job, "artifacts": [],
                                                        "rootJob": {"jobId": "job-1"}, "sequence": 1,
-                                                       "currentState": "failed" if n == 257 else "succeeded"})
+                                                       "currentState": "failed" if n == 257 else "succeeded",
+                                                       "terminalDisposition": "failed" if n == 257 else "succeeded"})
                     elif scenario == "contradiction":
                         reply["isSuccess"] = False
                     elif scenario == "ticket-alias":
@@ -866,8 +871,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                     job = {"jobId": f"job-{n}"}
                     cursor["jobCursors"].append({"schemaVersion": 1, "job": job, "afterSequence": 1})
                     projection["jobs"].append({"contractVersion": 1, "job": job, "artifacts": [],
-                                                       "rootJob": {"jobId": "job-1"}, "sequence": 1,
-                                               "currentState": "running" if n == 257 else "succeeded"})
+                                               "rootJob": {"jobId": "job-1"}, "sequence": 1,
+                                               "currentState": "running" if n == 257 else "succeeded",
+                                               "terminalDisposition": "active" if n == 257 else "succeeded"})
                 body = {"graphKind": "browse", "graphScopeId": "scope", "graphInvocationRef": "a" * 64}
                 snapshot = {"contractVersion": 1, "projection": projection, "nextCursor": cursor}
                 if via_watch:
@@ -1745,9 +1751,9 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                 elif scenario == "failed-unknown":
                     job["currentState"] = "unknown"
                 elif scenario == "failed-running":
-                    job["currentState"] = "running"
+                    job.update(currentState="running", terminalDisposition="active")
                 elif scenario == "completed-failed":
-                    job["currentState"] = "failed"
+                    job.update(currentState="failed", terminalDisposition="failed")
                 elif scenario == "wrong-status-type":
                     outer = True
                     job["artifacts"] = [{"payloadSchemaId": "external-media.retained-handle.v1",
@@ -1755,11 +1761,11 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
                                          "contentHash": "d" * 64, "byteSize": 12}]
                 elif scenario == "mixed-failed-active":
                     outer = "Failed"
-                    job["currentState"] = "failed"
+                    job.update(currentState="failed", terminalDisposition="failed")
                     other = {"jobId": "job-2"}
                     projection["jobs"].append({"contractVersion": 1, "job": other,
                                                "rootJob": {"jobId": "job-1"}, "sequence": 1,
-                                               "currentState": "running", "artifacts": []})
+                                               "currentState": "running", "terminalDisposition": "active", "artifacts": []})
                     following["jobCursors"].append({"schemaVersion": 1, "job": other, "afterSequence": 1})
                 response = {"contractVersion": 1, "httpStatus": 200, "invocationRef": "a" * 64}
                 snapshot = {"contractVersion": 1, "projection": projection, "nextCursor": following}
@@ -2850,7 +2856,7 @@ class OptionalDriveCapabilityTests(unittest.TestCase):
         status["nextCursor"]["jobCursors"].append({"schemaVersion": 1, "job": child, "afterSequence": 2})
         status["projection"]["jobs"].append({
             "contractVersion": 1, "job": child, "parentJob": root["job"], "rootJob": root["job"],
-            "sequence": 2, "currentState": "running", "artifacts": [],
+            "sequence": 2, "currentState": "running", "terminalDisposition": "active", "artifacts": [],
         })
         with mock.patch.object(c, "_request", return_value=response):
             result = c.execute("graphStatus", {"graphKind": "acquire"})
